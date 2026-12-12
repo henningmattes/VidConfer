@@ -33,8 +33,9 @@ Die Oberfläche öffnet man unter **http://localhost:5173**. Node.js vermittelt 
 5. Am Desktop über „Bildschirm teilen“ einen Monitor oder ein Fenster freigeben. „Weiteres Fenster“ fügt eine zweite gleichzeitige Freigabe hinzu.
 6. Über „Chat“ Textnachrichten an alle verbundenen Teilnehmer schreiben.
 7. Über „Whiteboard“ gemeinsam auf einer Zeichenfläche zeichnen.
+8. Über das Mikrofonsymbol einer anderen Person (Galerie oder Teilnehmerliste) deren Ton nur für sich stummschalten; als Gastgeber auch ihr Mikrofon für alle ausschalten.
 
-Der Gastgeber muss für neue Teilnahmen und die Erneuerung von Teilnahmeberechtigungen erreichbar sein. Bereits hergestellte Medienverbindungen laufen unabhängig von seiner Medienvermittlung weiter. Er kann den Raum sperren, Teilnehmer entfernen, einen Warteraum nutzen, Chat und Whiteboard steuern und die Konferenz für alle beenden.
+Der Gastgeber muss für neue Teilnahmen und die Erneuerung von Teilnahmeberechtigungen erreichbar sein. Bereits hergestellte Medienverbindungen laufen unabhängig von seiner Medienvermittlung weiter. Er kann den Raum sperren, Teilnehmer entfernen, einen Warteraum nutzen, Chat und Whiteboard steuern, Mikrofone ausschalten und die Konferenz für alle beenden.
 
 ### Warteraum
 
@@ -54,6 +55,16 @@ Der Gastgeber legt im Chat fest, wer schreiben darf („Alle“, „Nur Gastgebe
 
 Der Gastgeber legt im Whiteboard fest, wer zeichnen darf („Alle“, „Nur Gastgeber“, „Aus“), und kann mit „Alles löschen“ nach einer Rückfrage die Fläche für alle leeren. Bei „Aus“ zeichnet niemand, auch nicht der Gastgeber, und Gäste können das Whiteboard nicht öffnen; die Striche bleiben für ein späteres Einschalten erhalten. Jedes empfangende Gerät setzt diese Regeln selbst durch. Die Fläche fasst höchstens 1500 Striche mit zusammen 40 000 Punkten; ist sie voll, sagt die Oberfläche das, bis Striche entfernt werden oder der Gastgeber alles löscht. Striche entfernter Teilnehmer verschwinden mit ihnen.
 
+### Stummschalten
+
+Ein Klick auf das Mikrofonsymbol einer anderen Person, in ihrer Kachel oder in der Teilnehmerliste, öffnet ein kleines Menü. Es lässt sich mit der Tastatur bedienen: Enter oder Pfeil nach unten öffnet es, die Pfeiltasten wählen, Escape schließt es.
+
+- „Nur für mich stummschalten“ kann jeder wählen. Dann spielt nur das eigene Gerät den Ton dieser Person nicht mehr ab; niemand erfährt davon, und die anderen hören sie weiter. Ein Lautsprechersymbol an ihrem Mikrofonsymbol zeigt das an. „Für mich wieder hörbar machen“ hebt es auf.
+- „Für alle stummschalten“ sieht nur der Gastgeber, und nur solange das Mikrofon der Person an ist. Ihr eigenes Gerät schaltet das Mikrofon dann aus, als hätte sie selbst darauf geklickt; alle sehen es aus. Sie erhält den Hinweis „Der Gastgeber hat dein Mikrofon stummgeschaltet.“, auch für Bildschirmleser, und kann es jederzeit selbst wieder einschalten. Einschalten kann der Gastgeber fremde Mikrofone nicht.
+- „Alle stummschalten“ in der Teilnehmerliste schaltet die Mikrofone aller Gäste aus, nicht das des Gastgebers.
+
+Die Bitte geht nur über die direkten Datenkanäle. Ist die Person gerade nicht direkt verbunden, sagt die Oberfläche dem Gastgeber, dass nichts gesendet wurde. Geräte mit einer älteren Version der App ignorieren die Bitte; ihr Mikrofon bleibt dann sichtbar an.
+
 Beim Entfernen wird die Einladung erneuert. **Danach ist nur der aktuelle Gastgeberlink wiederherstellbar**; ein zuvor gesicherter alter Link wird abgewiesen. Den neuen Link erneut sichern. Bereits verbundene berechtigte Geräte erhalten die erneuerte Einladung über verschlüsselte Datenkanäle. Neueinladungen mit dem alten Link funktionieren nicht.
 
 ## Enthaltene Funktionen
@@ -72,6 +83,7 @@ Beim Entfernen wird die Einladung erneuert. **Danach ist nur der aktuelle Gastge
 - Optionaler Warteraum mit „Zulassen“, „Ablehnen“ und „Alle zulassen“; die Einstellung liegt im vom Gastgeber signierten Raumzustand.
 - Text-Chat über die verschlüsselten direkten Datenkanäle mit Gastgebermarkierung, Schreibrechten „Alle“, „Nur Gastgeber“ oder „Aus“ und signiertem Löschen; ohne Server-Beteiligung und ohne Speicherung.
 - Gemeinsames Whiteboard über dieselben Datenkanäle: Stift, Radierer, Rückgängig, PNG-Export, vom Gastgeber signiertes „Alles löschen“, Zeichenrechte „Alle“, „Nur Gastgeber“ oder „Aus“ und Nachlieferung der aktuellen Fläche an später Beitretende; ohne Server-Beteiligung und ohne Speicherung.
+- Stummschalten: „Nur für mich“ für jeden, nur auf dem eigenen Gerät; „Für alle“ und „Alle stummschalten“ für den Gastgeber als signierte Bitte über die Datenkanäle, die das Gerät der Person selbst ausführt. Kein Einschalten aus der Ferne.
 - PWA-Manifest, Icons, Service Worker und versionierter lokaler Cache; kein automatischer Clientwechsel während einer laufenden Konferenz.
 - SQLite-Raumablage, selbst gehostetes STUN, Docker-Compose-/HTTPS-Konfiguration, Lizenzinventar, automatisierte Prüfungen und Release-Paketierung.
 

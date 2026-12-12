@@ -14,6 +14,7 @@ import {
   CERTIFICATE_SECONDS,
   CHAT_MODES,
   MESSAGE_SECONDS,
+  MUTE_SECONDS,
   TOKEN,
   UUID,
   WHITEBOARD_MODES,
@@ -388,6 +389,65 @@ export async function verifyWhiteboardClear(
     throw new Error('Löschen des Whiteboards nicht vom Gastgeber signiert.');
   // Signing time in milliseconds; verify() has checked it against this device's clock.
   return { id: p.jti, issuedAt: Number(p.iat) * 1000 };
+}
+// The host asks one participant, or all guests at once, to switch their own microphone
+// off. Only the host's signature counts, the request is bound to room and purpose, a
+// single target also to the participant's ID and session, and it expires quickly.
+// Receivers act on each request once (`jti`); a participant can switch the microphone
+// on again at any time, and there is no request to switch it on.
+export type MuteTarget = { peer: string; session: string } | 'all';
+export interface MuteRequest {
+  id: string;
+  scope: 'one' | 'all';
+  issuedAt: number;
+  expiresAt: number;
+}
+export async function signMute(
+  invite: Pick<Invite, 'roomId' | 'hostPrivate'>,
+  target: MuteTarget,
+): Promise<string> {
+  if (!invite.hostPrivate) throw new Error('Gastgeberberechtigung fehlt.');
+  return jwt(
+    target === 'all'
+      ? { room: invite.roomId, scope: 'all' }
+      : { room: invite.roomId, scope: 'one', peer: target.peer, session: target.session },
+    'VC-MUTE',
+    MUTE_SECONDS,
+  ).sign(await importJWK(invite.hostPrivate, 'ES256'));
+}
+// Throws unless the host signed the request for this room and for this recipient.
+export async function verifyMute(
+  token: string,
+  hostPublic: JWK,
+  room: string,
+  recipient: { id: string; session: string },
+): Promise<MuteRequest> {
+  const error = 'Stummschaltung nicht vom Gastgeber signiert.';
+  if (!isPublicKey(hostPublic)) throw new Error(error);
+  const p = await verify(
+    token,
+    (await importJWK(hostPublic, 'ES256')) as CryptoKey,
+    'VC-MUTE',
+    MUTE_SECONDS,
+  );
+  if (
+    p.room !== room ||
+    !isUuid(p.jti) ||
+    !(
+      (p.scope === 'all' && p.peer === undefined && p.session === undefined) ||
+      (p.scope === 'one' && isUuid(p.peer) && isUuid(p.session))
+    )
+  )
+    throw new Error(error);
+  if (p.scope === 'one' && (p.peer !== recipient.id || p.session !== recipient.session))
+    throw new Error('Die Stummschaltung gilt einem anderen Teilnehmer.');
+  return {
+    id: p.jti,
+    scope: p.scope,
+    // Milliseconds; verify() has checked both against this device's clock.
+    issuedAt: Number(p.iat) * 1000,
+    expiresAt: Number(p.exp) * 1000,
+  };
 }
 export async function signRenewal(identity: PeerIdentity, room: string): Promise<string> {
   return jwt(

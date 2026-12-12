@@ -424,6 +424,131 @@
   height: 22px;
   color: #bc9786;
 }
+/* Microphone symbol of another participant with its mute menu. */
+.mute-menu {
+  margin-left: auto;
+  display: inline-flex;
+}
+.mute-trigger {
+  border: 0;
+  cursor: pointer;
+  display: flex;
+  gap: 3px;
+  font: inherit;
+}
+.mute-trigger:hover,
+.mute-menu.open .mute-trigger {
+  box-shadow: 0 0 0 2px #cfe3b2aa;
+}
+.mute-trigger:focus-visible {
+  outline: 2px solid #f3f8ec;
+  outline-offset: 2px;
+}
+.mute-trigger.local-muted {
+  color: #ffe2c9;
+  background: #7a4b2ccc;
+}
+.participant-row .mute-menu {
+  margin-left: 0;
+}
+.participant-row .mute-trigger {
+  padding: 4px;
+}
+.mute-menu-list {
+  position: fixed;
+  z-index: 90;
+  display: grid;
+  gap: 3px;
+  min-width: 235px;
+  max-width: min(300px, calc(100vw - 16px));
+  padding: 6px;
+  border: 1px solid #587148;
+  border-radius: 11px;
+  background: #213a2d;
+  box-shadow: 0 10px 35px #0a1a1355;
+}
+.mute-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 100%;
+  border: 0;
+  border-radius: 7px;
+  padding: 8px 9px;
+  text-align: left;
+  color: #e6efdc;
+  background: transparent;
+  font-size: 12px;
+  line-height: 1.35;
+  cursor: pointer;
+}
+.mute-item > svg {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.mute-item small {
+  display: block;
+  margin-top: 2px;
+  font-size: 10px;
+  color: #a9bd98;
+}
+.mute-item:hover,
+.mute-item:focus-visible {
+  outline: none;
+  background: #34523f;
+}
+.mute-item-host {
+  color: #ffe0d6;
+}
+.mute-item-host + .mute-item {
+  border-top: 1px solid #94aa7e22;
+  border-radius: 0 0 7px 7px;
+}
+/* Kept in the accessibility tree while empty, so the first notice is announced. */
+.mute-notice:not(.shown) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+.mute-notice.shown {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: max-content;
+  max-width: min(560px, calc(100% - 24px));
+  padding: 10px 10px 10px 15px;
+  border: 1px solid #e0b86266;
+  border-radius: 12px;
+  color: #f6e8c6;
+  background: #3a3a24f2;
+  box-shadow: 0 8px 30px #0f261e45;
+  font-size: 12px;
+}
+.mute-notice-text {
+  flex: 1;
+  min-width: 0;
+}
+.mute-notice-text small {
+  display: block;
+  margin-top: 2px;
+  color: #d8c99f;
+  font-size: 11px;
+}
+.mute-notice > svg,
+.mute-notice .icon-button {
+  flex-shrink: 0;
+}
+.mute-notice .icon-button {
+  width: 25px;
+  height: 25px;
+}
 .panel-actions {
   display: grid;
   gap: 10px;

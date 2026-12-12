@@ -3,6 +3,8 @@ import type { JWK } from 'jose';
 export const MAX_PARTICIPANTS = 30;
 export const CERTIFICATE_SECONDS = 300;
 export const MESSAGE_SECONDS = 45;
+// A host's request to switch a microphone off is acted on right away or not at all.
+export const MUTE_SECONDS = 15;
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 // Only real strings: `UUID.test(String(x))` would also accept `["<uuid>"]`.

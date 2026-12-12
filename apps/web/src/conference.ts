@@ -10,12 +10,14 @@ import {
   secretHash,
   signAdmin,
   signChatDeletion,
+  signMute,
   signRenewal,
   signRoomState,
   signWhiteboardClear,
   verifyAdmin,
   verifyAdmission,
   verifyChatDeletion,
+  verifyMute,
   verifyRenewableAdmission,
   verifyInvitationProof,
   verifyRenewal,
@@ -110,6 +112,7 @@ const WHITEBOARD_MODE_TEXT: Record<WhiteboardMode, string> = {
   off: 'Whiteboard: Der Gastgeber hat das Whiteboard ausgeschaltet.',
 };
 const WHITEBOARD_CLEARED = 'Der Gastgeber hat das Whiteboard für alle gelöscht.';
+export const MUTED_TEXT = 'Der Gastgeber hat dein Mikrofon stummgeschaltet.';
 const WHITEBOARD_FULL =
   'Das Whiteboard ist voll. Neue Striche gehen erst wieder, wenn Striche entfernt werden oder der Gastgeber alles löscht.';
 // Drawing sends the newest points about every 80 ms; tiny movements are skipped.
@@ -241,6 +244,10 @@ export class Conference {
     // Counts new strokes of others and received snapshots, for a hint on the closed board.
     whiteboardActivity: 0,
     whiteboardAnnouncement: '',
+    // Shown to a participant whose microphone the host switched off, until it is on again.
+    muteNotice: '',
+    // Participants whose audio this device does not play. Nobody else is told.
+    localMuted: [] as string[],
   });
   readonly board = new Board();
   private invite?: Invite;
@@ -322,6 +329,12 @@ export class Conference {
   private ownLists = new Map<string, { part: number; ids: Set<string> }>();
   private ownListed = new Set<string>();
   private announceToggle = false;
+  // Host-signed mute requests acted on here, by token ID, until they expire.
+  private mutes = new Map<string, number>();
+  private muteLimit = new RateLimit(30, 10_000);
+  private muteToggle = false;
+  // When this device joined the call.
+  private joinedAt = 0;
 
   constructor() {
     try {
@@ -471,6 +484,7 @@ export class Conference {
       if (this.state.background === 'none') this.state.background = this.lastBackground;
       this.media.onChange = () => {
         this.state.microphoneOn = this.media!.microphoneOn;
+        if (this.state.microphoneOn) this.state.muteNotice = '';
         this.state.cameraOn = this.media!.cameraOn;
         this.state.localStreams = [...this.media!.streams.values()];
         this.mesh?.syncLocal();
@@ -555,6 +569,8 @@ export class Conference {
       this.joined = false;
       this.resetChat();
       this.resetWhiteboard();
+      this.resetMutes();
+      this.joinedAt = Date.now();
       this.state.inWaitingRoom = false;
       this.state.stage = 'call';
       this.state.status = 'Verbindung wird aufgebaut …';
@@ -673,6 +689,9 @@ export class Conference {
           void this.receiveChatDeletion(token, from);
         };
         this.mesh.onWhiteboard = (sender, message) => this.receiveWhiteboard(sender, message);
+        this.mesh.onMute = (sender, token) => {
+          void this.receiveMute(sender, token);
+        };
       }
       if (this.state.host)
         await this.installCertificate(
@@ -1232,6 +1251,83 @@ export class Conference {
         e.key === key ? { ...e, text: '', deleted: true } : e,
       );
   }
+  // Muting. The host asks a participant's own device to switch its microphone off; it
+  // does so through the normal path, so every participant sees the new state. Requests
+  // travel only over the direct data channels, never via the server.
+  async muteParticipant(id: string): Promise<boolean> {
+    if (!this.invite || !this.state.host || !this.mesh || this.stopped) return false;
+    const peer = this.state.peers.find((p) => p.id === id);
+    const session = this.mesh.session(id);
+    if (!peer || !session || this.roomState.revoked.includes(id)) return false;
+    const token = await signMute(this.invite, { peer: id, session });
+    if (this.stopped || !this.mesh?.sendTo(id, { type: 'mute', token })) {
+      this.notify(
+        `${peer.name} ist gerade nicht direkt verbunden. Die Stummschaltung wurde nicht gesendet.`,
+      );
+      return false;
+    }
+    this.notify(`${peer.name} wird stummgeschaltet.`);
+    return true;
+  }
+  // One signed request for all guests; the host's own microphone stays as it is.
+  async muteAll(): Promise<number> {
+    if (!this.invite || !this.state.host || !this.mesh || this.stopped) return 0;
+    const token = await signMute(this.invite, 'all');
+    if (this.stopped || !this.mesh) return 0;
+    const sent = this.mesh.broadcast({ type: 'mute', token });
+    const open = new Set(this.mesh.openPeers().map((p) => p.peer));
+    const missed = this.state.peers.filter((p) => p.microphoneOn && !open.has(p.id));
+    this.notify(
+      missed.length
+        ? `Nicht direkt verbunden und daher nicht stummgeschaltet: ${missed.map((p) => p.name).join(', ')}.`
+        : sent
+          ? 'Alle Teilnehmer werden stummgeschaltet.'
+          : 'Gerade ist niemand direkt verbunden. Die Stummschaltung wurde nicht gesendet.',
+    );
+    return sent;
+  }
+  // Acts only on a request that came over the host's own channel, carries the host's
+  // signature for this room and this device, has not expired and was not seen before.
+  // Anything else is ignored. A host never mutes itself.
+  private async receiveMute(sender: ChatSender, token: string) {
+    if (!this.invite || !this.identity || this.stopped || this.state.host) return;
+    if (sender.role !== 'host' || this.roomState.revoked.includes(sender.peer)) return;
+    if (!this.muteLimit.allow(sender.peer)) return;
+    let request: Awaited<ReturnType<typeof verifyMute>>;
+    try {
+      request = await verifyMute(token, this.invite.hostPublic, this.invite.roomId, this.identity);
+    } catch {
+      return;
+    }
+    if (this.stopped) return;
+    const now = Date.now();
+    for (const [id, expires] of this.mutes) if (expires < now - 10_000) this.mutes.delete(id);
+    if (this.mutes.has(request.id)) return;
+    this.mutes.set(request.id, request.expiresAt);
+    // A request for everyone that was signed before this device joined is not meant for it.
+    if (request.issuedAt < this.joinedAt - CLOCK_MARGIN_MS) return;
+    if (!this.state.microphoneOn) return;
+    await this.microphone(false);
+    if (this.stopped || this.state.microphoneOn) return;
+    // A repeated text is announced again thanks to an alternating invisible space.
+    this.muteToggle = !this.muteToggle;
+    this.state.muteNotice = this.muteToggle ? MUTED_TEXT : `${MUTED_TEXT}\u00a0`;
+  }
+  dismissMuteNotice() {
+    this.state.muteNotice = '';
+  }
+  // Only this device's playback; no message is sent.
+  toggleLocalMute(id: string) {
+    this.state.localMuted = this.state.localMuted.includes(id)
+      ? this.state.localMuted.filter((p) => p !== id)
+      : [...this.state.localMuted, id];
+  }
+  private resetMutes() {
+    this.mutes.clear();
+    this.muteLimit.clear();
+    this.state.muteNotice = '';
+    this.state.localMuted = [];
+  }
   // Whiteboard. Strokes go incrementally over the direct data channels; every receiver
   // enforces the host-signed whiteboard mode, its per-sender limit and the board caps.
   private resetWhiteboard() {
@@ -1711,6 +1807,7 @@ export class Conference {
     this.denied.clear();
     this.resetChat();
     this.resetWhiteboard();
+    this.resetMutes();
     this.issued.clear();
     this.joined = false;
     this.state.host = false;

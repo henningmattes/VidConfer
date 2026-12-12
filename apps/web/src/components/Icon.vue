@@ -39,6 +39,8 @@ const paths: Record<string, string> = {
   pen: 'M4 20l1-4L16 5l3 3L8 19l-4 1zM14 7l3 3',
   eraser: 'M8 20h12M4 15l9-10 7 7-8 8H8l-4-5zM9 9l7 7',
   undo: 'M9 14L4 9l5-5M4 9h10a6 6 0 010 12h-3',
+  speaker: 'M4 9h4l5-4v14l-5-4H4zM16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12',
+  'speaker-off': 'M4 9h4l5-4v14l-5-4H4zM17 9l5 6M22 9l-5 6',
 };
 </script>
 <template>

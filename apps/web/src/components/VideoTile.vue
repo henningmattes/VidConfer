@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import Icon from './Icon.vue';
+import MuteMenu from './MuteMenu.vue';
 const props = withDefaults(
   defineProps<{
     stream?: MediaStream;
@@ -11,10 +12,14 @@ const props = withDefaults(
     status?: string;
     kind?: string;
     compact?: boolean;
+    // Another participant's tile offers the mute menu; the host may also mute for all.
+    muteMenu?: boolean;
+    canMute?: boolean;
+    localMuted?: boolean;
   }>(),
   { status: 'connected', kind: 'camera', cameraOn: true },
 );
-defineEmits<{ expand: []; stop: [] }>();
+defineEmits<{ expand: []; stop: []; mute: []; 'toggle-local': [] }>();
 const video = ref<HTMLVideoElement>();
 const initials = computed(() =>
   props.name
@@ -51,6 +56,8 @@ watch(
     }"
     :data-kind="kind"
     :data-camera-on="cameraOn"
+    :data-microphone-on="microphoneOn"
+    :data-local-muted="localMuted || undefined"
     :data-status="status"
   >
     <video
@@ -90,7 +97,15 @@ watch(
       <span class="tile-name">{{ name }}<span v-if="self && kind === 'camera'"> (Du)</span></span
       ><button v-if="self && kind === 'screen'" class="tile-stop" @click="$emit('stop')">
         Beenden</button
-      ><span v-else class="tile-mic" :class="{ muted: !microphoneOn }"
+      ><MuteMenu
+        v-else-if="muteMenu && !self && kind === 'camera'"
+        :name="name"
+        :microphone-on="microphoneOn"
+        :can-mute="canMute"
+        :local-muted="localMuted"
+        @mute="$emit('mute')"
+        @toggle-local="$emit('toggle-local')"
+      /><span v-else class="tile-mic" :class="{ muted: !microphoneOn }"
         ><Icon :name="microphoneOn ? 'mic' : 'mic-off'" :size="15"
       /></span>
     </div>

@@ -1,8 +1,16 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
-const props = defineProps<{ stream: MediaStream }>();
+// `muted` silences this participant on this device only ("Nur für mich stummschalten").
+const props = defineProps<{ stream: MediaStream; peer?: string; muted?: boolean }>();
 const emit = defineEmits<{ blocked: [] }>();
 const element = ref<HTMLAudioElement>();
+watch(
+  [element, () => props.muted],
+  ([audio, muted]) => {
+    if (audio) audio.muted = !!muted;
+  },
+  { flush: 'post' },
+);
 watch(
   [element, () => props.stream],
   async ([audio, stream]) => {
@@ -18,4 +26,4 @@ watch(
   { flush: 'post' },
 );
 </script>
-<template><audio ref="element" autoplay /></template>
+<template><audio ref="element" autoplay :data-peer-id="peer" /></template>

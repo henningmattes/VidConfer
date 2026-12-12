@@ -6,6 +6,7 @@ import VideoTile from './components/VideoTile.vue';
 import AudioSink from './components/AudioSink.vue';
 import Dialog from './components/Dialog.vue';
 import Whiteboard from './components/Whiteboard.vue';
+import MuteMenu from './components/MuteMenu.vue';
 import type { ChatMode } from '../../../packages/protocol/index.ts';
 import { MAX_CHAT_TEXT } from '../../../packages/protocol/chat.ts';
 
@@ -172,8 +173,11 @@ const screens = computed(() => [
   ),
 ]);
 const audioStreams = computed(() =>
-  state.peers.flatMap((p) => p.streams.filter((s) => s.info.kind === 'audio')),
+  state.peers.flatMap((p) =>
+    p.streams.filter((s) => s.info.kind === 'audio').map((s) => ({ ...s, peer: p.id })),
+  ),
 );
+const anyMicrophoneOn = computed(() => state.peers.some((p) => p.microphoneOn));
 const focused = computed(() =>
   focusPeer.value === 'self'
     ? {
@@ -738,7 +742,12 @@ onBeforeUnmount(() => {
               :status="peer.status"
               :compact="count > 9"
               :data-peer-id="peer.id"
+              mute-menu
+              :can-mute="state.host"
+              :local-muted="state.localMuted.includes(peer.id)"
               @expand="focus(peer.id)"
+              @mute="conference.muteParticipant(peer.id)"
+              @toggle-local="conference.toggleLocalMute(peer.id)"
             />
           </section>
           <div v-if="state.inWaitingRoom" class="waiting-notice" data-testid="waiting-notice">
@@ -755,6 +764,26 @@ onBeforeUnmount(() => {
             <span>Dein Raum ist offen.</span
             ><button @click="modal = 'invite'">
               Andere einladen<Icon name="link" :size="14" />
+            </button>
+          </div>
+          <div class="mute-notice" :class="{ shown: state.muteNotice }">
+            <Icon v-if="state.muteNotice" name="mic-off" :size="18" /><span
+              class="mute-notice-text"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+              data-testid="mute-notice"
+              >{{ state.muteNotice
+              }}<small v-if="state.muteNotice"
+                >Du kannst es jederzeit wieder einschalten.</small
+              ></span
+            ><button
+              v-if="state.muteNotice"
+              class="icon-button"
+              aria-label="Hinweis zur Stummschaltung schließen"
+              @click="conference.dismissMuteNotice()"
+            >
+              <Icon name="close" :size="15" />
             </button>
           </div>
           <div v-if="state.camera.state === 'error'" class="camera-error-banner">
@@ -855,7 +884,13 @@ onBeforeUnmount(() => {
             </div>
             <Icon :name="state.microphoneOn ? 'mic' : 'mic-off'" :size="16" />
           </div>
-          <div v-for="peer in state.peers" :key="peer.id" class="participant-row">
+          <div
+            v-for="peer in state.peers"
+            :key="peer.id"
+            class="participant-row"
+            :data-peer-id="peer.id"
+            :data-microphone-on="peer.microphoneOn"
+          >
             <span class="participant-avatar">{{ peer.name[0]?.toUpperCase() }}</span>
             <div>
               <strong>{{ peer.name }}</strong
@@ -869,7 +904,15 @@ onBeforeUnmount(() => {
                       : 'Sicher verbunden'
               }}</span>
             </div>
-            <Icon :name="peer.microphoneOn ? 'mic' : 'mic-off'" :size="16" /><button
+            <MuteMenu
+              :name="peer.name"
+              :microphone-on="peer.microphoneOn"
+              :can-mute="state.host"
+              :local-muted="state.localMuted.includes(peer.id)"
+              :size="14"
+              @mute="conference.muteParticipant(peer.id)"
+              @toggle-local="conference.toggleLocalMute(peer.id)"
+            /><button
               v-if="state.host"
               class="icon-button remove-peer"
               :aria-label="`${peer.name} entfernen`"
@@ -884,6 +927,19 @@ onBeforeUnmount(() => {
           <div class="panel-actions">
             <button class="button button-primary button-full" @click="modal = 'invite'">
               <Icon name="plus" :size="17" />Einladen</button
+            ><button
+              v-if="state.host && state.peers.length"
+              class="button button-quiet button-full"
+              :disabled="!anyMicrophoneOn"
+              :title="
+                anyMicrophoneOn
+                  ? 'Für alle stummschalten (Gastgeber): Jeder kann sein Mikrofon danach wieder einschalten.'
+                  : 'Alle Mikrofone der anderen sind bereits aus.'
+              "
+              data-testid="mute-all"
+              @click="conference.muteAll()"
+            >
+              <Icon name="mic-off" :size="16" />Alle stummschalten</button
             ><button
               v-if="state.host"
               class="button button-quiet button-full"
@@ -1111,6 +1167,8 @@ onBeforeUnmount(() => {
         v-for="source in audioStreams"
         :key="source.stream.id"
         :stream="source.stream"
+        :peer="source.peer"
+        :muted="state.localMuted.includes(source.peer)"
         @blocked="audioBlocked = true"
       />
     </template>

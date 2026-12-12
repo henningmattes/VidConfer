@@ -14,6 +14,7 @@ import {
   randomSecret,
   secretHash,
   signAdmin,
+  signMute,
   signRenewal,
   signRoomState,
   verifyRoomState,
@@ -792,6 +793,31 @@ test('the server keeps the host-signed whiteboard mode and relays no whiteboard 
       assert.equal((await g.wait('error')).code, 'protocol');
     }
     assert.ok(!types(h).some((t) => String(t).startsWith('wb-')));
+  } finally {
+    sockets.forEach((s) => s.socket.terminate());
+    await f.app.close();
+  }
+});
+test('the server relays no mute requests, neither from the host nor from guests', async () => {
+  const f = await fixture();
+  const sockets: ReturnType<typeof client>[] = [];
+  try {
+    const host = await createIdentity('Host');
+    const h = await connect(f, sockets, host, {}, true);
+    await h.wait('hello');
+    h.send({ type: 'ready', certificate: await admission(f, host, 'host') });
+    const guest = await createIdentity('Guest');
+    const g = await connect(f, sockets, guest);
+    await g.wait('hello');
+    g.send({ type: 'ready', certificate: await admission(f, guest, 'guest') });
+    await h.wait('peer');
+    const token = await signMute(f.invite, { peer: guest.id, session: guest.session });
+    h.send({ type: 'mute', to: guest.id, token });
+    assert.equal((await h.wait('error')).code, 'protocol');
+    g.send({ type: 'mute', to: host.id, token });
+    assert.equal((await g.wait('error')).code, 'protocol');
+    assert.ok(!types(g).includes('mute'));
+    assert.ok(!types(h).includes('mute'));
   } finally {
     sockets.forEach((s) => s.socket.terminate());
     await f.app.close();

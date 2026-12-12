@@ -11,7 +11,7 @@
 | `apps/web/src/media/camera.ts`              | Ausschließlich zusammengesetzte Kameraquelle und asynchroner Lebenszyklus                                                                           |
 | `apps/web/src/media/segmentation.worker.ts` | Lokale WASM-Inferenz, Maskierung und vollständige Bildkomposition                                                                                   |
 | `apps/web/src/media/local.ts`               | Mikrofon, geschützte Kamera und bis zu zwei bewusst gewählte Freigaben                                                                              |
-| `apps/web/src/media/mesh.ts`                | Authentifizierte direkte Peer-Verbindungen, geordnete Signalisierung, Qualitätsbudgets, Chat und Whiteboard über den Datenkanal `vidconfer-control` |
+| `apps/web/src/media/mesh.ts`                | Authentifizierte direkte Peer-Verbindungen, geordnete Signalisierung, Qualitätsbudgets, Chat, Whiteboard und Stummschalten über `vidconfer-control` |
 | `packages/protocol`                         | Nachrichtentypen, Raumzustand, Eingabegrenzen, Chat- und Whiteboard-Nachrichtenform und JOSE-Authentifizierung                                      |
 | `apps/server`                               | HTTP, WebSocket-Vermittlung und SQLite-Raumablage; keine Medienverarbeitung, keine Chat- und keine Whiteboard-Inhalte                               |
 | `assets/models`, `licenses`                 | Fixiertes Modell, Herkunft, Prüfsummen und Lizenznachweise                                                                                          |

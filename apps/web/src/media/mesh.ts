@@ -106,6 +106,7 @@ export class Mesh {
   onChat?: (sender: ChatSender, message: unknown) => void;
   onChatDelete?: (token: string, from: string) => void;
   onWhiteboard?: (sender: ChatSender, message: Record<string, unknown>) => void;
+  onMute?: (sender: ChatSender, token: string) => void;
   revoked = new Set<string>();
   constructor(
     private invite: Invite,
@@ -455,6 +456,23 @@ export class Mesh {
             },
             m,
           );
+        // A host's request to switch this device's microphone off. Only the exact shape
+        // counts; the receiver checks the channel's role and the host signature.
+        if (
+          m.type === 'mute' &&
+          Object.keys(m).sort().join() === 'token,type' &&
+          typeof m.token === 'string' &&
+          m.token.length < 4000 &&
+          !this.revoked.has(peer.admission.peer)
+        )
+          this.onMute?.(
+            {
+              peer: peer.admission.peer,
+              name: peer.admission.name,
+              role: peer.admission.role,
+            },
+            m.token,
+          );
         if (m.type === 'leave') {
           this.departed.add(`${peer.admission.peer}:${peer.admission.session}`);
           this.remove(peer.admission.peer);
@@ -498,6 +516,10 @@ export class Mesh {
     return [...this.peers]
       .filter(([id, peer]) => !this.revoked.has(id) && peer.channel?.readyState === 'open')
       .map(([id, peer]) => ({ peer: id, name: peer.admission.name, role: peer.admission.role }));
+  }
+  // The session a participant was admitted with, for messages bound to it.
+  session(id: string): string | undefined {
+    return this.peers.get(id)?.admission.session;
   }
   // One participant only, for example a whiteboard snapshot it asked for.
   sendTo(id: string, message: object): boolean {
