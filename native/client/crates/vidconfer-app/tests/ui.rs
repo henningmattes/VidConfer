@@ -1,0 +1,161 @@
+//! Interface tests through the AccessKit tree: elements are found by their accessible German
+//! labels, like a screen reader would. `egui_kittest` also fails a test whenever an input
+//! widget without an accessible name is on screen. The engine runs with synthetic media and
+//! the call view is filled with participants and messages directly, without a relay.
+
+use std::sync::Arc;
+
+use eframe::egui::{self, accesskit::Role};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
+use vidconfer_app::VidConferApp;
+use vidconfer_core::protocol::{ChatMode, Role as PeerRole};
+use vidconfer_core::view::{AudioLevel, RoomInfo};
+use vidconfer_core::{ChatEntry, Engine, EngineOptions, MediaOptions, PeerStatus, PeerView, Route, Stage};
+
+fn engine() -> Arc<Engine> {
+    let options = EngineOptions { media: MediaOptions { synthetic: true, ..Default::default() }, ..Default::default() };
+    Engine::new(options, Arc::new(|| {}))
+}
+
+fn harness(engine: Arc<Engine>) -> Harness<'static, VidConferApp> {
+    Harness::builder()
+        .with_size(egui::vec2(1400.0, 860.0))
+        .build_eframe(move |_cc| VidConferApp::with_render_state(engine.clone(), None, None))
+}
+
+fn peer(id: &str, name: &str, role: PeerRole, status: PeerStatus, route: Option<Route>, mic: bool) -> PeerView {
+    PeerView {
+        id: id.into(),
+        name: name.into(),
+        role,
+        status,
+        route,
+        microphone_on: mic,
+        camera_on: false,
+        camera: None,
+        screens: Vec::new(),
+        level: Arc::new(AudioLevel::default()),
+        locally_muted: false,
+    }
+}
+
+fn message(key: &str, name: &str, host: bool, text: &str, deleted: bool) -> ChatEntry {
+    ChatEntry {
+        key: key.into(),
+        id: key.into(),
+        from: key.into(),
+        name: name.into(),
+        host,
+        own: false,
+        at: 1_700_000_000_000,
+        text: text.into(),
+        deleted,
+    }
+}
+
+#[test]
+fn start_page_explains_invalid_and_host_links() {
+    let mut h = harness(engine());
+    h.run();
+    h.get_by_label("Einladungslink").type_text("kein Link");
+    h.run();
+    h.get_by_label("Weiter").click();
+    h.run();
+    h.get_by_role_and_label(Role::Alert, "Bitte einen vollständigen VidConfer-Einladungslink verwenden.");
+    h.get_by_label_contains("Kein Konto. Keine Telemetrie.");
+}
+
+#[test]
+fn preview_names_the_missing_background_replacement() {
+    let engine = engine();
+    engine.shared().update(|v| {
+        v.stage = Stage::Preview;
+        v.room = Some(RoomInfo { title: "Teamrunde".into(), expires_at: 1_700_000_000_000, ..Default::default() });
+    });
+    let mut h = harness(engine);
+    h.run();
+    h.get_by_label("Teamrunde");
+    h.get_by_label("Dein Anzeigename");
+    h.get_by_label_contains("ersetzt den Hintergrund noch nicht");
+    for label in ["Mikrofon einschalten", "Geräte auswählen", "Jetzt beitreten"] {
+        h.get_by_label(label);
+    }
+}
+
+#[test]
+fn call_shows_participants_routes_and_chat_rules() {
+    let engine = engine();
+    engine.shared().update(|v| {
+        v.stage = Stage::Call;
+        v.authenticated = true;
+        v.signal_online = true;
+        v.name = "Alex".into();
+        v.room = Some(RoomInfo { title: "Teamrunde".into(), ..Default::default() });
+        v.peers = vec![
+            peer("a", "Anna", PeerRole::Host, PeerStatus::Connected, Some(Route::Direct), true),
+            peer("b", "Ben", PeerRole::Guest, PeerStatus::Connected, Some(Route::Relay), false),
+            peer("c", "Clara", PeerRole::Guest, PeerStatus::Failed, None, false),
+        ];
+        v.chat = vec![
+            message("m1", "Anna", true, "Willkommen!", false),
+            message("m2", "Ben", false, "", true),
+        ];
+        v.chat_incoming = 2;
+        v.chat_mode = ChatMode::All;
+    });
+    let mut h = harness(engine.clone());
+    h.run();
+    for label in ["Mikrofon einschalten", "Kamera einschalten", "Teilnehmerliste öffnen", "Einladungslink kopieren", "Geräte auswählen", "Verlassen"] {
+        assert_eq!(h.get_by_label(label).accesskit_node().role(), Role::Button, "{label}");
+    }
+    h.get_by_role_and_label(Role::Group, "Teilnehmergalerie");
+    h.get_by_label("Anna, Mikrofon an, Kamera aus, Direkt. Großansicht öffnen");
+    h.get_by_label("Ben, Mikrofon aus, Kamera aus, Über Relay (verschlüsselt). Großansicht öffnen");
+    // Unread messages are announced on the chat button.
+    h.get_by_label("Chat, 2 ungelesene Nachrichten");
+
+    h.get_by_label("Teilnehmerliste öffnen").click();
+    h.run();
+    h.get_by_role_and_label(Role::ListItem, "Alex (Du), Teilnehmer, Mikrofon aus");
+    h.get_by_role_and_label(Role::ListItem, "Anna, Gastgeber · Direkt, Mikrofon an");
+    h.get_by_role_and_label(Role::ListItem, "Ben, Über Relay (verschlüsselt), Mikrofon aus");
+    h.get_by_role_and_label(Role::ListItem, "Clara, Fehlgeschlagen, Mikrofon aus");
+    h.get_by_label("Verbindungen erneut versuchen");
+    // Two controls close the panel: the toolbar toggle and the panel's own close button.
+    assert_eq!(h.get_all_by_label("Teilnehmerliste schließen").count(), 2);
+    h.get_all_by_label("Teilnehmerliste schließen").next().unwrap().click();
+    h.run();
+
+    h.get_by_label("Chat, 2 ungelesene Nachrichten").click();
+    h.run();
+    h.get_by_role_and_label(Role::List, "Chatverlauf");
+    assert!(h.get_all_by_label_contains("Gastgeber Anna, ").any(|n| n.accesskit_node().role() == Role::ListItem));
+    assert!(h.get_all_by_label_contains("Ben, ").any(|n| n.accesskit_node().role() == Role::ListItem && n.accesskit_node().label().unwrap_or_default().ends_with("Vom Gastgeber für alle gelöscht.")));
+    h.get_by_label("Nachricht an alle");
+    h.get_by_label_contains("Enter sendet");
+
+    // The host switches the chat to "Nur Gastgeber": the input is disabled and says why.
+    engine.shared().update(|v| v.chat_mode = ChatMode::Host);
+    h.run();
+    h.get_by_label("Nur der Gastgeber kann gerade schreiben.");
+}
+
+#[test]
+fn waiting_room_and_mute_notice_are_status_regions() {
+    let engine = engine();
+    engine.shared().update(|v| {
+        v.stage = Stage::Call;
+        v.in_waiting_room = true;
+        v.status = "Du bist im Warteraum. Der Gastgeber lässt dich gleich herein.".into();
+        v.mute_notice = "Der Gastgeber hat dein Mikrofon stummgeschaltet.".into();
+        v.name = "Alex".into();
+    });
+    let mut h = harness(engine);
+    h.run();
+    h.get_by_role_and_label(Role::Status, "Du bist im Warteraum. Der Gastgeber lässt dich gleich herein.");
+    h.get_by_role_and_label(Role::Status, "Du bist im Warteraum. Der Gastgeber wurde informiert und lässt dich gleich herein. Bitte dieses Fenster geöffnet lassen.");
+    h.get_by_role_and_label(Role::Status, "Der Gastgeber hat dein Mikrofon stummgeschaltet.");
+    h.get_by_label("Hinweis zur Stummschaltung schließen");
+    h.get_by_label("Zugang wird geprüft – Verbindungsdetails");
+}

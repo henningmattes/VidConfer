@@ -23,3 +23,24 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e
       - run: npm audit --omit=dev
+  # The Rust port of packages/protocol used by the Windows client (native/client), checked
+  # against the TypeScript implementation. A separate job, so the Node checks above do not
+  # wait for it. The Windows client itself (libwebrtc, Windows only) is built locally.
+  native-protocol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked -p vidconfer-protocol
+        working-directory: native/client
+      - run: cargo build --locked -p vidconfer-protocol --example crosscheck
+        working-directory: native/client
+      - run: node --import tsx native/client/interop/crosscheck.ts

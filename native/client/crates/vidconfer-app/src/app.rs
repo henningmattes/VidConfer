@@ -224,14 +224,14 @@ impl VidConferApp {
                 RichText::new("Füge den Einladungslink ein, den du vom Gastgeber erhalten hast.").size(14.0).color(MUTED),
             );
             ui.add_space(22.0);
-            ui.label(RichText::new("Einladungslink").size(12.0).color(TEXT));
+            let label = ui.label(RichText::new("Einladungslink").size(12.0).color(TEXT));
             let edit = egui::TextEdit::singleline(&mut self.link_input)
                 .id(Id::unique("link-input"))
                 .hint_text("https://…/room/…#k=…")
                 .desired_width(f32::INFINITY)
                 .char_limit(4000)
                 .margin(Margin::symmetric(10, 9));
-            let response = ui.add_enabled(!checking, edit);
+            let response = ui.add_enabled(!checking, edit).labelled_by(label.id);
             if self.focus_input {
                 response.request_focus();
                 self.focus_input = false;
@@ -349,7 +349,7 @@ impl VidConferApp {
             ui.add_space(4.0);
             ui.label(RichText::new("Wie dürfen wir dich nennen?").size(20.0).color(TEXT));
             ui.add_space(14.0);
-            ui.label(RichText::new("Dein Anzeigename").size(12.0).color(TEXT));
+            let label = ui.label(RichText::new("Dein Anzeigename").size(12.0).color(TEXT));
             let name = ui.add(
                 egui::TextEdit::singleline(&mut self.name_input)
                     .id(Id::unique("display-name"))
@@ -357,7 +357,7 @@ impl VidConferApp {
                     .char_limit(60)
                     .desired_width(f32::INFINITY)
                     .margin(Margin::symmetric(10, 9)),
-            );
+            ).labelled_by(label.id);
             if self.focus_input && self.last_stage == Stage::Preview {
                 name.request_focus();
                 self.focus_input = false;
@@ -365,7 +365,7 @@ impl VidConferApp {
             let mut submitted = name.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if room.password_required {
                 ui.add_space(8.0);
-                ui.label(RichText::new("Konferenzpasswort").size(12.0).color(TEXT));
+                let label = ui.label(RichText::new("Konferenzpasswort").size(12.0).color(TEXT));
                 let pw = ui.add(
                     egui::TextEdit::singleline(&mut self.password_input)
                         .id(Id::unique("conference-password"))
@@ -374,7 +374,7 @@ impl VidConferApp {
                         .char_limit(200)
                         .desired_width(f32::INFINITY)
                         .margin(Margin::symmetric(10, 9)),
-                );
+                ).labelled_by(label.id);
                 submitted |= pw.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             }
             ui.add_space(12.0);

@@ -20,7 +20,7 @@ chrono = { version = "=0.4.46", default-features = false, features = ["clock", "
 velopack = { version = "=1.2.161", default-features = false }
 
 [dev-dependencies]
-egui_kittest = { version = "=0.38.0" }
+egui_kittest = { version = "=0.38.0", features = ["eframe"] }
 
 [build-dependencies]
 cc = "=1.14.0"
