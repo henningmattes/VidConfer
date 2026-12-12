@@ -211,6 +211,21 @@ const stageLabel = computed(() =>
 );
 const count = computed(() => state.peers.length + 1);
 const connected = computed(() => state.peers.filter((p) => p.status === 'connected').length);
+const relayed = computed(() => state.peers.filter((p) => p.route === 'relay').length);
+const PEER_STATUS: Record<string, string> = {
+  authenticating: 'Wird geprüft …',
+  connecting: 'Verbindet …',
+  disconnected: 'Unterbrochen',
+  failed: 'Fehlgeschlagen',
+};
+const peerRoute = (p: (typeof state.peers)[number]) =>
+  p.status !== 'connected'
+    ? PEER_STATUS[p.status] || p.status
+    : p.route === 'relay'
+      ? 'Über Relay (verschlüsselt)'
+      : p.route === 'direct'
+        ? 'Direkt'
+        : 'Verbunden';
 const gridStyle = computed(() => {
   let columns = 1;
   let best = 0;
@@ -1291,7 +1306,9 @@ onBeforeUnmount(() => {
       </p>
       <p>
         Direkte Verbindungen können anderen Teilnehmern deine öffentliche IP-Adresse offenlegen.
-        Manche Netze erlauben keine direkte Verbindung; es gibt keinen automatischen Medienrelay.
+        Manche Netze erlauben keine direkte Verbindung. Nur wenn der Betreiber ein eigenes
+        TURN-Relay eingerichtet hat, laufen solche Verbindungen darüber; es leitet nur
+        verschlüsselte Pakete weiter.
       </p>
       <p>
         Der aktuelle Entwicklungsstand wird auf echten Geräten weiter geprüft. Eine unabhängige
@@ -1341,9 +1358,18 @@ onBeforeUnmount(() => {
         <Icon name="shield" :size="25" />
         <div>
           <strong>{{ connected }} von {{ state.peers.length }} Gegenstellen verbunden</strong
-          ><span>Medien werden direkt zwischen Geräten übertragen.</span>
+          ><span v-if="relayed"
+            >{{ relayed }} davon über das TURN-Relay des Servers; es leitet nur verschlüsselte
+            Pakete weiter.</span
+          ><span v-else>Medien werden direkt zwischen Geräten übertragen.</span>
         </div>
       </div>
+      <dl v-if="state.peers.length" class="network-list" data-testid="peer-routes">
+        <div v-for="p in state.peers" :key="p.id">
+          <dt>{{ p.name }}</dt>
+          <dd>{{ peerRoute(p) }}</dd>
+        </div>
+      </dl>
       <dl class="network-list">
         <div>
           <dt>Video-Upload und Audio</dt>

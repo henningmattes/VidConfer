@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { loadEnvFile } from 'node:process';
 import { buildServer } from './app.ts';
 
@@ -15,17 +15,35 @@ const urls = (process.env.STUN_URLS || '')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
+// The TURN secret comes from systemd's LoadCredential (file `turn-secret`, readable only
+// by this service) or, for development, from TURN_SECRET.
+const credentialFile = process.env.CREDENTIALS_DIRECTORY
+  ? resolve(process.env.CREDENTIALS_DIRECTORY, 'turn-secret')
+  : '';
+const turnSecret = (
+  process.env.TURN_SECRET ||
+  (credentialFile && existsSync(credentialFile) ? readFileSync(credentialFile, 'utf8') : '')
+).trim();
+const turnUrls = (process.env.TURN_URLS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
 const app = await buildServer({
   database: resolve(process.env.DATA_DIR || 'data', 'rooms.sqlite'),
   origins,
   iceServers: urls.map((url) => ({ urls: url })),
   maxRooms: Number(process.env.MAX_ROOMS || 100),
   trustProxy: process.env.TRUST_PROXY === 'true',
+  turn: turnSecret ? { secret: turnSecret, urls: turnUrls } : undefined,
 });
 await app.listen({ port, host });
 console.log(
   `VidConfer: http://${host === '0.0.0.0' || host === '127.0.0.1' ? 'localhost' : host}:${port}`,
 );
+if (turnUrls.length && !turnSecret)
+  console.warn('VidConfer: TURN_URLS ohne TURN_SECRET wird ignoriert; nur STUN aktiv.');
+if (turnSecret)
+  console.log(`VidConfer: TURN-Relay als Rückfallebene aktiv (${turnUrls.length} URLs).`);
 for (const signal of ['SIGINT', 'SIGTERM'])
   process.on(signal, () => {
     void app.close().then(() => process.exit());

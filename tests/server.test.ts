@@ -991,3 +991,100 @@ test('participant and session IDs must be strings when authenticating', async ()
     await f.app.close();
   }
 });
+test('TURN credentials are time-limited HMAC-SHA1 REST credentials for authenticated clients only', async () => {
+  const { createHmac } = await import('node:crypto');
+  const { turnCredentials } = await import('../apps/server/app.ts');
+  const secret = 'turn-test-secret-0123456789abcdef';
+  const fixed = turnCredentials(secret, 'peer-1', 1_700_000_000_999);
+  assert.equal(fixed.username, '1700000000:peer-1');
+  assert.equal(
+    fixed.credential,
+    createHmac('sha1', secret).update('1700000000:peer-1').digest('base64'),
+  );
+  const urls = [
+    'turn:video.example.de:3478?transport=udp',
+    'turn:video.example.de:3478?transport=tcp',
+  ];
+  for (const bad of [
+    { secret: 'short', urls },
+    { secret, urls: [] },
+    { secret, urls: ['http://relay.example'] },
+    { secret, urls: ['turn:relay.example:3478?transport=udp&x=1'] },
+  ])
+    await assert.rejects(buildServer({ database: ':memory:', turn: bad }));
+
+  // Without TURN configuration nothing changes: STUN only.
+  const plain = await fixture();
+  try {
+    const c = client(plain.address, plain.invite.roomId);
+    await c.open;
+    c.send(auth(plain.invite, await createIdentity('Guest')));
+    const hello = await c.wait('hello');
+    assert.deepEqual(hello.iceServers, []);
+    c.socket.terminate();
+  } finally {
+    await plain.app.close();
+  }
+
+  const app = await buildServer({
+    database: ':memory:',
+    origins: [origin],
+    iceServers: [{ urls: 'stun:video.example.de:3478' }],
+    turn: { secret, urls },
+  });
+  const keys = await createHostKeys();
+  const created = await app.inject({
+    method: 'POST',
+    url: '/api/rooms',
+    headers: { origin },
+    payload: { title: 'Relay', hostPublic: keys.publicKey, durationMinutes: 60 },
+  });
+  const body = created.json();
+  const invite: Invite = {
+    roomId: body.room.id,
+    secret: randomSecret(),
+    accessToken: body.accessToken,
+    hostToken: body.hostToken,
+    hostPublic: keys.publicKey,
+    hostPrivate: keys.privateKey,
+  };
+  const address = await app.listen({ port: 0, host: '127.0.0.1' });
+  const sockets: ReturnType<typeof client>[] = [];
+  try {
+    const config = await app.inject('/api/config');
+    assert.deepEqual(config.json().iceServers, [{ urls: 'stun:video.example.de:3478' }]);
+    assert.ok(!/turn:|username|credential/.test(config.body));
+    assert.ok(!config.body.includes(secret));
+
+    const rejected = client(address, invite.roomId);
+    sockets.push(rejected);
+    await rejected.open;
+    rejected.send({ ...auth(invite, await createIdentity('Intruder')), accessToken: 'falsch' });
+    assert.equal((await rejected.wait('error')).code, 'auth');
+    assert.ok(!rejected.raw.some((m) => /turn:|credential/.test(m)));
+
+    const peer = await createIdentity('Guest');
+    const c = client(address, invite.roomId);
+    sockets.push(c);
+    await c.open;
+    c.send(auth(invite, peer));
+    const hello = await c.wait('hello');
+    assert.equal(hello.iceServers.length, 2);
+    assert.deepEqual(hello.iceServers[0], { urls: 'stun:video.example.de:3478' });
+    const relay = hello.iceServers[1];
+    assert.deepEqual(relay.urls, urls);
+    const [expiry, id] = relay.username.split(':');
+    assert.equal(id, peer.id);
+    // Valid for longer than the room, but only for a few hours.
+    assert.ok(Number(expiry) * 1000 > body.room.expiresAt);
+    assert.ok(Number(expiry) * 1000 < Date.now() + 4 * 3600_000);
+    assert.equal(
+      relay.credential,
+      createHmac('sha1', secret).update(relay.username).digest('base64'),
+    );
+    assert.ok(!c.raw.some((m) => m.includes(secret)));
+  } finally {
+    sockets.forEach((s) => s.socket.terminate());
+    await app.close();
+  }
+});

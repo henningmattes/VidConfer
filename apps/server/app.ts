@@ -5,7 +5,7 @@ import rateLimit from '@fastify/rate-limit';
 import type WebSocket from 'ws';
 import { resolve } from 'node:path';
 import { existsSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import {
   MAX_PARTICIPANTS,
   UUID,
@@ -45,7 +45,19 @@ export interface ServerOptions {
   maxRooms?: number;
   trustProxy?: boolean;
   roomLifetimeMs?: number;
+  // Optional coturn relay (`use-auth-secret`). Only authenticated room members receive
+  // time-limited credentials derived from this secret, never the secret itself.
+  turn?: { secret: string; urls: string[] };
 }
+// TURN REST credentials (draft-uberti-behave-turn-rest, coturn `use-auth-secret`):
+// username `<expiry-unix>:<peer>`, credential base64(HMAC-SHA1(secret, username)).
+export function turnCredentials(secret: string, peer: string, expiresAt: number) {
+  const username = `${Math.floor(expiresAt / 1000)}:${peer}`;
+  return { username, credential: createHmac('sha1', secret).update(username).digest('base64') };
+}
+// Relay credentials stay valid for the rest of the room plus a margin, so a running
+// allocation can be refreshed until the conference ends.
+const TURN_MARGIN_MS = 2 * 60 * 60_000;
 interface Client {
   socket: WebSocket;
   id: string;
@@ -88,7 +100,29 @@ export async function buildServer(options: ServerOptions = {}) {
         s.credential,
     )
   )
-    throw new Error('Nur eigene STUN-URLs sind erlaubt; keine TURN-Relays.');
+    throw new Error('Nur eigene STUN-URLs sind erlaubt; TURN nur über TURN_SECRET.');
+  const turn = options.turn;
+  if (
+    turn &&
+    (turn.secret.length < 16 ||
+      !turn.urls.length ||
+      turn.urls.some((u) => !/^turns?:[^\s?]+(\?transport=(udp|tcp))?$/.test(u)))
+  )
+    throw new Error('TURN_SECRET (mindestens 16 Zeichen) und gültige TURN_URLS sind nötig.');
+  const relayFor = (peer: string, roomExpiresAt: number): RTCIceServer[] =>
+    turn
+      ? [
+          ...iceServers,
+          {
+            urls: [...turn.urls],
+            ...turnCredentials(
+              turn.secret,
+              peer,
+              Math.max(roomExpiresAt, Date.now()) + TURN_MARGIN_MS,
+            ),
+          },
+        ]
+      : iceServers;
   const app = Fastify({
     logger: false,
     trustProxy: options.trustProxy || false,
@@ -436,7 +470,7 @@ export async function buildServer(options: ServerOptions = {}) {
                 peers: [...peers.values()]
                   .filter((p) => p.ready && p.certificate)
                   .map((p) => ({ id: p.id, certificate: p.certificate! })),
-                iceServers,
+                iceServers: relayFor(client.id, current.expiresAt),
                 expiresAt: current.expiresAt,
               });
               return;

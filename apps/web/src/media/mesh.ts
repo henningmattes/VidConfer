@@ -17,6 +17,43 @@ export interface PeerView {
   streams: { stream: MediaStream; info: StreamInfo }[];
   microphoneOn: boolean;
   cameraOn: boolean;
+  // How the media path runs once connected: directly between devices or through the
+  // operator's TURN relay (which only forwards DTLS-SRTP packets it cannot decrypt).
+  route?: 'direct' | 'relay';
+}
+// Only STUN, or TURN with the time-limited credentials the signaling server issues to
+// authenticated members. Anything else (other schemes, credentials on STUN) is refused.
+export function checkIceServers(servers: RTCIceServer[]) {
+  const ok = servers.every((s) => {
+    const urls = [s.urls].flat();
+    if (!urls.length || urls.some((u) => typeof u !== 'string' || /\s/.test(u))) return false;
+    if (urls.every((u) => /^stuns?:./.test(u))) return !s.username && !s.credential;
+    return (
+      urls.every((u) => /^turns?:./.test(u)) &&
+      typeof s.username === 'string' &&
+      !!s.username &&
+      typeof s.credential === 'string' &&
+      !!s.credential
+    );
+  });
+  if (!ok) throw new Error('Nur STUN und das eigene TURN-Relay mit Zugangsdaten sind zugelassen.');
+}
+// Reads from getStats whether the selected candidate pair uses a relay candidate.
+export function routeOf(report: RTCStatsReport): 'direct' | 'relay' | undefined {
+  let pair: { localCandidateId?: string; remoteCandidateId?: string } | undefined;
+  report.forEach((s) => {
+    if (s.type === 'transport' && s.selectedCandidatePairId)
+      pair = report.get(s.selectedCandidatePairId) || pair;
+  });
+  if (!pair)
+    report.forEach((s) => {
+      if (s.type === 'candidate-pair' && (s.selected || (s.nominated && s.state === 'succeeded')))
+        pair ||= s;
+    });
+  if (!pair) return undefined;
+  const local = pair.localCandidateId ? report.get(pair.localCandidateId) : undefined;
+  const remote = pair.remoteCandidateId ? report.get(pair.remoteCandidateId) : undefined;
+  return local?.candidateType === 'relay' || remote?.candidateType === 'relay' ? 'relay' : 'direct';
 }
 // Who sent a data channel message (chat or whiteboard), from the host-signed admission
 // of that channel.
@@ -52,6 +89,7 @@ interface Peer {
   settingAnswer: boolean;
   status: PeerView['status'];
   restartAttempts: number;
+  route?: PeerView['route'];
   connectionTimer?: ReturnType<typeof setTimeout>;
 }
 export class Mesh {
@@ -76,8 +114,7 @@ export class Mesh {
     private iceServers: RTCIceServer[],
     private relay: (to: string, token: string) => void,
   ) {
-    if (iceServers.some((s) => [s.urls].flat().some((u) => !/^stuns?:/.test(u))))
-      throw new Error('Medienrelays sind nicht zugelassen.');
+    checkIceServers(iceServers);
     this.statsTimer = setInterval(() => {
       void this.collectStats();
     }, 5000);
@@ -97,6 +134,7 @@ export class Mesh {
         status: p.status,
         microphoneOn: p.infos.some((i) => i.kind === 'audio' && !i.muted),
         cameraOn: p.infos.some((i) => i.kind === 'camera' && !i.muted),
+        route: p.status === 'connected' ? p.route : undefined,
         streams: [...p.remoteStreams].map(([streamId, stream]) => ({
           stream,
           info: p.infos.find((i) => i.id === streamId) || {
@@ -279,6 +317,8 @@ export class Mesh {
     if (peer.pc) return;
     const pc = new RTCPeerConnection({
       iceServers: this.iceServers,
+      // Direct paths are preferred; a relay candidate is used only when none works.
+      iceTransportPolicy: 'all',
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
       iceCandidatePoolSize: 0,
@@ -544,6 +584,7 @@ export class Mesh {
       peer.pc.close();
     }
     peer.pc = undefined;
+    peer.route = undefined;
     peer.channel = undefined;
     peer.senders.clear();
     peer.remoteStreams.clear();
@@ -572,10 +613,16 @@ export class Mesh {
     let sent = 0;
     let received = 0;
     let rtt = 0;
+    let routes = false;
     for (const p of this.peers.values()) {
       if (!p.pc) continue;
       try {
         const report = await p.pc.getStats();
+        const route = routeOf(report);
+        if (route !== p.route) {
+          p.route = route;
+          routes = true;
+        }
         report.forEach((s) => {
           if (s.type === 'outbound-rtp' && !s.isRemote) sent += s.bytesSent || 0;
           if (s.type === 'inbound-rtp' && !s.isRemote) received += s.bytesReceived || 0;
@@ -596,6 +643,7 @@ export class Mesh {
       total: this.peers.size,
     });
     this.previous = { sent, received, time };
+    if (routes) this.publish();
   }
   dispose() {
     clearInterval(this.statsTimer);

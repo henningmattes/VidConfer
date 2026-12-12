@@ -43,7 +43,7 @@ Beim Zeichnen sammelt der Absender Punkte (Bewegungen unter 6 Einheiten entfalle
 
 Vite erstellt statische App-Dateien und den Worker. Modell und WASM liegen im Release auf demselben Ursprung; Modellbytes werden gegen das ausgelieferte Manifest geprüft. Für den Betrieb werden Dateien vorkomprimiert. Der Service Worker cached ausschließlich eigene öffentliche App-/Laufzeit-/Modelldateien, keine API-Antworten oder Zugangsdaten. Neue Worker warten regulär auf das Ende der alten App-Sitzungen.
 
-Der Node-Dienst hält aktive Sockets im Speicher und speichert Raumdaten in SQLite. Ein Serverneustart erfordert neue Signalisierung, aber keine zentrale Medienwiederherstellung. Der Gastgeber muss zur erneuten Autorisierung verfügbar sein. Caddy terminiert HTTPS; coturn läuft ausschließlich als STUN-Helfer. TURN-URLs werden in Server und Browser abgewiesen.
+Der Node-Dienst hält aktive Sockets im Speicher und speichert Raumdaten in SQLite. Ein Serverneustart erfordert neue Signalisierung, aber keine zentrale Medienwiederherstellung. Der Gastgeber muss zur erneuten Autorisierung verfügbar sein. Caddy terminiert HTTPS; coturn läuft standardmäßig ausschließlich als STUN-Helfer. Optional (`TURN_SECRET`/`TURN_URLS`) gibt der Server authentifizierten Raummitgliedern in `hello` zeitlich begrenzte TURN-REST-Zugangsdaten für einen eigenen coturn-Relay; andere TURN-Angaben werden in Server und Browser abgewiesen.
 
 ## Offene Abnahme
 

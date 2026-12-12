@@ -755,9 +755,10 @@ export class Conference {
     } else if (message.type === 'left') {
       this.pendingPeers.delete(message.id);
       this.dropWaiting(message.id);
+      // A peer whose media path is up may only have lost its signaling socket and stays;
+      // one still connecting can never finish without signaling and would hang forever.
       const peer = this.state.peers.find((p) => p.id === message.id);
-      if (peer?.status !== 'connected' && peer?.status !== 'connecting')
-        this.mesh?.remove(message.id);
+      if (peer?.status !== 'connected') this.mesh?.remove(message.id);
       this.state.hostOnline =
         this.state.host || this.state.peers.some((p) => p.role === 'host' && p.id !== message.id);
     } else if (message.type === 'admin') await this.acceptAdmin(message.token);
