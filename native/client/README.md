@@ -111,7 +111,8 @@ Ergebnis in `<Output>\Releases`: `VidConfer-win-Setup.exe` (Installationsprogram
 und das Velopack-Paket `VidConfer-0.1.0-full.nupkg` mit `RELEASES`/`releases.win.json` für spätere Updates.
 Das Setup installiert ohne Administratorrechte nach `%LOCALAPPDATA%\VidConfer`, legt einen
 Startmenü-Eintrag „VidConfer“ an und trägt die App unter „Einstellungen → Apps“ zur Deinstallation ein
-(`Update.exe --uninstall`). `Setup.exe --silent` installiert ohne Dialog. Mitgeliefert werden `LICENSE.txt`,
+(`Update.exe --uninstall`). `Setup.exe --silent` installiert ohne Dialog. Velopack verweigert ein zweites Paket derselben
+Version im selben `Releases`-Ordner: für einen Neubau die Version erhöhen oder den Ordner leeren. Mitgeliefert werden `LICENSE.txt`,
 `NOTICE.txt` und `THIRD_PARTY_NOTICES.txt` (alle Rust-Crates mit Lizenz sowie der Lizenztext des
 libwebrtc-Pakets). Velopack ist als lokales dotnet-Werkzeug fixiert (`.config/dotnet-tools.json`, vpk
 1.2.161, passend zur Crate `velopack` 1.2.161); `main.rs` ruft als Erstes `VelopackApp::build().run()` für
