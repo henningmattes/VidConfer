@@ -15,13 +15,14 @@ use eframe::egui::{
 };
 use eframe::egui_wgpu;
 use vidconfer_core::protocol::{ChatMode, Role as PeerRole, chat::MAX_CHAT_TEXT};
-use vidconfer_core::view::ScreenView;
 use vidconfer_core::{ChatEntry, Command, Engine, PeerStatus, PeerView, Route, Stage, VideoSlot};
 
 use crate::gpu_video::{DrawParams, GpuVideo, MAX_DRAWS, VideoCallback};
 use crate::icons::{self, Icon};
 use crate::settings::Settings;
 use crate::theme::{self, *};
+
+mod share;
 
 const NOTE_PRIVACY: &str = "Kein Konto. Keine Telemetrie. Direkte Verbindungen.";
 const NOTE_BACKGROUND: &str = "Diese Windows-Version ersetzt den Hintergrund noch nicht: Die anderen sehen dein Kamerabild mit deinem echten Hintergrund.";
@@ -30,6 +31,7 @@ const NOTE_BACKGROUND: &str = "Diese Windows-Version ersetzt den Hintergrund noc
 enum Dialog {
     Devices,
     Leave,
+    Share,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,6 +69,9 @@ pub struct VidConferApp {
     pub open_panel: Option<String>,
     pub screenshot: Option<(std::path::PathBuf, Instant)>,
     screenshot_state: Arc<std::sync::atomic::AtomicU8>,
+    /// Diagnostics: share this source once admitted (`monitor:N`, `window:TITLE`, `synthetic`).
+    pub auto_share: Option<String>,
+    share_ui: share::ShareUi,
 }
 
 impl VidConferApp {
@@ -118,6 +123,8 @@ impl VidConferApp {
             open_panel: None,
             screenshot: None,
             screenshot_state: Default::default(),
+            auto_share: None,
+            share_ui: Default::default(),
         };
         if let Some(link) = link.filter(|l| !l.trim().is_empty()) {
             app.link_input = link.trim().to_owned();
@@ -486,7 +493,7 @@ impl VidConferApp {
         let rect = ui.max_rect();
         ui.painter().hline((rect.left() - 27.0)..=(rect.right() + 27.0), rect.top() - 13.0, egui::Stroke::new(1.0, toolbar_border()));
         let gap = 12.0;
-        let left = Rect::from_min_size(rect.min, vec2(170.0, rect.height()));
+        let left = Rect::from_min_size(rect.min, vec2(260.0, rect.height()));
         let center = Rect::from_center_size(rect.center(), vec2(4.0 * 65.0 + 3.0 * gap + 20.0, rect.height()));
         let right = Rect::from_min_max(pos2(rect.right() - 160.0, rect.top()), rect.max);
         let group = |label: &str, r: Rect, align: Layout| {
@@ -518,6 +525,11 @@ impl VidConferApp {
             {
                 self.engine.set_camera(!cam);
             }
+            // Divider before the share button, as in App.vue.
+            let (r, _) = ui.allocate_exact_size(vec2(1.0, 38.0), Sense::hover());
+            ui.painter().vline(r.center().x, r.y_range(), egui::Stroke::new(1.0, divider()));
+            let authenticated = self.engine.view().authenticated;
+            self.share_button(ui, authenticated);
         });
         ui.scope_builder(group("Konferenz", center, Layout::left_to_right(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -643,64 +655,18 @@ impl VidConferApp {
         }
     }
 
-    fn screen_tile(&mut self, ui: &mut Ui, rect: Rect, screen: &ScreenView, index: usize) {
-        let resp = ui.interact(rect, Id::unique(("screen", index)), Sense::hover());
-        resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, format!("Bildschirmfreigabe: {}", screen.label)));
-        let p = ui.painter_at(rect);
-        p.rect_filled(rect, 13.0, SCREEN_BG);
-        if !self.paint_video(&p, &screen.video, rect, 13.0, false) {
-            p.text(rect.center(), Align2::CENTER_CENTER, "Freigabe wird geladen …", font(10.0), MUTED);
-        }
-        let g = elided(&p, &screen.label, 11.0, NAME_TEXT, rect.width() - 40.0);
-        let pad = vec2(7.0, 3.0);
-        let name_rect = Rect::from_min_size(pos2(rect.left() + 11.0, rect.bottom() - 16.0 - g.size().y), g.size() + 2.0 * pad);
-        p.rect_filled(name_rect, 5.0, name_bg());
-        p.galley(name_rect.min + pad, g, NAME_TEXT);
-        p.rect_stroke(rect, 13.0, egui::Stroke::new(1.0, tile_border()), StrokeKind::Inside);
-    }
-
     fn stage(&mut self, ui: &mut Ui, peers: &[PeerView], self_name: &str, waiting: bool, authenticated: bool, mute_notice: &str) {
         let full = ui.max_rect();
         let inner = Rect::from_min_max(full.min + vec2(24.0, 20.0), full.max - vec2(24.0, 10.0));
         let media = self.engine.media().state();
-        let screens: Vec<ScreenView> = peers.iter().flat_map(|p| p.screens.iter().cloned()).collect();
+        let screens = self.stage_shares(peers);
         if self.focus_peer.as_ref().is_some_and(|f| !peers.iter().any(|p| &p.id == f)) {
             self.focus_peer = None;
         }
         let focused = self.focus_peer.as_ref().and_then(|f| peers.iter().find(|p| &p.id == f)).cloned();
         let mut gallery = inner;
         if !screens.is_empty() || focused.is_some() {
-            let top = Rect::from_min_size(inner.min, vec2(inner.width(), (inner.height() * 0.6).round()));
-            let header = Rect::from_min_size(top.min, vec2(top.width(), 22.0));
-            let title = match (screens.len(), &focused) {
-                (0, _) => "Großansicht".to_owned(),
-                (1, _) => "1 Freigabe".to_owned(),
-                (n, _) => format!("{n} Freigaben"),
-            };
-            icons::paint(ui.painter(), Rect::from_min_size(pos2(header.left(), header.center().y - 8.0), vec2(16.0, 16.0)), if screens.is_empty() { Icon::Video } else { Icon::Screen }, SHARED_HEADER);
-            ui.painter().text(pos2(header.left() + 23.0, header.center().y), Align2::LEFT_CENTER, title, font(11.0), SHARED_HEADER);
-            if focused.is_some() {
-                let r = Rect::from_min_size(pos2(header.right() - 160.0, header.top()), vec2(160.0, 22.0));
-                let b = egui::Button::new(RichText::new("Großansicht schließen").size(10.0).color(SHARED_HEADER)).frame(false);
-                let resp = ui.put(r, b);
-                focus_ring(ui.painter(), &resp, resp.rect, 4.0);
-                if resp.clicked() {
-                    self.focus_peer = None;
-                }
-            }
-            let grid = Rect::from_min_max(pos2(top.left(), header.bottom() + 8.0), top.max);
-            let items = screens.len() + usize::from(focused.is_some());
-            let gap = 10.0;
-            let w = (grid.width() - gap * (items as f32 - 1.0)) / items as f32;
-            for (k, screen) in screens.iter().enumerate() {
-                let r = Rect::from_min_size(pos2(grid.left() + k as f32 * (w + gap), grid.top()), vec2(w, grid.height()));
-                self.screen_tile(ui, r, screen, k);
-            }
-            if let Some(peer) = &focused {
-                let r = Rect::from_min_size(pos2(grid.left() + screens.len() as f32 * (w + gap), grid.top()), vec2(w, grid.height()));
-                self.peer_tile(ui, r, peer, false, true);
-            }
-            gallery.min.y = top.max.y + 12.0;
+            gallery.min.y = self.shared_stage(ui, inner, &screens, focused.as_ref());
         }
         let count = peers.len() + 1;
         let gap = 10.0;
@@ -899,6 +865,7 @@ impl VidConferApp {
         let title = match dialog {
             Dialog::Devices => "Geräte",
             Dialog::Leave => "Konferenz verlassen?",
+            Dialog::Share => "Bildschirm freigeben",
         };
         let id = Id::unique("dialog");
         let frame = Frame::new()
@@ -915,7 +882,7 @@ impl VidConferApp {
             .backdrop_color(backdrop())
             .frame(frame)
             .show(ctx, |ui| {
-                ui.set_width(440.0);
+                ui.set_width(if dialog == Dialog::Share { 560.0 } else { 440.0 });
                 ui.visuals_mut().override_text_color = Some(DIALOG_TITLE);
                 let mut close = false;
                 ui.horizontal(|ui| {
@@ -988,6 +955,7 @@ impl VidConferApp {
                             }
                         });
                     }
+                    Dialog::Share => close |= self.share_dialog(ui, just_opened),
                 }
                 close
             });
@@ -1067,8 +1035,11 @@ impl VidConferApp {
             match self.open_panel.take().as_deref() {
                 Some("chat") => self.chat_open = true,
                 Some("participants") => self.participants_open = true,
+                Some("share") => self.open_share_picker(),
                 _ => {}
             }
+            let authenticated = self.engine.view().authenticated;
+            self.share_diagnostics(authenticated);
         }
         let Some((path, at)) = self.screenshot.clone() else { return };
         ctx.request_repaint_after(Duration::from_millis(200));

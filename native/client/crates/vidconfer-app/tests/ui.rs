@@ -142,6 +142,59 @@ fn call_shows_participants_routes_and_chat_rules() {
 }
 
 #[test]
+fn screen_shares_are_picked_shown_large_and_stopped() {
+    let engine = engine();
+    let remote = vidconfer_core::VideoSlot::new();
+    engine.shared().update(|v| {
+        v.stage = Stage::Call;
+        v.authenticated = true;
+        v.signal_online = true;
+        v.name = "Alex".into();
+        let mut anna = peer("a", "Anna", PeerRole::Host, PeerStatus::Connected, Some(Route::Direct), true);
+        anna.screens = vec![vidconfer_core::view::ScreenView { label: "Folien · Anna".into(), video: remote.clone() }];
+        v.peers = vec![anna];
+    });
+    let mut h = harness(engine.clone());
+    h.run();
+    // A received share is shown on the stage; there is nothing to stop yet.
+    h.get_by_role_and_label(Role::Image, "Bildschirmfreigabe: Folien · Anna");
+    assert_eq!(h.query_all_by_label_contains("Freigabe beenden").count(), 0);
+
+    // The picker lists the synthetic test screen (synthetic engine) and shares it.
+    h.get_by_label("Bildschirm freigeben").click();
+    h.run();
+    h.get_by_label("Bildschirme");
+    h.get_by_label("Fenster");
+    h.get_by_label_contains("Testbildschirm, ").click();
+    h.run();
+    h.get_by_label("Freigeben").click();
+    h.run();
+    assert_eq!(engine.media().local_shares().len(), 1);
+    h.get_by_role_and_label(Role::Image, "Bildschirmfreigabe: Testbildschirm · Du");
+    // Two shares: switching between them, and side by side.
+    h.get_by_label("Freigabe groß zeigen: Testbildschirm · Du");
+    h.get_by_label("Alle Freigaben nebeneinander zeigen").click();
+    h.run();
+    h.get_by_role_and_label(Role::Image, "Bildschirmfreigabe: Folien · Anna");
+    // The toolbar offers a second window, then stops at two.
+    h.get_by_label("Weiteres Fenster freigeben").click();
+    h.run();
+    h.get_by_label_contains("Testbildschirm, ").click();
+    h.run();
+    h.get_by_label("Freigeben").click();
+    h.run();
+    assert_eq!(engine.media().local_shares().len(), 2);
+    assert!(h.get_by_label("Weiteres Fenster freigeben").accesskit_node().is_disabled());
+
+    h.get_all_by_label("Freigabe beenden: Testbildschirm").next().unwrap().click();
+    h.run();
+    assert_eq!(engine.media().local_shares().len(), 1);
+    engine.media().stop_all_shares();
+    h.run();
+    assert_eq!(h.query_all_by_label_contains("Freigabe beenden").count(), 0);
+}
+
+#[test]
 fn waiting_room_and_mute_notice_are_status_regions() {
     let engine = engine();
     engine.shared().update(|v| {

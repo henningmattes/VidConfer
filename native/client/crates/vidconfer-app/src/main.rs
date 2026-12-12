@@ -30,17 +30,21 @@ fn main() -> eframe::Result {
     // Diagnostics for automated checks of the interface; not needed for normal use:
     // VIDCONFER_SYNTHETIC=1 (test pattern and tone instead of devices), VIDCONFER_JOIN_AS=Name
     // (join right after the link check), VIDCONFER_SCREENSHOT=datei.png and
-    // VIDCONFER_SCREENSHOT_AFTER=Sekunden (write a screenshot, then close), VIDCONFER_PANEL=chat|participants.
+    // VIDCONFER_SCREENSHOT_AFTER=Sekunden (write a screenshot, then close), VIDCONFER_PANEL=chat|participants
+    // (or VIDCONFER_PANEL=share: open the screen share picker), VIDCONFER_SHARE=monitor:N|window:TITLE|synthetic
+    // (once admitted, share this monitor, 0 = primary; the window titled TITLE, else the first whose title contains it;
+    // or a moving test screen).
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let synthetic = env("VIDCONFER_SYNTHETIC").is_some();
     let join_as = env("VIDCONFER_JOIN_AS");
     let open_panel = env("VIDCONFER_PANEL");
+    let auto_share = env("VIDCONFER_SHARE");
     let screenshot = env("VIDCONFER_SCREENSHOT").map(|path| {
         let after = env("VIDCONFER_SCREENSHOT_AFTER").and_then(|s| s.parse().ok()).unwrap_or(5.0);
         (std::path::PathBuf::from(path), std::time::Instant::now() + std::time::Duration::from_secs_f64(after))
     });
     let run = |backend: &str, link: Option<String>| {
-        let (join_as, screenshot, open_panel) = (join_as.clone(), screenshot.clone(), open_panel.clone());
+        let (join_as, screenshot, open_panel, auto_share) = (join_as.clone(), screenshot.clone(), open_panel.clone(), auto_share.clone());
         eframe::run_native(
             "VidConfer",
             native_options(backend),
@@ -53,6 +57,7 @@ fn main() -> eframe::Result {
                 app.auto_join = join_as;
                 app.open_panel = open_panel;
                 app.screenshot = screenshot;
+                app.auto_share = auto_share;
                 Ok(Box::new(app))
             }),
         )
