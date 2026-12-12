@@ -175,6 +175,9 @@ test('host removal rotates invitations, and remaining guests keep video after th
     expect(newLink !== oldLink).toBe(true);
     const parts = new URLSearchParams(new URL(newLink).hash.slice(1));
     expect(parts.has('h') || parts.has('s')).toBe(false);
+    // The removed device never learns the new access token.
+    const removedLink = new URLSearchParams(new URL(first.url()).hash.slice(1));
+    expect(removedLink.get('a') === parts.get('a')).toBe(false);
     await second.getByRole('button', { name: 'Schließen', exact: true }).click();
     const stale = await contexts[1].newPage();
     await stale.goto(oldLink);

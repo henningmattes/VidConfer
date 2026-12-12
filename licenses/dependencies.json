@@ -733,7 +733,7 @@
   },
   {
     "name": "glob",
-    "version": "14.0.4",
+    "version": "14.0.9",
     "license": "BlueOak-1.0.0",
     "files": [
       {
@@ -882,7 +882,7 @@
   },
   {
     "name": "minimatch",
-    "version": "11.0.8",
+    "version": "11.0.12",
     "license": "BlueOak-1.0.0",
     "files": [
       {
@@ -1356,7 +1356,7 @@
   },
   {
     "name": "ws",
-    "version": "8.22.2",
+    "version": "8.23.2",
     "license": "MIT",
     "files": [
       {

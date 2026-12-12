@@ -1,6 +1,6 @@
 # Prüfnachweise
 
-Stand: 11. November 2026. Diese Datei unterscheidet implementierte Funktionen von tatsächlich ausgeführten Prüfungen. Der Quellcode und das lokale Serverpaket sind vorhanden; eine öffentliche Instanz wurde nicht eingerichtet.
+Stand: 12. Dezember 2026 für die automatisierten Prüfungen; der Belastungstest stammt vom 11. November 2026. Diese Datei unterscheidet implementierte Funktionen von tatsächlich ausgeführten Prüfungen. Der Quellcode und das lokale Serverpaket sind vorhanden; eine öffentliche Instanz wurde nicht eingerichtet.
 
 ## Umgebung
 
@@ -13,20 +13,20 @@ Dies ist weder ein Test mit 30 getrennten physischen Geräten noch ein Internet-
 | Prüfung | Ergebnis |
 | --- | --- |
 | `npm run build` | Vue-/Server-Typprüfung und beide Produktionsbuilds erfolgreich |
-| `npm test` | 24 Prüfungen erfolgreich |
+| `npm test` | 26 Prüfungen erfolgreich |
 | `npm run test:e2e` | 5 Browserprüfungen erfolgreich |
 | `npm audit --omit=dev` | Keine gemeldeten Schwachstellen in Laufzeitabhängigkeiten zum Prüfzeitpunkt |
 | `docker compose --env-file deploy/production.env.example -f deploy/compose.yaml config --quiet` | Konfiguration gültig |
 | `npm run package:release` und Paketprüfung | Archiv erstellt; SHA-256 und enthaltene Dateien geprüft; frische Laufzeitinstallation erfolgreich |
 
-Die 24 Komponenten-/Integrationstests prüfen unter anderem getrennte Gastgeberlinks, Schlüsselbindung und Tokenzwecke, signierte SDP-Fingerprints und ICE-Nachrichten, Ablaufzeiten, den Ausschluss abgelaufener Teilnehmerberechtigungen, Passwortablehnung und scrypt-Salze, 30er-Kapazitätsgrenze, signierte Raumsperre, Einladungserneuerung, widersprüchliche Gastgeberzustände und asynchrone Kamera-/Mikrofon-/Fenster-Lebenszyklen.
+Die 26 Komponenten-/Integrationstests prüfen unter anderem getrennte Gastgeberlinks, Schlüsselbindung und Tokenzwecke, signierte SDP-Fingerprints und ICE-Nachrichten, Ablaufzeiten, den Ausschluss abgelaufener Teilnehmerberechtigungen, Passwortablehnung und scrypt-Salze, 30er-Kapazitätsgrenze, signierte Raumsperre, Einladungserneuerung, widersprüchliche Gastgeberzustände und asynchrone Kamera-/Mikrofon-/Fenster-Lebenszyklen. Seit 12. Dezember 2026 zusätzlich: Eine noch offene alte Vermittlungsverbindung wird nur mit frischem Besitznachweis ersetzt, sonst wird der Versuch zur Wiederholung abgewiesen; eine Entfernung samt neuem Zugangstoken erreicht nur zugelassene Teilnehmer, auch gerade zugelassene und zurückkehrende Gäste; nicht zugelassene Verbindungen und noch laufende Anmeldungen mit dem alten Zugangstoken werden abgewiesen. Eine Gegenprobe mit absichtlich wieder eingebauten Lücken ließ diesen Test in jedem Lauf fehlschlagen.
 
 Die fünf Browserprüfungen umfassen:
 
 1. Responsive Einstiegsseite ohne horizontalen Überlauf sowie Manifest, Icons und Service Worker.
 2. Zwei geschützte Personenbilder mit echtem Modell, Hintergrundpixelvergleich, Mikrofon-abhängige Kameraqualität, zwei gleichzeitige synthetische Fenster, einzelne Freigabe beenden, Wiederverbindung in einem gesperrten Raum und sicherer Ausfall des Modell-Workers.
 3. Ablehnung eines falschen Passworts ohne Konto oder unberechtigte Teilnahme.
-4. Teilnehmer entfernen, alte Einladung sperren, neue Einladung verwenden und fortgesetzte Gast-zu-Gast-Medien nach dem Verlassen des Gastgebers.
+4. Teilnehmer entfernen, alte Einladung sperren, neue Einladung verwenden, kein neues Zugangstoken beim entfernten Gerät und fortgesetzte Gast-zu-Gast-Medien nach dem Verlassen des Gastgebers.
 5. Manipulierte signierte SDP-Fingerprints verhindern eine Medienverbindung.
 
 Die Browser-Instrumentierung vergleicht die ursprünglichen Kameratracks mit den an `RTCPeerConnection` übergebenen Tracks. In diesen Prüfungen wurde keine unbearbeitete Kameraquelle angehängt. Zusätzlich werden unerwartete externe HTTP-Anfragen und JavaScript-Seitenfehler geprüft. Das ist ein konkreter Regressionsnachweis, keine allgemeine formale Sicherheitsgarantie.
@@ -65,7 +65,7 @@ Der Treiber schreibt `artifacts/load-30.json` und einen Screenshot. Diese erzeug
 - Modell und WASM werden ausschließlich vom eigenen Ursprung geladen. Die an die Anwendung gebundene Modellprüfsumme wird vor Verwendung verifiziert. Keine MediaPipe-Laufzeit ist eingebunden.
 - Die lokalen Messungen verwenden keine öffentliche STUN-Infrastruktur. Eine echte Internetverbindung mit eigenem STUN bleibt gesondert zu prüfen. Die Anwendung lehnt TURN-Konfigurationen ab.
 - Docker-Compose wurde syntaktisch geprüft; die fixierten Image-Digests wurden am öffentlichen Registry-Endpunkt verifiziert. Ein Container-Build oder Container-Lauf wurde lokal **nicht** ausgeführt, weil der Docker-Daemon nicht lief.
-- Die GitHub-Actions-Konfiguration ist vorhanden. Sie wurde noch nicht auf einem öffentlichen Repository ausgeführt.
+- Der erste GitHub-Actions-Lauf im öffentlichen Repository (12. Dezember 2026) bestand Build, Tests und Browserprüfungen und scheiterte nur an `npm audit --omit=dev`: `ws` 8.22.2 hatte eine Schwachstelle (GHSA-37g9-w4hg-h9qr). `ws` wurde auf 8.23.2 aktualisiert, `glob` und `minimatch` ebenfalls; die Actions sind seitdem auf Commit-SHAs fixiert. Der erneute CI-Lauf folgt mit dem nächsten Push.
 - Das Serverarchiv wurde in einen getrennten temporären Ordner außerhalb des Quellcodeverzeichnisses entpackt. Dort wurden mit `npm ci --omit=dev --ignore-scripts` 126 Laufzeitpakete frisch installiert. Der entpackte Dienst lief auf Port 4320; Health-Endpunkt, Modellprüfsumme und eine beidseitige Browser-Videokonferenz mit tatsächlicher lokaler Freistellung waren erfolgreich. Kein unbearbeiteter Kameratrack wurde angehängt. Der Prüfdienst wurde anschließend beendet.
 
 ## Offene Abnahme

@@ -49,14 +49,17 @@ function client(address: string, room: string, headers = { origin }) {
     headers,
   });
   const messages: Record<string, unknown>[] = [];
+  const raw: string[] = [];
+  const closed = new Promise<number>((resolve) => socket.once('close', (code) => resolve(code)));
   const waiting: {
     type: string;
     resolve: (m: any) => void;
     reject: (e: Error) => void;
     timer: ReturnType<typeof setTimeout>;
   }[] = [];
-  socket.on('message', (raw) => {
-    const m = JSON.parse(raw.toString());
+  socket.on('message', (data) => {
+    raw.push(data.toString());
+    const m = JSON.parse(data.toString());
     const i = waiting.findIndex((w) => w.type === m.type);
     if (i >= 0) {
       const w = waiting.splice(i, 1)[0];
@@ -67,6 +70,8 @@ function client(address: string, room: string, headers = { origin }) {
   socket.on('error', () => {});
   return {
     socket,
+    raw,
+    closed,
     open: new Promise<void>((resolve, reject) => {
       socket.once('open', resolve);
       socket.once('error', reject);
@@ -403,6 +408,155 @@ test('invitation rotation rejects stale host recovery credentials and returns fu
     assert.equal(current.statusCode, 200);
     assert.deepEqual(current.json().state.revoked, [removed]);
     assert.equal(current.json().state.version, 1);
+  } finally {
+    sockets.forEach((s) => s.socket.terminate());
+    await f.app.close();
+  }
+});
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+async function connect(
+  f: Fixture,
+  sockets: ReturnType<typeof client>[],
+  identity: PeerIdentity,
+  extra: object = {},
+  host = false,
+) {
+  const c = client(f.address, f.invite.roomId);
+  sockets.push(c);
+  await c.open;
+  c.send({ ...auth(f.invite, identity, '', host), ...extra });
+  return c;
+}
+function admission(f: Fixture, identity: PeerIdentity, role: 'host' | 'guest') {
+  return issueAdmission(
+    f.invite,
+    { peer: identity.id, session: identity.session, name: identity.name, key: identity.publicKey },
+    role,
+    initial,
+    f.room.expiresAt,
+  );
+}
+const types = (c: ReturnType<typeof client>) => c.raw.map((m) => JSON.parse(m).type);
+test('a proven reconnect replaces a half-open socket; unproven duplicates are asked to retry', async () => {
+  const f = await fixture();
+  const sockets: ReturnType<typeof client>[] = [];
+  try {
+    const host = await createIdentity('Host');
+    const hostCertificate = await admission(f, host, 'host');
+    const h1 = await connect(f, sockets, host, {}, true);
+    await h1.wait('hello');
+    h1.send({ type: 'ready', certificate: hostCertificate });
+    const guest = await createIdentity('Guest');
+    const guestCertificate = await admission(f, guest, 'guest');
+    const g1 = await connect(f, sockets, guest);
+    await g1.wait('hello');
+    g1.send({ type: 'ready', certificate: guestCertificate });
+    await h1.wait('peer');
+    // g1 stays open on the server, as after a network drop the heartbeat has not noticed yet.
+    const unproven = await connect(f, sockets, guest);
+    assert.equal((await unproven.wait('error')).code, 'busy');
+    assert.equal(await unproven.closed, 1013);
+    const proven = await connect(f, sockets, guest, {
+      certificate: guestCertificate,
+      resume: await signRenewal(guest, f.invite.roomId),
+    });
+    await proven.wait('hello');
+    await g1.closed;
+    proven.send({ type: 'ready', certificate: guestCertificate });
+    await h1.wait('peer');
+    assert.ok(!types(h1).includes('left'));
+    // The host link in a second window waits; a proven host reconnect takes over.
+    const otherWindow = await connect(f, sockets, await createIdentity('Host 2'), {}, true);
+    assert.equal((await otherWindow.wait('error')).code, 'host-busy');
+    assert.equal(await otherWindow.closed, 1013);
+    const h2 = await connect(
+      f,
+      sockets,
+      host,
+      { certificate: hostCertificate, resume: await signRenewal(host, f.invite.roomId) },
+      true,
+    );
+    await h2.wait('hello');
+    await h1.closed;
+  } finally {
+    sockets.forEach((s) => s.socket.terminate());
+    await f.app.close();
+  }
+});
+test('a removal reaches only admitted participants; other sockets must authenticate again', async () => {
+  // The password makes every guest authentication wait for scrypt, which widens the
+  // window in which a removal can overtake an authentication still in progress.
+  const password = { password: 'geheim' };
+  const f = await fixture('geheim');
+  const sockets: ReturnType<typeof client>[] = [];
+  try {
+    const host = await createIdentity('Host');
+    const h = await connect(f, sockets, host, {}, true);
+    await h.wait('hello');
+    h.send({ type: 'ready', certificate: await admission(f, host, 'host') });
+    const stays = await createIdentity('Stays');
+    const s = await connect(f, sockets, stays, password);
+    await s.wait('hello');
+    s.send({ type: 'ready', certificate: await admission(f, stays, 'guest') });
+    await h.wait('peer');
+    const removed = await createIdentity('Removed');
+    const r = await connect(f, sockets, removed, password);
+    await r.wait('hello');
+    r.send({ type: 'ready', certificate: await admission(f, removed, 'guest') });
+    await h.wait('peer');
+    // Admitted by the host a moment ago; its `ready` has not arrived yet.
+    const admitted = await createIdentity('Just admitted');
+    const a = await connect(f, sockets, admitted, password);
+    await a.wait('hello');
+    h.send({
+      type: 'certificate',
+      to: admitted.id,
+      certificate: await admission(f, admitted, 'guest'),
+    });
+    await a.wait('certificate');
+    // Back after a network drop with proof of its session key; not `ready` yet.
+    const returning = await createIdentity('Returning');
+    const back = await connect(f, sockets, returning, {
+      ...password,
+      certificate: await admission(f, returning, 'guest'),
+      resume: await signRenewal(returning, f.invite.roomId),
+    });
+    await back.wait('hello');
+    // Authenticated with the access token, but never admitted by the host.
+    const lurker = await connect(f, sockets, await createIdentity('Lurker'), password);
+    await lurker.wait('hello');
+    // Still authenticating with the old token while the removal arrives.
+    const racing = await connect(f, sockets, await createIdentity('Racing'), password);
+    h.send({
+      type: 'admin',
+      token: await signAdmin(f.invite, {
+        ...initial,
+        room: f.invite.roomId,
+        version: 1,
+        action: 'remove',
+        target: removed.id,
+        revoked: [removed.id],
+        accessToken: randomSecret(),
+        secretHash: await secretHash(randomSecret()),
+      }),
+    });
+    await h.wait('admin');
+    for (const c of [s, a, back]) await c.wait('admin');
+    assert.equal((await r.wait('error')).code, 'removed');
+    assert.equal(await r.closed, 1008);
+    assert.equal(await lurker.closed, 1013);
+    assert.ok(!types(r).includes('admin'));
+    assert.ok(!types(lurker).includes('admin'));
+    // Whichever finished first, no socket that used the old token stays connected.
+    const racingClosed = await Promise.race([
+      racing.closed,
+      new Promise<number>((resolve) => setTimeout(() => resolve(-1), 4000)),
+    ]);
+    assert.ok([1008, 1013].includes(racingClosed), `racing socket close code ${racingClosed}`);
+    assert.ok(!types(racing).includes('admin'));
+    for (const c of [s, a, back]) assert.equal(c.socket.readyState, WebSocket.OPEN);
+    const late = await connect(f, sockets, await createIdentity('Late'), password);
+    assert.equal((await late.wait('error')).code, 'auth');
   } finally {
     sockets.forEach((s) => s.socket.terminate());
     await f.app.close();

@@ -60,7 +60,13 @@ const ERROR_TEXT: Record<string, string> = {
   expired: 'Diese Konferenz ist beendet oder abgelaufen.',
   protocol: 'Die Nachricht konnte nicht sicher verarbeitet werden.',
   unavailable: 'Bitte versuche es in einem Moment erneut.',
+  busy: 'Diese Teilnahme ist noch über eine ältere Verbindung angemeldet. Ein neuer Versuch folgt automatisch.',
+  'host-busy':
+    'Der Gastgeberlink ist bereits in einem anderen Fenster verbunden. Ein neuer Versuch folgt automatisch.',
+  removed: 'Der Gastgeber hat deine Teilnahme beendet.',
 };
+// Close code for rejections the client should retry (RFC 6455: Try Again Later).
+const RETRY_LATER = 1013;
 
 export async function buildServer(options: ServerOptions = {}) {
   const origins = options.origins || ['http://localhost:4310'];
@@ -89,9 +95,9 @@ export async function buildServer(options: ServerOptions = {}) {
     if (socket.readyState === 1 && socket.bufferedAmount < 1_000_000)
       socket.send(JSON.stringify(message));
   };
-  const fail = (socket: WebSocket, code: string, close = true) => {
+  const fail = (socket: WebSocket, code: string, close: boolean | number = true) => {
     send(socket, { type: 'error', code, message: ERROR_TEXT[code] || ERROR_TEXT.protocol });
-    if (close) socket.close(1008, code);
+    if (close) socket.close(close === true ? 1008 : close, code);
   };
   const live = (id: string) => {
     let peers = rooms.get(id);
@@ -102,7 +108,7 @@ export async function buildServer(options: ServerOptions = {}) {
     return peers;
   };
   const broadcast = (id: string, message: ServerMessage, except?: string) =>
-    live(id).forEach((c) => {
+    rooms.get(id)?.forEach((c) => {
       if (c.id !== except) send(c.socket, message);
     });
   const roomInfo = (r: StoredRoom): RoomInfo => ({
@@ -112,7 +118,7 @@ export async function buildServer(options: ServerOptions = {}) {
     passwordRequired: !!r.passwordHash,
     locked: r.state.locked,
     version: r.state.version,
-    participants: live(r.id).size,
+    participants: rooms.get(r.id)?.size ?? 0,
   });
 
   await app.register(rateLimit, {
@@ -274,7 +280,7 @@ export async function buildServer(options: ServerOptions = {}) {
               authenticating = true;
               const attempt = authAttempts.get(request.ip);
               if (attempt && attempt.until > Date.now() && attempt.count >= 100) {
-                fail(socket, 'unavailable');
+                fail(socket, 'unavailable', RETRY_LATER);
                 return;
               }
               authAttempts.set(request.ip, {
@@ -297,14 +303,11 @@ export async function buildServer(options: ServerOptions = {}) {
                 fail(socket, 'auth');
                 return;
               }
-              const peers = live(room.id);
-              if (room.state.revoked.includes(String(m.peer))) {
-                fail(socket, 'auth');
-                return;
-              }
-              let resume = false;
+              // A fresh signature with the session key proves that the same device and
+              // session returns. It lets a guest back into a locked room and lets any
+              // participant replace its own half-open socket before the heartbeat notices it.
               let resumeAdmission: Admission | undefined;
-              if (!host && typeof m.certificate === 'string' && typeof m.resume === 'string') {
+              if (typeof m.certificate === 'string' && typeof m.resume === 'string') {
                 try {
                   const previous = await verifyRenewableAdmission(
                     m.certificate,
@@ -314,28 +317,60 @@ export async function buildServer(options: ServerOptions = {}) {
                   if (
                     previous.peer === m.peer &&
                     previous.session === m.session &&
-                    previous.role === 'guest'
+                    previous.role === (host ? 'host' : 'guest')
                   ) {
                     await verifyRenewal(m.resume, previous);
-                    resume = true;
                     resumeAdmission = previous;
                   }
                 } catch {
-                  /* A bad resume proof cannot bypass room locking. */
+                  /* A bad resume proof cannot bypass room locking or replace a connection. */
                 }
               }
-              if (!host && room.state.locked && !resume) {
+              // No await from here until the client is registered. A removal may have
+              // rotated the access token or revoked this peer during the checks above, and
+              // an empty room entry may be removed in between.
+              const current = store.get(room.id);
+              if (!current || current.state.ended) {
+                fail(socket, 'expired');
+                return;
+              }
+              if (
+                !matchesToken(m.accessToken, current.accessHash) ||
+                current.state.revoked.includes(String(m.peer))
+              ) {
+                fail(socket, 'auth');
+                return;
+              }
+              if (!host && current.state.locked && !resumeAdmission) {
                 fail(socket, 'locked');
                 return;
               }
-              const reservedHostSlot = !host && ![...peers.values()].some((p) => p.host) ? 1 : 0;
-              if (peers.size >= MAX_PARTICIPANTS - reservedHostSlot) {
+              const peers = live(room.id);
+              const existing = peers.get(String(m.peer));
+              const replaced =
+                existing &&
+                resumeAdmission &&
+                existing.session === m.session &&
+                existing.host === host
+                  ? existing
+                  : undefined;
+              if (existing && !replaced) {
+                fail(socket, 'busy', RETRY_LATER);
+                return;
+              }
+              if (host && [...peers.values()].some((p) => p.host && p !== replaced)) {
+                fail(socket, 'host-busy', RETRY_LATER);
+                return;
+              }
+              const others = [...peers.values()].filter((p) => p !== replaced);
+              const reservedHostSlot = !host && !others.some((p) => p.host) ? 1 : 0;
+              if (others.length >= MAX_PARTICIPANTS - reservedHostSlot) {
                 fail(socket, 'full');
                 return;
               }
-              if (peers.has(String(m.peer)) || (host && [...peers.values()].some((p) => p.host))) {
-                fail(socket, 'auth');
-                return;
+              if (replaced) {
+                peers.delete(replaced.id);
+                replaced.socket.terminate();
               }
               clearTimeout(authTimeout);
               client = {
@@ -359,7 +394,7 @@ export async function buildServer(options: ServerOptions = {}) {
                   .filter((p) => p.ready && p.certificate)
                   .map((p) => ({ id: p.id, certificate: p.certificate! })),
                 iceServers,
-                expiresAt: room.expiresAt,
+                expiresAt: current.expiresAt,
               });
               return;
             }
@@ -424,7 +459,23 @@ export async function buildServer(options: ServerOptions = {}) {
               typeof m.certificate === 'string'
             ) {
               const target = peers.get(m.to);
-              if (target) send(target.socket, { type: 'certificate', certificate: m.certificate });
+              if (target) {
+                // Remember the host's admission at once, so a removal that follows before
+                // the guest reports `ready` still reaches this guest.
+                try {
+                  const admission = await verifyAdmission(m.certificate, room.hostPublic, room.id);
+                  if (
+                    admission.peer === target.id &&
+                    admission.session === target.session &&
+                    admission.role === (target.host ? 'host' : 'guest') &&
+                    !room.state.revoked.includes(admission.peer)
+                  )
+                    target.admission = admission;
+                } catch {
+                  /* The guest verifies the certificate itself. */
+                }
+                send(target.socket, { type: 'certificate', certificate: m.certificate });
+              }
             } else if (
               m.type === 'signal' &&
               client.ready &&
@@ -452,12 +503,26 @@ export async function buildServer(options: ServerOptions = {}) {
                 ended: command.ended,
                 revoked: command.revoked,
               };
-              if (command.action === 'remove' && command.accessToken)
-                room.accessHash = hashToken(command.accessToken);
+              const rotated = command.action === 'remove' && !!command.accessToken;
+              if (rotated) room.accessHash = hashToken(command.accessToken!);
               store.update(room);
-              broadcast(room.id, { type: 'admin', token: m.token });
-              if (command.action === 'remove' && command.target)
-                peers.get(command.target)?.socket.close(1008, 'removed');
+              // A removal carries the new access token in readable form. Only the host and
+              // participants it has admitted and not revoked may receive it. A host-signed
+              // admission counts even before `ready`: a guest just admitted, or returning
+              // after a network drop with proof of its session key.
+              for (const c of peers.values())
+                if (!rotated || c.host || (c.admission && !room.state.revoked.includes(c.id)))
+                  send(c.socket, { type: 'admin', token: m.token });
+              if (command.action === 'remove' && command.target) {
+                const target = peers.get(command.target);
+                if (target) fail(target.socket, 'removed');
+              }
+              // Sockets without an admission authenticated with the old access token.
+              // They must authenticate again with the current one.
+              if (rotated)
+                for (const c of peers.values())
+                  if (!c.host && !c.admission && c.id !== command.target)
+                    c.socket.close(RETRY_LATER, 'reauthenticate');
               if (command.ended) for (const c of peers.values()) c.socket.close(1000, 'ended');
             } else {
               fail(socket, 'protocol', false);
@@ -501,6 +566,10 @@ export async function buildServer(options: ServerOptions = {}) {
   }
   const heartbeat = setInterval(() => {
     for (const [id, peers] of rooms) {
+      if (!peers.size) {
+        rooms.delete(id);
+        continue;
+      }
       const room = store.get(id);
       for (const c of peers.values()) {
         if (!room || room.state.ended) {

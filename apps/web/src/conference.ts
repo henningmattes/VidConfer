@@ -344,6 +344,8 @@ export class Conference {
       if (this.socket !== socket) return;
       this.state.signalOnline = false;
       if (this.stopped) return;
+      // 1008 is a final rejection. Any other code, including 1013 for a socket the server
+      // still holds open from before a network drop, leads to another attempt.
       if (event.code === 1008) {
         this.state.status = 'Der Zugang wurde abgewiesen. Bitte Einladung und Passwort prüfen.';
         if (!this.joined) {
@@ -485,6 +487,8 @@ export class Conference {
     else if (message.type === 'error') {
       if (message.code === 'expired')
         this.leave('Diese Konferenz wurde beendet oder ist abgelaufen.');
+      // The removed device does not receive the signed removal with the new access token.
+      else if (message.code === 'removed') this.leave('Der Gastgeber hat deine Teilnahme beendet.');
       else {
         this.notify(message.message);
         if (!this.state.authenticated) this.state.error = message.message;

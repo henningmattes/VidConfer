@@ -114,4 +114,4 @@ npm run package:release
 
 Die Paketierung setzt einen erfolgreichen Build voraus und erzeugt ein Serverarchiv mit SHA-256 unter `artifacts`. Das Archiv enthält fertige Server-/Browserdateien. Auf dem Server genügt nach Entpacken `npm ci --omit=dev --ignore-scripts` und `npm start`; ein eigener Build ist dort nicht erforderlich. Das Docker-Compose-Beispiel im Archiv ist eine Vorlage für die Quellcode-Variante und benötigt bei Verwendung des `build`-Eintrags den vollständigen Quellcode-Checkout.
 
-Es wurde noch kein öffentliches GitHub-Repository oder eine externe Instanz eingerichtet. Vor einer öffentlichen Veröffentlichung müssen Repository-Ziel, Rechteinhaberangabe, Markenrecherche und die offenen Abnahmeprüfungen abschließend festgehalten werden.
+Der Quellcode liegt öffentlich unter https://github.com/henningmattes/VidConfer. Eine externe Instanz wurde noch nicht eingerichtet. Vor einer öffentlichen Freigabe müssen Rechteinhaberangabe, Markenrecherche und die offenen Abnahmeprüfungen abschließend festgehalten werden.
