@@ -1,0 +1,50 @@
+name: Release package with SFU
+# Builds the server package (npm run package:release) with the SFU binary for Linux x86-64
+# inside, so einrichten.sh --sfu does not have to compile on the server. Ubuntu 24.04 is
+# the target system of deploy/nginx-systemd: the binary links against the same glibc.
+# The result is only uploaded as workflow artifact; attaching it to a release stays manual.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # Actions are pinned to commit SHAs, like in check.yml and the container images in deploy/.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # aws-lc-sys from its bundled sources with the bindings it ships, not a system library.
+      - run: cargo test --release --locked -p vidconfer-sfu
+        working-directory: native/sfu
+        env:
+          AWS_LC_SYS_USE_SYSTEM: '0'
+      - run: cargo build --release --locked -p vidconfer-sfu
+        working-directory: native/sfu
+        env:
+          AWS_LC_SYS_USE_SYSTEM: '0'
+      - run: native/sfu/target/release/vidconfer-sfu --help
+      - run: npm run package:release
+        env:
+          SFU_BINARY: native/sfu/target/release/vidconfer-sfu
+      - run: tar -tzf artifacts/vidconfer-*.tar.gz | grep -qx 'vidconfer-[^/]*/sfu/vidconfer-sfu'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vidconfer-server-package
+          path: |
+            artifacts/*.tar.gz
+            artifacts/*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30

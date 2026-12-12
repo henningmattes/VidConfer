@@ -1,0 +1,63 @@
+[Unit]
+Description=VidConfer SFU (leitet Ende-zu-Ende-verschlüsselte Medien weiter, ohne Schlüssel)
+After=network-online.target
+Wants=network-online.target
+# A bad configuration (exit code 2) is not retried; anything else at most five times a minute.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# No account of its own: the SFU owns no files and keeps no state. systemd picks a fresh
+# unprivileged UID for every start, separate from the vidconfer account, so a compromised
+# SFU can neither read the room data in /var/lib/vidconfer nor write anywhere.
+DynamicUser=yes
+# SFU_MEDIA, SFU_PUBLIC_IP, SFU_CONTROL and the limits; written by einrichten.sh --sfu.
+EnvironmentFile=/etc/vidconfer/sfu.env
+# The control secret shared with the app, from /etc/vidconfer/sfu-secret (0600 root). The
+# SFU reads it from $CREDENTIALS_DIRECTORY/sfu-secret; it never appears in the environment.
+LoadCredential=sfu-secret:/etc/vidconfer/sfu-secret
+# The binary belongs to the release, so the app and the SFU always speak the same control
+# protocol and a rollback of the release also rolls back the SFU.
+ExecStart=/opt/vidconfer/current/sfu/vidconfer-sfu
+Restart=on-failure
+RestartSec=2
+RestartPreventExitStatus=2
+# Limits for a small server: about 90 MB were measured with 20 participants. The CPU is not
+# capped; the session limits in sfu.env steer the load, a hard quota would only make every
+# call stutter. One media thread plus at most 16 control connections.
+MemoryHigh=192M
+MemoryMax=256M
+TasksMax=32
+LimitNOFILE=1024
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# UDP media and the loopback control listener; no Unix sockets needed.
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# Native code without JIT, unlike Node.
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
