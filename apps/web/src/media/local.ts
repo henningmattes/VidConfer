@@ -59,7 +59,7 @@ export class LocalMedia {
     const changed = deviceId !== this.microphoneId;
     this.microphoneId = deviceId;
     this.microphoneOn = on;
-    this.camera.setQuality(on);
+    this.camera.setMicrophoneOn(on);
     this.onChange?.();
     if (
       on &&
@@ -82,7 +82,7 @@ export class LocalMedia {
           this.audio?.getTracks().forEach((t) => {
             t.enabled = false;
           });
-          this.camera.setQuality(false);
+          this.camera.setMicrophoneOn(false);
           this.onChange?.();
           throw error;
         }
@@ -107,7 +107,7 @@ export class LocalMedia {
       t.enabled = on;
     });
     if (this.audio) this.streams.get(this.audio.id)!.info.muted = !on;
-    this.camera.setQuality(on);
+    this.camera.setMicrophoneOn(on);
     this.onChange?.();
   }
   async share(): Promise<void> {

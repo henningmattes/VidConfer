@@ -230,6 +230,21 @@ const peerRoute = (p: (typeof state.peers)[number]) =>
       : p.route === 'direct'
         ? 'Direkt'
         : 'Verbunden';
+const resolutionHint = computed(() => {
+  const { choice, width, height, frameRate } = state.resolution;
+  const now = `${width} × ${height}, höchstens ${frameRate} Bilder/s`;
+  if (choice === 'auto')
+    return `Auto wählt nach Teilnehmerzahl, Verbindung und Rechenzeit, gerade ${now}.`;
+  if (count.value > 8)
+    return `Mehr als 8 Teilnehmer: gesendet wird höchstens ${now}. Jede Verbindung braucht eigene Bandbreite; sie kann knapp werden.`;
+  return `Gilt auch bei ausgeschaltetem Mikrofon: ${now}. Jede Verbindung braucht eigene Bandbreite.`;
+});
+const sendResolution = computed(() => {
+  const { choice, width, height } = state.resolution;
+  const target = `Ziel ${width} × ${height} (${choice === 'auto' ? 'Auto' : choice})`;
+  const { sendWidth, sendHeight } = state.network;
+  return sendWidth ? `${sendWidth} × ${sendHeight}, ${target}` : target;
+});
 const gridStyle = computed(() => {
   let columns = 1;
   let best = 0;
@@ -1266,8 +1281,21 @@ onBeforeUnmount(() => {
             :value="device.deviceId"
           >
             {{ device.label || `Mikrofon ${index + 1}` }}
-          </option>
+          </option></select
+        ><label for="camera-resolution">Kameraauflösung</label
+        ><select
+          id="camera-resolution"
+          :value="state.resolution.choice"
+          @change="conference.setResolution(($event.target as HTMLSelectElement).value)"
+        >
+          <option value="auto">Auto (empfohlen)</option>
+          <option value="360p">360p (640 × 360)</option>
+          <option value="540p">540p (960 × 540)</option>
+          <option value="720p">720p (1280 × 720)</option>
         </select>
+        <p class="form-hint" data-testid="resolution-hint">
+          {{ resolutionHint }}
+        </p>
       </section>
       <section class="settings-section">
         <h3>Dein Hintergrund</h3>
@@ -1440,6 +1468,10 @@ onBeforeUnmount(() => {
         <div>
           <dt>Größte gemessene Laufzeit</dt>
           <dd>{{ Math.round(state.network.roundTripMs) }} ms</dd>
+        </div>
+        <div>
+          <dt>Gesendete Kameraauflösung</dt>
+          <dd data-testid="send-resolution">{{ sendResolution }}</dd>
         </div>
         <div>
           <dt>Lokale Hintergrundverarbeitung</dt>

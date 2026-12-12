@@ -53,7 +53,10 @@ test('protected human cameras, adaptive quality, two windows, reconnect and mode
     const remote = host.locator('.camera-gallery .video-tile:not(.is-self)');
     await expect(remote).toHaveAttribute('data-status', 'connected');
     const video = remote.locator('video');
-    await expect.poll(() => video.evaluate((v) => v.videoWidth)).toBe(320);
+    // "Auto" in a healthy two-person room: at least 640 × 360, microphone off too.
+    await expect
+      .poll(() => video.evaluate((v) => v.videoWidth), { timeout: 25000 })
+      .toBeGreaterThanOrEqual(640);
     await expect.poll(() => video.evaluate((v) => v.currentTime)).toBeGreaterThan(1);
     // The top-left background is replaced; a central person region remains nonuniform.
     const pixels = await video.evaluate((v) => {
@@ -364,5 +367,50 @@ test('modified signed SDP cannot establish a media connection', async ({ browser
   } finally {
     await hostContext.close();
     await guestContext.close();
+  }
+});
+
+test('the chosen camera resolution is what the other side receives, also without replacement', async ({
+  browser,
+}) => {
+  test.setTimeout(150_000);
+  const first = await browser.newContext({ permissions: ['camera', 'microphone'] });
+  const second = await browser.newContext({ permissions: ['camera', 'microphone'] });
+  try {
+    await installMediaInstrumentation(first);
+    await installMediaInstrumentation(second);
+    const host = await first.newPage();
+    const guest = await second.newPage();
+    const link = await createRoom(host);
+    await join(host, 'Gastgeber', false);
+    await guest.goto(link);
+    await join(guest, 'Gast');
+    const video = host.locator('.camera-gallery .video-tile:not(.is-self) video').first();
+    const width = () => video.evaluate((v: HTMLVideoElement) => v.videoWidth);
+    await guest.getByRole('button', { name: 'Einstellungen', exact: true }).click();
+    const select = guest.locator('#camera-resolution');
+    await expect(select).toHaveValue('auto');
+    // Fixed levels, with the guest's microphone off.
+    await select.selectOption('360p');
+    await expect.poll(width, { timeout: 30000 }).toBe(640);
+    await select.selectOption('720p');
+    await expect.poll(width, { timeout: 40000 }).toBe(1280);
+    await expect(guest.getByTestId('resolution-hint')).toContainText('1280 × 720');
+    // Sending without replacement keeps the chosen level.
+    await guest.getByRole('button', { name: 'Hintergrund nicht ersetzen', exact: true }).click();
+    await select.selectOption('540p');
+    await expect.poll(width, { timeout: 40000 }).toBe(960);
+    // The local connection view shows what the encoder really sends.
+    await guest.getByRole('button', { name: 'Schließen', exact: true }).click();
+    await guest.locator('.security-badge').click();
+    await expect(guest.getByTestId('send-resolution')).toContainText('960 × 540', {
+      timeout: 15000,
+    });
+    // The choice is kept on this device.
+    expect(await guest.evaluate(() => localStorage.getItem('vidconfer-resolution'))).toBe('540p');
+    expect(await rawWasNeverSent(guest)).toBe(true);
+  } finally {
+    await first.close();
+    await second.close();
   }
 });

@@ -2,20 +2,22 @@
 
 ## Module
 
-| Ort                                         | Verantwortung                                                                                                                                       |
-| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `apps/web/src/App.vue`                      | Vue-3-Oberfläche, Vorschau, Galerie, Freigaben, Geräte, Gastgeberdialoge                                                                            |
-| `apps/web/src/conference.ts`                | Einladungen, Sitzungsablauf, Zertifikate, Wiederverbindung, Gastgeberzustand, Warteraum, Chat- und Whiteboard-Regeln, Nachlieferung                 |
-| `apps/web/src/whiteboard.ts`                | Zeichenfläche als Datenmodell außerhalb von Vue: Striche, Obergrenzen, Radierer-Treffer, Abbild                                                     |
-| `apps/web/src/components/Whiteboard.vue`    | Canvas-Darstellung, Zeigereingabe, Werkzeuge, Gastgeberregel und PNG-Export                                                                         |
-| `apps/web/src/media/camera.ts`              | Ausschließlich zusammengesetzte Kameraquelle und asynchroner Lebenszyklus                                                                           |
-| `apps/web/src/media/segmentation.worker.ts` | Lokale WASM-Inferenz, Maskierung und vollständige Bildkomposition                                                                                   |
-| `apps/web/src/media/local.ts`               | Mikrofon, geschützte Kamera und bis zu zwei bewusst gewählte Freigaben                                                                              |
-| `apps/web/src/media/mesh.ts`                | Authentifizierte direkte Peer-Verbindungen, geordnete Signalisierung, Qualitätsbudgets, Chat, Whiteboard und Stummschalten über `vidconfer-control` |
-| `packages/protocol`                         | Nachrichtentypen, Raumzustand, Eingabegrenzen, Chat- und Whiteboard-Nachrichtenform und JOSE-Authentifizierung                                      |
-| `apps/server`                               | HTTP, WebSocket-Vermittlung und SQLite-Raumablage; keine Medienverarbeitung, keine Chat- und keine Whiteboard-Inhalte                               |
-| `assets/models`, `licenses`                 | Fixiertes Modell, Herkunft, Prüfsummen und Lizenznachweise                                                                                          |
-| `deploy`                                    | Eigener HTTPS-/Vermittlungs-/STUN-Betrieb                                                                                                           |
+| Ort                                            | Verantwortung                                                                                                                                       |
+| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/web/src/App.vue`                         | Vue-3-Oberfläche, Vorschau, Galerie, Freigaben, Geräte, Gastgeberdialoge                                                                            |
+| `apps/web/src/conference.ts`                   | Einladungen, Sitzungsablauf, Zertifikate, Wiederverbindung, Gastgeberzustand, Warteraum, Chat- und Whiteboard-Regeln, Nachlieferung                 |
+| `apps/web/src/whiteboard.ts`                   | Zeichenfläche als Datenmodell außerhalb von Vue: Striche, Obergrenzen, Radierer-Treffer, Abbild                                                     |
+| `apps/web/src/components/Whiteboard.vue`       | Canvas-Darstellung, Zeigereingabe, Werkzeuge, Gastgeberregel und PNG-Export                                                                         |
+| `apps/web/src/media/camera.ts`                 | Ausschließlich zusammengesetzte Kameraquelle und asynchroner Lebenszyklus                                                                           |
+| `apps/web/src/media/segmentation.worker.ts`    | Lokale WASM-Inferenz, Maskierung und vollständige Bildkomposition                                                                                   |
+| `apps/web/src/media/compositor.ts`, `matte.ts` | Personenbereich, Modelleingabe, zeitliche Glättung, Kantenverfeinerung und Komposition im Worker                                                    |
+| `apps/web/src/media/quality.ts`                | Auflösungsstufen, Raumgrenzen und automatische Auflösungswahl                                                                                       |
+| `apps/web/src/media/local.ts`                  | Mikrofon, geschützte Kamera und bis zu zwei bewusst gewählte Freigaben                                                                              |
+| `apps/web/src/media/mesh.ts`                   | Authentifizierte direkte Peer-Verbindungen, geordnete Signalisierung, Qualitätsbudgets, Chat, Whiteboard und Stummschalten über `vidconfer-control` |
+| `packages/protocol`                            | Nachrichtentypen, Raumzustand, Eingabegrenzen, Chat- und Whiteboard-Nachrichtenform und JOSE-Authentifizierung                                      |
+| `apps/server`                                  | HTTP, WebSocket-Vermittlung und SQLite-Raumablage; keine Medienverarbeitung, keine Chat- und keine Whiteboard-Inhalte                               |
+| `assets/models`, `licenses`                    | Fixiertes Modell, Herkunft, Prüfsummen und Lizenznachweise                                                                                          |
+| `deploy`                                       | Eigener HTTPS-/Vermittlungs-/STUN-Betrieb                                                                                                           |
 
 Vue erhält Zustandsänderungen der Bedienung und gedrosselte lokale Verarbeitungswerte, keine einzelnen Videobilder. WebRTC, Videoelemente und die Verarbeitung im Worker bleiben vom reaktiven Oberflächenzustand getrennt.
 
@@ -23,13 +25,43 @@ Vue erhält Zustandsänderungen der Bedienung und gedrosselte lokale Verarbeitun
 
 Jedes Teilnehmergerät verbindet sich mit allen anderen zugelassenen Teilnehmern. 30 Personen erzeugen 435 paarweise Peer-Verbindungen. Pro Gerät werden bis zu 29 Empfänger bedient. Ein Kamera-Bitratenbudget von 100 kbit/s bedeutet deshalb etwa 2,9 Mbit/s Video-Upload; 500 kbit/s etwa 14,5 Mbit/s. Hinzu kommen Audio, Protokollaufwand und gegebenenfalls Freigaben.
 
-Ausgeschaltetes Mikrofon: Kamera-Budget 100 kbit/s, höchstens 8 Bilder/s und Ziel 320 × 180. Eingeschaltetes Mikrofon: Budget 500 kbit/s, bis zu 20 Bilder/s und bis zu 1280 × 720. Bei mehr als acht Teilnehmern werden zunächst höchstens 5 Bilder/s im kleinen Profil und 640 × 360 mit höchstens 12 Bildern/s im größeren Profil verwendet. Das sind Obergrenzen beziehungsweise Zielgrößen; der Browser kann geringer auflösen oder weniger Bilder senden. Native Ressourcen, Browserregeln und Netzwerkbedingungen bestimmen die tatsächlich erreichten Werte.
+### Sendeauflösung der Kamera
 
-Die Kamera wird schon vor dem WebRTC-Sender in der Zielgröße zusammengesetzt und ausgegeben. Dadurch müssen 29 Sender nicht jedes kleine Videobild erneut aus einer 720p-Quelle herunterskalieren. Freistellung und Hintergrund bleiben auch beim Größenwechsel vor der Ausgabe verpflichtend.
+Unter „Geräte & Hintergrund“ wählt man „Auto“ (Standard) oder eine feste Stufe. Die Wahl wird nur im Browser gespeichert (`localStorage`, Schlüssel `vidconfer-resolution`). Die Stufen (`apps/web/src/media/quality.ts`) mit Obergrenze je Empfänger:
 
-Bei mehr als 16 Teilnehmern und mehr als vier offenen Mikrofonen greift eine zusätzliche sparsame Stufe: 320 × 180, höchstens 5 Bilder/s und 60 kbit/s bei ausgeschaltetem Mikrofon; 384 × 216, höchstens 6 Bilder/s und 180 kbit/s bei eingeschaltetem Mikrofon. Bei mehr als zwölf offenen Mikrofonen sinken diese Budgets auf 2 beziehungsweise 3 Bilder/s und 40 beziehungsweise 120 kbit/s. Damit bleiben alle Kameras sichtbar und offene Mikrofone erhalten weiterhin größere Bilder. Die Segmentierung bekommt unabhängig davon mindestens die räumliche Detailstufe des 256er-Modells, soweit die Kameraquelle das ermöglicht. Das kleine Bild behält beim Wechsel der Laststufe seine Größe, damit nicht alle stummen Kameras gleichzeitig neue Schlüsselbilder erzeugen müssen.
+| Stufe | Größe      | Bilder/s | Budget je Empfänger |
+| ----- | ---------- | -------- | ------------------- |
+| 180p  | 320 × 180  | 8        | 100 kbit/s          |
+| 360p  | 640 × 360  | 15       | 300 kbit/s          |
+| 540p  | 960 × 540  | 15       | 500 kbit/s          |
+| 720p  | 1280 × 720 | 20       | 800 kbit/s          |
 
-Freigaben erhalten separate Videotracks mit einem Budget bis 1,2 Mbit/s und 10 Bildern/s je Empfänger. Kamera und Freigaben sind getrennte Quellen. Das Beenden einer Freigabe wählt nie automatisch eine andere Quelle aus. Audio bekommt ein kleines getrenntes Budget; Mikrofon-Stummschaltung reduziert die tatsächlich aktive Kameraqualität bereits am Sender.
+Bis acht Teilnehmer gelten die Stufen unverändert, auch bei ausgeschaltetem Mikrofon. Darüber bleiben die bisherigen sparsamen Profile als Obergrenze; nur hier spielt das Mikrofon noch eine Rolle: mehr als acht Teilnehmer 640 × 360, 12 Bilder/s, 500 kbit/s mit offenem und 320 × 180, 5 Bilder/s, 100 kbit/s mit stummem Mikrofon; mehr als 16 Teilnehmer und mehr als vier offene Mikrofone 384 × 216, 6 Bilder/s, 180 kbit/s beziehungsweise 320 × 180, 5 Bilder/s, 60 kbit/s; mehr als zwölf offene Mikrofone 3 beziehungsweise 2 Bilder/s und 120 beziehungsweise 40 kbit/s. Eine feste Stufe wird in Räumen mit mehr als acht Teilnehmern wie ein offenes Mikrofon begrenzt (höchstens 640 × 360); die Einstellungen weisen dann darauf hin, dass die Bandbreite knapp werden kann.
+
+**Auto** beginnt mit 540p und entscheidet alle fünf Sekunden anhand der WebRTC-Statistik (`mesh.ts`): geschätzte verfügbare Senderate je Verbindung (`availableOutgoingBitrate`, kleinster Wert), Paketverlust laut Empfänger (`remote-inbound-rtp.fractionLost`, größter Wert), Begrenzung des Encoders (`qualityLimitationReason` „bandwidth“ oder „cpu“), gleitender Mittelwert der Zeit je Bild im Freistellungs-Worker und tatsächliche Kamerahöhe. Obergrenze nach Teilnehmerzahl: bis vier Teilnehmer 720p, bis acht 540p, darüber die Raumgrenze; nie mehr, als die Kamera liefert.
+
+- Herunter: Verlust über 5 %, verfügbare Rate unter 80 % des Budgets, Encoder-Begrenzung (erst 20 s nach einem Wechsel, Start oder neuen Verbindungen, damit das Hochfahren der Encoder nicht zählt) oder Worker-Zeit über 60 % des Bildabstands, und zwar in zwei Messungen nacheinander; sofort bei über 15 % Verlust oder Worker-Zeit über dem Bildabstand.
+- Hinauf: 20 s lang Verlust unter 2 %, verfügbare Rate mindestens das 1,5-Fache des nächsten Budgets (ohne Empfänger entfällt das) und hochgerechnete Worker-Zeit unter 40 % des nächsten Bildabstands.
+- Höchstens ein Wechsel je 10 s. Muss ein Hochschalten innerhalb einer Minute zurückgenommen werden, verdoppelt sich die Wartezeit bis zum nächsten Versuch (bis 160 s); nach zwei Minuten Ruhe gilt wieder 10 s. Neue Teilnehmer senken die Obergrenze sofort.
+
+1080p wird nicht angeboten: Jede Peer-Verbindung kodiert getrennt, also fielen Upload und Encoderlast pro Empfänger an (bei sieben Empfängern grob 10 Mbit/s und sieben 1080p-Encoder). Der Freistellungs-Worker allein schaffte 1920 × 1080 auf dem Entwicklungsrechner in etwa 26 ms je Bild; der Engpass wären Netz und Kodierung.
+
+Die Verbindungsansicht zeigt lokal die Zielgröße samt Stufe und die Größe, die der Encoder tatsächlich sendet (`outbound-rtp.frameWidth`). Der Browser darf weiterhin geringer auflösen oder weniger Bilder senden; Netz und Gerät bestimmen die erreichten Werte.
+
+Die Kamera wird schon vor dem WebRTC-Sender in der Zielgröße zusammengesetzt und ausgegeben. Dadurch müssen 29 Sender nicht jedes kleine Videobild erneut aus einer 720p-Quelle herunterskalieren. Freistellung und Hintergrund bleiben auch beim Größenwechsel vor der Ausgabe verpflichtend; nach einem Größenwechsel steht bis zum nächsten fertigen Bild der Platzhalter auf der Leinwand. „Nicht ersetzen“ zeichnet das Kamerabild in derselben Zielgröße.
+
+### Freistellung im Worker
+
+`compositor.ts` und `matte.ts` im Worker, je Bild:
+
+1. **Personenbereich.** Das Modell bekommt nicht das ganze, auf 1:1 gestauchte 16:9-Bild, sondern einen unverzerrten, etwa quadratischen Ausschnitt um die Person mit Kopffreiheit, wie bei den Selfies, mit denen es trainiert wurde. Ränder werden in die Polsterung wiederholt. Den Ausschnitt legt eine Ganzbildprüfung fest (unverzerrt mit Polsterung, niedrigere Schwelle), mindestens einmal je Sekunde; dabei läuft das Modell zweimal. Zwischen den Prüfungen wächst der Ausschnitt nur, wenn die Person seinen Rand erreicht, damit er nicht von ihr wegdriften kann. Außerhalb des Ausschnitts ist das Alpha 0, also Hintergrund.
+2. **Zeitliche Glättung** der Modellwahrscheinlichkeit (Zeitkonstante 70 ms); wo sich das Bild ändert, folgt die Maske sofort, damit sie bei Bewegung nicht nachzieht.
+3. **Inselentfernung:** getrennte Personenbereiche unter 5 % des größten fallen weg; zweite Personen bleiben.
+4. **Kantenverfeinerung:** schneller Guided Filter mit der Bildhelligkeit als Leitbild; Koeffizienten in Maskenauflösung, angewendet in Ausgabeauflösung (bis 1280 × 720). Die Kante darf sich nur um 0,3 vom interpolierten Modellwert entfernen, damit Hintergrundkanten außerhalb des Konturbands nicht zur Person werden. Danach Smoothstep 0,4–0,7.
+
+Gemessen auf dem Entwicklungsrechner (i7-13700KF, Chromium 158, WASM mit einem Thread) je Bild im Worker, Median: 320 × 180 11 ms, 640 × 360 12 ms, 960 × 540 15 ms, 1280 × 720 17 ms (bisher 8, 8, 10 und 12 ms). Bilder mit Ganzbildprüfung kosten bis etwa 8 ms mehr. Schwächere Laptops und Mobilgeräte sind langsamer; „Auto“ berücksichtigt das über die gemessene Zeit.
+
+Freigaben erhalten separate Videotracks mit einem Budget bis 1,2 Mbit/s und 10 Bildern/s je Empfänger. Kamera und Freigaben sind getrennte Quellen. Das Beenden einer Freigabe wählt nie automatisch eine andere Quelle aus. Audio bekommt ein kleines getrenntes Budget. Die Mikrofon-Stummschaltung senkt die Kameraqualität nur noch in Räumen mit mehr als acht Teilnehmern.
 
 ## Whiteboard
 

@@ -68,6 +68,13 @@ export interface NetworkStats {
   roundTripMs: number;
   connected: number;
   total: number;
+  /** Size the camera encoder actually sends (largest over the connections); 0 if none. */
+  sendWidth: number;
+  sendHeight: number;
+  /** Lowest estimated available outgoing bitrate; 0 when the browser reports none. */
+  availableKbps: number;
+  /** Highest share of lost camera packets reported by a receiver, in percent. */
+  lossPercent: number;
 }
 interface Peer {
   admission: Admission;
@@ -126,7 +133,7 @@ export class Mesh {
       [...this.peers.values()].filter((p) => p.infos.some((i) => i.kind === 'audio' && !i.muted))
         .length;
     if (this.media.camera.setParticipantCount(this.peers.size + 1, microphones))
-      for (const p of this.peers.values()) void this.quality(p);
+      this.refreshQuality();
     this.onPeers?.(
       [...this.peers].map(([id, p]) => ({
         id,
@@ -636,6 +643,12 @@ export class Mesh {
     let received = 0;
     let rtt = 0;
     let routes = false;
+    let sendWidth = 0;
+    let sendHeight = 0;
+    let available = Number.POSITIVE_INFINITY;
+    let loss = 0;
+    let limited = false;
+    const camera = this.media.camera.stream.getVideoTracks()[0]?.id;
     for (const p of this.peers.values()) {
       if (!p.pc) continue;
       try {
@@ -645,27 +658,68 @@ export class Mesh {
           p.route = route;
           routes = true;
         }
+        const sources = new Set<string>();
+        const outbound = new Set<string>();
+        report.forEach((s) => {
+          if (s.type === 'media-source' && s.kind === 'video' && s.trackIdentifier === camera)
+            sources.add(s.id);
+        });
         report.forEach((s) => {
           if (s.type === 'outbound-rtp' && !s.isRemote) sent += s.bytesSent || 0;
           if (s.type === 'inbound-rtp' && !s.isRemote) received += s.bytesReceived || 0;
-          if (s.type === 'candidate-pair' && s.state === 'succeeded')
+          if (s.type === 'candidate-pair' && s.state === 'succeeded') {
             rtt = Math.max(rtt, (s.currentRoundTripTime || 0) * 1000);
+            if (s.nominated && s.availableOutgoingBitrate > 0)
+              available = Math.min(available, s.availableOutgoingBitrate);
+          }
+          if (s.type === 'outbound-rtp' && sources.has(s.mediaSourceId)) {
+            outbound.add(s.id);
+            if ((s.frameWidth || 0) > sendWidth) {
+              sendWidth = s.frameWidth;
+              sendHeight = s.frameHeight || 0;
+            }
+            if (s.qualityLimitationReason === 'bandwidth' || s.qualityLimitationReason === 'cpu')
+              limited = true;
+          }
+        });
+        report.forEach((s) => {
+          if (s.type === 'remote-inbound-rtp' && outbound.has(s.localId))
+            loss = Math.max(loss, s.fractionLost || 0);
         });
       } catch {
         /* A peer may leave during stats collection. */
       }
     }
+    const connected = [...this.peers.values()].filter((p) => p.status === 'connected').length;
+    // "Auto" resolution reacts to these values; a change goes to every sender.
+    if (
+      this.media.camera.observe({
+        peers: connected,
+        available: Number.isFinite(available) ? available : undefined,
+        loss,
+        limited,
+      })
+    )
+      this.refreshQuality();
     const time = performance.now();
     const seconds = Math.max(1, (time - this.previous.time) / 1000);
     this.onStats?.({
       uploadKbps: (Math.max(0, sent - this.previous.sent) * 8) / seconds / 1000,
       downloadKbps: (Math.max(0, received - this.previous.received) * 8) / seconds / 1000,
       roundTripMs: rtt,
-      connected: [...this.peers.values()].filter((p) => p.status === 'connected').length,
+      connected,
       total: this.peers.size,
+      sendWidth,
+      sendHeight,
+      availableKbps: Number.isFinite(available) ? available / 1000 : 0,
+      lossPercent: loss * 100,
     });
     this.previous = { sent, received, time };
     if (routes) this.publish();
+  }
+  /** Applies the camera's current profile to every sender. */
+  refreshQuality() {
+    for (const p of this.peers.values()) void this.quality(p);
   }
   dispose() {
     clearInterval(this.statsTimer);

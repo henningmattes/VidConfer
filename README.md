@@ -29,7 +29,7 @@ Die Oberfläche öffnet man unter **http://localhost:5173**. Node.js vermittelt 
 1. „Konferenz starten“ wählen, Titel und gegebenenfalls Passwort festlegen. Auf Wunsch „Warteraum“ ankreuzen.
 2. Einladungslink kopieren und an Teilnehmer weitergeben. Den persönlichen Gastgeberlink privat sichern.
 3. Anzeigenamen eingeben, auf Wunsch Kamera und Mikrofon einschalten und „Jetzt beitreten“ wählen.
-4. Unter „Geräte & Hintergrund“ Kamera, Mikrofon, Hintergrundfarbe oder ein eigenes lokales Hintergrundbild wählen.
+4. Unter „Geräte & Hintergrund“ Kamera, Mikrofon, Kameraauflösung („Auto“ oder 360p, 540p, 720p), Hintergrundfarbe oder ein eigenes lokales Hintergrundbild wählen.
 5. Am Desktop über „Bildschirm teilen“ einen Monitor oder ein Fenster freigeben. „Weiteres Fenster“ fügt eine zweite gleichzeitige Freigabe hinzu.
 6. Über „Chat“ Textnachrichten an alle verbundenen Teilnehmer schreiben.
 7. Über „Whiteboard“ gemeinsam auf einer Zeichenfläche zeichnen.
@@ -75,7 +75,7 @@ Beim Entfernen wird die Einladung erneuert. **Danach ist nur der aktuelle Gastge
 - Optionales Passwort mit gesalzenem scrypt-Hash und begrenzten Versuchen.
 - Host-signierte Teilnehmerberechtigungen, signierte SDP-/ICE-Nachrichten und direkter WebRTC-DTLS-SRTP-Transport.
 - Galerie mit bis zu 30 Teilnehmern; keine automatische Begrenzung auf wenige sichtbare Kameras.
-- Niedrigere Videoauflösung und Bildrate bei ausgeschaltetem Mikrofon; höhere Qualitätsbudgets bei eingeschaltetem Mikrofon. Der Browser darf die tatsächliche Qualität anpassen.
+- Kameraauflösung „Auto“ (nach Teilnehmerzahl, gemessener Verbindung, Rechenzeit und Kamera, mit Hysterese) oder fest 360p, 540p, 720p; die Wahl bleibt im Browser gespeichert. Ab neun Teilnehmern begrenzen die sparsamen Profile für große Runden. Der Browser darf die tatsächliche Qualität anpassen.
 - Lokale Hintergrundverarbeitung mit ONNX Runtime Web/WASM und einem mitgelieferten Selfie-Segmentation-Modell. Keine MediaPipe-Laufzeit.
 - Übertragung ausschließlich des zusammengesetzten Kamerabildes oder eines Platzhalters. Ausfälle geben niemals den ursprünglichen Kamerastream frei.
 - Auf ausdrücklichen Wunsch „Hintergrund nicht ersetzen“: Die anderen sehen dann den echten Hintergrund. Die App wählt das nie selbst; nach dem Verlassen gilt wieder der Ersatz.

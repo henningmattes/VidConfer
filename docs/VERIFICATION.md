@@ -13,8 +13,8 @@ Dies ist weder ein Test mit 30 getrennten physischen Geräten noch ein Internet-
 | Prüfung                                                                                         | Ergebnis                                                                                          |
 | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | `npm run build`                                                                                 | Vue-/Server-Typprüfung und beide Produktionsbuilds erfolgreich                                    |
-| `npm test`                                                                                      | 88 Prüfungen erfolgreich                                                                          |
-| `npm run test:e2e` mit `E2E_PORT=4470`                                                          | 16 Browserprüfungen erfolgreich                                                                   |
+| `npm test`                                                                                      | NNU Prüfungen erfolgreich                                                                         |
+| `npm run test:e2e` mit `E2E_PORT=4450`                                                          | 20 Browserprüfungen erfolgreich                                                                   |
 | `npx prettier --check` auf allen geänderten Dateien                                             | Formatierung eingehalten                                                                          |
 | `npm audit --omit=dev`                                                                          | Keine gemeldeten Schwachstellen in Laufzeitabhängigkeiten zum Prüfzeitpunkt                       |
 | `docker compose --env-file deploy/production.env.example -f deploy/compose.yaml config --quiet` | Konfiguration gültig                                                                              |
@@ -38,10 +38,10 @@ Mit dem Stummschalten (12. Dezember 2026) kamen sieben Komponenten-/Integrations
 
 Gegenprobe Stummschalten: neun absichtlich wieder eingebaute Lücken (Bitten über Gastkanäle, fehlende Erkennung von Wiederholungen, fehlende Prüfung des Beitrittszeitpunkts, Gastgeber schaltet sich selbst stumm, fehlende Sitzungsbindung, fehlende Zielbindung, fehlende Raumbindung, 45 statt 15 Sekunden Gültigkeit, Einzelbitte an alle statt nur an das Ziel) ließen jeweils mindestens einen Komponententest fehlschlagen. Ohne Kanalprüfung und Wiederholungserkennung schlug außerdem Browserprüfung 16 an der Wiederholung des echten Tokens fehl.
 
-Die 16 Browserprüfungen umfassen:
+Die 20 Browserprüfungen umfassen:
 
 1. Responsive Einstiegsseite ohne horizontalen Überlauf sowie Manifest, Icons und Service Worker.
-2. Zwei geschützte Personenbilder mit echtem Modell, Hintergrundpixelvergleich, Mikrofon-abhängige Kameraqualität, zwei gleichzeitige synthetische Fenster, einzelne Freigabe beenden, Wiederverbindung in einem gesperrten Raum und sicherer Ausfall des Modell-Workers.
+2. Zwei geschützte Personenbilder mit echtem Modell, Hintergrundpixelvergleich, mindestens 640 × 360 mit „Auto“ bei stummem Mikrofon, zwei gleichzeitige synthetische Fenster, einzelne Freigabe beenden, Wiederverbindung in einem gesperrten Raum und sicherer Ausfall des Modell-Workers.
 3. Ablehnung eines falschen Passworts ohne Konto oder unberechtigte Teilnahme.
 4. Ein eigenes Hintergrundbild ersetzt den Raum hinter der Person beim Empfänger.
 5. Teilnehmer entfernen, alte Einladung sperren, neue Einladung verwenden, kein neues Zugangstoken beim entfernten Gerät und fortgesetzte Gast-zu-Gast-Medien nach dem Verlassen des Gastgebers.
@@ -56,10 +56,36 @@ Die 16 Browserprüfungen umfassen:
 14. Ein manipulierter Gast sendet über seinen echten Datenkanal: übergroße Teile, freie Farben und Stärken, Koordinaten außerhalb der Fläche, angebliche Urheber und Rollen (alle verworfen; ein gültiger Strich danach kommt an), ein mit fremdem Schlüssel signiertes Löschen (abgewiesen, Hinweis), ein nicht angefordertes Abbild (ignoriert), eine gefälschte Whiteboard-Regel (abgewiesen) und unter „Nur Gastgeber“ einen eigenen Strich und ein Entfernen (von allen Empfängern verworfen). Das echte Löschen des Gastgebers erreicht alle, auch den Manipulierten; dessen Wiederholung später löscht neu gezeichnete Striche nicht.
 15. „Hintergrund nicht ersetzen“ zeigt beim Empfänger das echte Kamerabild, eine Farbe schaltet den Ersatz wieder ein; keine unbearbeitete Kameraquelle wird angehängt.
 16. Stummschalten zu dritt: Ein Gast sieht im Menü nur „Nur für mich stummschalten“ und kein „Alle stummschalten“; Escape schließt das Menü und gibt den Fokus zurück. Der Gastgeber öffnet das Menü an Annas Kachel nur mit der Tastatur (Enter, Pfeiltasten) und wählt „Für alle stummschalten (Gastgeber)“; Tooltips nennen die Wirkung. Annas Mikrofon ist danach bei allen aus, sie erhält den Hinweis über `aria-live`, die übrigen Mikrofone bleiben an; bei ausgeschaltetem Mikrofon bietet das Menü keine Aktion „für alle“. Anna schaltet selbst wieder ein, der Hinweis verschwindet. Ein manipulierter Gast schickt über seine echten Kanäle mit fremdem Schlüssel signierte Bitten (ignoriert). „Alle stummschalten“ schaltet beide Gäste bei allen aus, nicht den Gastgeber; die Teilnehmerliste zeigt dasselbe. Der Gast wiederholt danach das echte Token des Gastgebers an Anna (ignoriert). „Nur für mich stummschalten“ setzt nur beim Gast das Audioelement von Anna stumm, nicht beim Gastgeber und nicht für andere Personen; Annas Mikrofon bleibt für alle an; „Für mich wieder hörbar machen“ hebt es auf.
+17. Die gewählte Kameraauflösung (360p, 720p, 540p ohne Hintergrundersatz) kommt beim Gegenüber an; Anzeige und Speicherung der Wahl.
+18. Freistellungsqualität auf drei synthetischen Szenen mit exakter Referenz in vier Ausgabegrößen (siehe unten).
+19. Keine Spur hinter einer schnell bewegten Person.
+20. Zeit je Bild im Worker für 320 × 180 bis 1920 × 1080.
 
-Die Browserprüfungen liefen am 12. Dezember 2026 mit `E2E_PORT=4470` gegen einen eigens gestarteten Dienst, nicht gegen eine laufende Instanz. Weil der Dienst höchstens sechs neue Räume pro Minute und Adresse anlegt, wartet `createRoom` bei einer 429-Antwort das Zeitfenster ab; der gesamte Lauf dauerte rund 2,3 Minuten.
+Die Browserprüfungen liefen am 12. Dezember 2026 mit `E2E_PORT=4450` gegen einen eigens gestarteten Dienst, nicht gegen eine laufende Instanz. Weil der Dienst höchstens sechs neue Räume pro Minute und Adresse anlegt, wartet `createRoom` bei einer 429-Antwort das Zeitfenster ab; der gesamte Lauf dauerte rund 2,5 Minuten.
 
 Die Browser-Instrumentierung vergleicht die ursprünglichen Kameratracks mit den an `RTCPeerConnection` übergebenen Tracks. In diesen Prüfungen wurde keine unbearbeitete Kameraquelle angehängt. Zusätzlich werden unerwartete externe HTTP-Anfragen und JavaScript-Seitenfehler geprüft. Das ist ein konkreter Regressionsnachweis, keine allgemeine formale Sicherheitsgarantie.
+
+## Freistellung und Sendeauflösung (Branch `feature/freistellung`)
+
+`tests/browser/matte.spec.ts` treibt den echten Worker des Produktionsbuilds wie `camera.ts`: Bild für Bild, mit dem echten Modell. Die Szenen (`tests/browser/matte-lab.js`) setzen die gemeinfreie Astronautin entlang eines festen Umrisses (`tests/fixtures/astronaut-person.json`, GrabCut aus einer Handskizze, von Hand korrigiert und bei 4- und 8-facher Vergrößerung geprüft) vor synthetische Räume mit Gegenständen an den Schultern: Regal mit Vase und Pflanze („shelf“), Fenster mit Monitor und Pflanze („window“) und ein absichtlich gemeines Streifenmuster in Anzug- und Haarfarben mit schwarzem Kasten an der Schulter („pattern“). Die Referenzmaske ist damit exakt. Das Alpha wird aus zwei Ausgaben über schwarzem und weißem Hintergrund zurückgerechnet. Gemessen werden IoU, Kantenfehler (mittlerer Alphafehler im Band von 6 px bei 1280 Breite), Leckfläche (Anteil echter Hintergrundpixel außerhalb des Bands mit Alpha über 0,1), Verlust und die Ausdehnung der Maske gegenüber der Referenz (Seitenverhältnis).
+
+Vorher (alter Worker, Messung mit demselben Test) und nachher bei 640 × 360:
+
+| Szene   | IoU vorher → nachher | Kantenfehler  | Leckfläche      |
+| ------- | -------------------- | ------------- | --------------- |
+| shelf   | 0,966 → 0,984        | 0,255 → 0,136 | 0,24 % → 0,03 % |
+| window  | 0,972 → 0,986        | 0,222 → 0,119 | 0,15 % → 0,01 % |
+| pattern | 0,807 → 0,797        | 0,388 → 0,365 | 4,3 % → 5,8 %   |
+
+Bei 1280 × 720 lag der rechte Maskenrand der Szene „shelf“ vorher 28 px außerhalb der Person, nachher 2 px. In „pattern“ hält das Modell den schwarzen Kasten an der Schulter weiterhin für Person; nachher ist er scharf statt verschmiert ausgeschnitten (Leckfläche bei 1280 × 720 6,2 % → 5,9 %, bei 640 × 360 4,3 % → 5,8 %). Das ist ein semantischer Modellfehler, den nur ein anderes Modell behebt (`docs/FREISTELLUNG-PLAN.md`). Der Test sichert für diese Szene nur, dass sie nicht schlechter als vorher wird, für die beiden anderen enge Grenzen. Eine schnelle Seitwärtsbewegung (40 px je Bild bei 1280) hinterlässt keine Spur (Leckfläche unter 1 %). Bilder liegen nach dem Lauf in `artifacts/matte`, zwei verkleinerte Vergleiche in `docs/images`.
+
+Zeit je Bild im Worker, Median (p95), i7-13700KF, Chromium 158, WASM ein Thread; vorher in Klammern dahinter: 320 × 180 11,2 (11,7) ms [7,7], 640 × 360 12,4 (12,9) ms [8,2], 960 × 540 14,8 (15,2) ms [9,9], 1280 × 720 17,5 (18,2) ms [11,7], 1920 × 1080 26,0 (26,8) ms [17,0]. Bilder mit Ganzbildprüfung (einmal je Sekunde) erreichen bei 1280 × 720 bis 26 ms. Bei 20 Bildern/s stehen 50 ms zur Verfügung. Der Test lässt in CI höchstens 50 ms im Median zu, weil CI-Rechner schwanken.
+
+`tests/matte.test.ts` (8 Prüfungen) deckt unverzerrte Modelleingabe, sicheres Scheitern bei ungültiger Modellausgabe, Kanten am echten Bildrand statt am Modellraster, Inselentfernung mit erhaltener zweiter Person, zeitliche Glättung ohne Nachziehen, Wahl und Stabilität des Personenbereichs und das Löschen des Alphas außerhalb des Bereichs ab. Gegenprobe: Ohne Kantenverfeinerung, Inselentfernung und Glättung schlagen drei dieser Prüfungen fehl.
+
+`tests/quality.test.ts` (9 Prüfungen) prüft die Auflösungslogik: unveränderte Profile großer Runden als Grenzen, feste Stufen auch bei stummem Mikrofon und ihre Grenze über acht Personen, Start bei 540p und Obergrenzen nach Teilnehmerzahl und Kamera, Herunterstufen erst nach zwei schlechten Messungen (sofort bei starkem Verlust), höchstens ein Wechsel je 10 s, Hochstufen nach 20 s Reserve, verdoppelte Wartezeit nach einem zurückgenommenen Hochstufen, kein Pendeln bei wechselnden Messungen und kein Herunterstufen während des Hochfahrens der Encoder. Die Browserprüfung „chosen camera resolution“ wählt beim Gast 360p, 720p und ohne Hintergrundersatz 540p und prüft `videoWidth` beim Gastgeber (640, 1280, 960), die Anzeige der gesendeten Größe und die Speicherung in `localStorage`.
+
+Nicht geprüft: echte Webcams und Lichtverhältnisse, Bewegungsunschärfe, Haare vor unruhigem Hintergrund, Brillen, Hände, mehrere echte Personen; Mobilgeräte und schwache Laptops; das Verhalten von „Auto“ bei echten Engpässen (Paketverlust und knapper Upload wurden nur in Unit-Tests simuliert, nicht in einem echten Netz); Firefox und Safari (dort fehlt teils `availableOutgoingBitrate`; „Auto“ verlässt sich dann auf Verlust und Encoder-Begrenzung).
 
 ## 30 Kameras und zwei Freigaben
 

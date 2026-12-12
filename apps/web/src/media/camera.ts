@@ -1,3 +1,12 @@
+import {
+  AutoQuality,
+  fixedProfile,
+  type Observation,
+  type Profile,
+  type ResolutionChoice,
+  type Room,
+} from './quality.ts';
+
 const protectedTracks = new WeakSet<MediaStreamTrack>();
 const ORIGINAL_BACKGROUND =
   'Hintergrund wird nicht ersetzt: Andere sehen deinen echten Hintergrund.';
@@ -46,9 +55,12 @@ export class ProtectedCamera {
   private pending = false;
   private timer?: ReturnType<typeof setTimeout>;
   private watchdog?: ReturnType<typeof setTimeout>;
-  private highQuality = false;
+  private microphoneOn = false;
   private participants = 1;
   private openMicrophones = 0;
+  private choice: ResolutionChoice = 'auto';
+  private readonly auto = new AutoQuality();
+  private workerMs?: number;
   private backgroundGeneration = 0;
   private frames = 0;
   private notifiedAt = 0;
@@ -65,9 +77,11 @@ export class ProtectedCamera {
     frames: 0,
   };
   onStatus?: (status: CameraStatus) => void;
+  /** Called when the sending profile changes. */
+  onProfile?: (profile: Profile) => void;
   constructor() {
-    this.canvas.width = this.outputWidth;
-    this.canvas.height = (this.outputWidth * 9) / 16;
+    this.canvas.width = this.profile.width;
+    this.canvas.height = this.profile.height;
     this.context = this.canvas.getContext('2d', { alpha: false })!;
     this.placeholder();
     this.stream =
@@ -135,6 +149,8 @@ export class ProtectedCamera {
             this.context.globalCompositeOperation = 'source-over';
             this.context.drawImage(m.image, 0, 0, this.canvas.width, this.canvas.height);
             this.frames++;
+            this.workerMs =
+              this.workerMs === undefined ? m.elapsed : this.workerMs * 0.9 + m.elapsed * 0.1;
             this.update('ready', 'Hintergrund wird auf diesem Gerät ersetzt.', m.elapsed);
           }
           m.image.close();
@@ -184,6 +200,7 @@ export class ProtectedCamera {
         return;
       }
       this.raw = raw;
+      this.workerMs = undefined;
       this.video.srcObject = raw;
       await this.video.play();
       if (generation !== this.generation) {
@@ -191,6 +208,11 @@ export class ProtectedCamera {
         return;
       }
       this.running = true;
+      // "Auto" never sends more than the camera delivers.
+      const before = this.key;
+      this.auto.settle(performance.now());
+      this.constrainAuto();
+      this.resize(before);
       this.stream.getVideoTracks().forEach((t) => {
         t.enabled = true;
       });
@@ -207,32 +229,31 @@ export class ProtectedCamera {
       throw error;
     }
   }
-  get frameRate() {
-    if (this.participants > 16 && this.openMicrophones > 12) return this.highQuality ? 3 : 2;
-    return this.highQuality
-      ? this.crowded
-        ? 6
-        : this.participants > 8
-          ? 12
-          : 20
-      : this.participants > 8
-        ? 5
-        : 8;
+  private get room(): Room {
+    return {
+      participants: this.participants,
+      openMicrophones: this.openMicrophones,
+      microphoneOn: this.microphoneOn,
+    };
   }
-  private get crowded() {
-    return this.participants > 16 && this.openMicrophones > 4;
+  /** The current sending profile: size, frame rate and bitrate per peer. */
+  get profile(): Profile {
+    return this.choice === 'auto'
+      ? this.auto.profile(this.room)
+      : fixedProfile(this.choice, this.room);
+  }
+  get resolution(): ResolutionChoice {
+    return this.choice;
+  }
+  /** Why "auto" last changed the level, for the local connection view. */
+  get autoReason() {
+    return this.auto.reason;
+  }
+  get frameRate() {
+    return this.profile.frameRate;
   }
   get bitrate() {
-    if (this.participants > 16 && this.openMicrophones > 12)
-      return this.highQuality ? 120_000 : 40_000;
-    if (this.highQuality) return this.crowded ? 180_000 : 500_000;
-    // Up to eight participants a muted camera gets 640 × 360. Below about 300 kbit/s
-    // Chromium starts the encoder at no more than 320 × 240, so the budget is 300 kbit/s.
-    return this.crowded ? 60_000 : this.participants > 8 ? 100_000 : 300_000;
-  }
-  private get outputWidth() {
-    if (this.highQuality) return this.crowded ? 384 : this.participants > 8 ? 640 : 1280;
-    return this.participants > 8 ? 320 : 640;
+    return this.profile.bitrate;
   }
   private schedule() {
     clearTimeout(this.timer);
@@ -331,24 +352,71 @@ export class ProtectedCamera {
       /* prepare() has already turned the camera off and reported the error. */
     }
   }
-  private resize() {
-    const width = this.outputWidth;
-    if (this.canvas.width !== width) {
-      this.canvas.width = width;
-      this.canvas.height = (width * 9) / 16;
+  private get key() {
+    const p = this.profile;
+    return `${p.width}:${p.frameRate}:${p.bitrate}`;
+  }
+  // Applies the current profile; returns true when it changed.
+  private resize(before: string): boolean {
+    const profile = this.profile;
+    if (this.canvas.width !== profile.width || this.canvas.height !== profile.height) {
+      this.canvas.width = profile.width;
+      this.canvas.height = profile.height;
+      // Never an empty or stale frame after a size change: the placeholder until the
+      // next composed (or, by explicit choice, original) picture.
       this.placeholder();
     }
+    if (before === this.key) return false;
+    this.onProfile?.(profile);
+    return true;
   }
-  setQuality(microphoneOn: boolean) {
-    this.highQuality = microphoneOn;
-    this.resize();
+  private constrainAuto() {
+    if (this.choice === 'auto')
+      this.auto.constrain(
+        this.room,
+        this.running ? this.video.videoHeight : undefined,
+        performance.now(),
+      );
+  }
+  /** The microphone only matters for the limits of rooms with more than eight people. */
+  setMicrophoneOn(microphoneOn: boolean): boolean {
+    const before = this.key;
+    this.microphoneOn = microphoneOn;
+    this.constrainAuto();
+    return this.resize(before);
   }
   setParticipantCount(count: number, openMicrophones = 0): boolean {
-    const before = `${this.outputWidth}:${this.frameRate}:${this.bitrate}`;
+    const before = this.key;
+    if (count !== this.participants) this.auto.settle(performance.now());
     this.participants = count;
     this.openMicrophones = openMicrophones;
-    this.resize();
-    return before !== `${this.outputWidth}:${this.frameRate}:${this.bitrate}`;
+    this.constrainAuto();
+    return this.resize(before);
+  }
+  /** The user's choice of sending resolution; returns true when the profile changed. */
+  setResolution(choice: ResolutionChoice): boolean {
+    const before = this.key;
+    this.choice = choice;
+    this.constrainAuto();
+    return this.resize(before);
+  }
+  /**
+   * Network statistics of the last few seconds (see mesh.ts). Lets "auto" step
+   * down on overload and up with headroom; returns true when the profile changed.
+   */
+  observe(network: Omit<Observation, 'now' | 'workerMs' | 'cameraHeight'>): boolean {
+    if (this.choice !== 'auto') return false;
+    const before = this.key;
+    this.auto.observe(
+      {
+        ...network,
+        now: performance.now(),
+        workerMs: this.running && this.replace ? this.workerMs : undefined,
+        cameraHeight: this.running ? this.video.videoHeight || undefined : undefined,
+      },
+      this.room,
+    );
+    return this.resize(before);
   }
   async setBackground(color: string, file?: Blob) {
     const generation = ++this.backgroundGeneration;

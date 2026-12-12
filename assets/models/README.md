@@ -17,16 +17,22 @@ Ursprung aus. Die URLs in den Nachweisdateien sind Bezugsquellen für Entwickler
 keine Laufzeit-Abhängigkeiten. MediaPipe und Transformers.js sind nicht erforderlich.
 Vor dem Erzeugen einer Sitzung muss die Anwendung die SHA-256-Prüfsumme kontrollieren.
 
-1. Ein lokales RGB-Kamerabild bilinear auf 256 × 256 Pixel skalieren. Das Modell
-   erwartet hier eine gestreckte quadratische Eingabe, kein Letterboxing.
+1. Einen Bildausschnitt auf 256 × 256 Pixel bringen. Die Upstream-Konfiguration
+   (`preprocessor_config.json`) und MediaPipe strecken das ganze Bild; die
+   Modellkarte nennt nur „256 × 256 × 3“. VidConfer streckt nicht: Es skaliert
+   einen etwa quadratischen Ausschnitt um die Person unverzerrt hinein und füllt
+   den Rest mit wiederholten Randpixeln. Auf synthetischen Szenen mit exakter
+   Referenzmaske war das deutlich genauer als das gestreckte 16:9-Bild (siehe
+   `docs/VERIFICATION.md`). Die Maske wird exakt auf denselben Ausschnitt
+   zurückgerechnet.
 2. Ein `Float32Array` mit `3 * 256 * 256` Werten anlegen: zuerst die vollständige
    rote Ebene, danach grün und blau. Jeden 8-Bit-Kanalwert durch 255 teilen.
    Keine Mittelwertsubtraktion, keine Standardabweichungsnormalisierung.
 3. `pixel_values` als `float32`-Tensor `[1, 3, 256, 256]` übergeben.
 4. `alphas` ist bereits eine Vordergrundwahrscheinlichkeit in `[0, 1]`, Form
    `[1, 1, 256, 256]`. Keine zusätzliche Sigmoid- oder Softmax-Funktion anwenden.
-5. Die Maske auf die Größe desselben Kamerabildes skalieren und lokal mit dem
-   gewünschten Hintergrund zusammensetzen. Ausschließlich das fertige Bild darf
+5. Die Maske mit dem Kamerabild als Leitbild auf Ausgabegröße verfeinern und lokal
+   mit dem gewünschten Hintergrund zusammensetzen. Ausschließlich das fertige Bild darf
    in den Canvas-Ausgabestream gelangen. Bei Fehlern einen Platzhalter verwenden.
 
 `model-manifest.json` enthält die maschinenlesbaren Angaben. `inspection.json`

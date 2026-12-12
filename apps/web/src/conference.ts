@@ -81,6 +81,9 @@ import { Board, strokeKey, type BoardChange, type Stroke } from './whiteboard.ts
 import { LocalMedia, type LocalStream } from './media/local.ts';
 import { Mesh, type ChatSender, type NetworkStats, type PeerView } from './media/mesh.ts';
 import type { CameraStatus } from './media/camera.ts';
+import { isResolutionChoice, type ResolutionChoice } from './media/quality.ts';
+
+const RESOLUTION_KEY = 'vidconfer-resolution';
 
 type AdmissionRequest = Pick<Admission, 'peer' | 'session' | 'name' | 'key'>;
 export interface WaitingGuest {
@@ -221,7 +224,19 @@ export class Conference {
       roundTripMs: 0,
       connected: 0,
       total: 0,
+      sendWidth: 0,
+      sendHeight: 0,
+      availableKbps: 0,
+      lossPercent: 0,
     } as NetworkStats,
+    // Sending resolution of the camera: the user's choice and the current profile.
+    resolution: {
+      choice: 'auto' as ResolutionChoice,
+      width: 960,
+      height: 540,
+      frameRate: 15,
+      reason: '',
+    },
     leftReason: 'Du hast die Konferenz verlassen.',
     // Host-signed settings from the current room state.
     waitingRoom: false,
@@ -492,9 +507,46 @@ export class Conference {
       this.media.onCameraStatus = (status) => {
         this.state.camera = status;
       };
+      const camera = this.media.camera;
+      camera.onProfile = () => {
+        this.showProfile();
+        this.mesh?.refreshQuality();
+      };
+      // The resolution choice is a harmless preference and is kept on this device.
+      let stored: string | null = null;
+      try {
+        stored = localStorage.getItem(RESOLUTION_KEY);
+      } catch {
+        /* Storage may be unavailable. */
+      }
+      camera.setResolution(isResolutionChoice(stored) ? stored : 'auto');
+      this.showProfile();
       this.state.localStreams = [...this.media.streams.values()];
     }
     void this.refreshDevices();
+  }
+  private showProfile() {
+    const camera = this.media?.camera;
+    if (!camera) return;
+    const { width, height, frameRate } = camera.profile;
+    this.state.resolution = {
+      choice: camera.resolution,
+      width,
+      height,
+      frameRate,
+      reason: camera.autoReason,
+    };
+  }
+  setResolution(choice: string) {
+    if (!isResolutionChoice(choice) || !this.media) return;
+    try {
+      localStorage.setItem(RESOLUTION_KEY, choice);
+    } catch {
+      /* The choice still applies to this session. */
+    }
+    this.media.camera.setResolution(choice);
+    this.showProfile();
+    this.mesh?.refreshQuality();
   }
   async refreshDevices() {
     try {
