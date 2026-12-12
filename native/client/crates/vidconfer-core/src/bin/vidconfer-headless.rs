@@ -345,6 +345,9 @@ fn main() -> ExitCode {
         "muteNotices": mute_notices,
         "certificates": v.certificates,
         "relayConnections": v.relay_connections,
+        "inviteRenewals": v.invite_renewals,
+        // Only a hash: the link itself is a secret.
+        "guestLinkHash": v.guest_link.as_deref().map(vidconfer_core::protocol::secret_hash),
         "chatSent": chats_sent,
         "chat": v.chat,
         "errors": v.errors,

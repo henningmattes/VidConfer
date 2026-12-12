@@ -395,6 +395,8 @@ pub enum AdminAction {
     WaitingRoom,
     Chat,
     Whiteboard,
+    /// Renews access token and invitation secret like `Remove`, without removing anybody.
+    Rotate,
 }
 
 impl AdminAction {
@@ -408,6 +410,7 @@ impl AdminAction {
             "waiting-room" => Some(AdminAction::WaitingRoom),
             "chat" => Some(AdminAction::Chat),
             "whiteboard" => Some(AdminAction::Whiteboard),
+            "rotate" => Some(AdminAction::Rotate),
             _ => None,
         }
     }

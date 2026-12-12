@@ -46,6 +46,8 @@ pub const DENIED_TEXT: &str = "Der Gastgeber hat deine Teilnahme abgelehnt.";
 pub const MUTED_TEXT: &str = "Der Gastgeber hat dein Mikrofon stummgeschaltet.";
 pub const LEFT_TEXT: &str = "Du hast die Konferenz verlassen.";
 const REMOVED_TEXT: &str = "Der Gastgeber hat deine Teilnahme beendet.";
+pub const INVITE_RENEWED_TEXT: &str =
+    "Der Gastgeber hat den Einladungslink erneuert. Dieser Link gilt nicht mehr; bitte um den aktuellen Link.";
 pub const OUTDATED_TEXT: &str =
     "Diese Version von VidConfer für Windows passt nicht mehr zum Server. Bitte die App aktualisieren.";
 const UNREACHABLE_TEXT: &str =
@@ -185,6 +187,8 @@ pub struct Session {
     sink: Option<SplitSink<Socket, Message>>,
     /// The current relay connection has proven the session key (or needs no proof).
     proven: bool,
+    /// The relay closed this not yet admitted connection because the access token changed.
+    reauthenticating: bool,
     certificate: Option<String>,
     authenticated: bool,
     joined: bool,
@@ -323,6 +327,7 @@ impl Session {
             runtime,
             sink: None,
             proven: false,
+            reauthenticating: false,
             certificate: None,
             authenticated: false,
             joined: false,
@@ -602,6 +607,10 @@ impl Session {
         }
         // 1008 is a final rejection. Any other code, including 1013 for a socket the server
         // still holds open from before a network drop, leads to another attempt.
+        // A connection without admission is closed when the host renews the access token.
+        if code == 1013 && reason == "reauthenticate" {
+            self.reauthenticating = true;
+        }
         if code == 1008 && reason == "denied" {
             self.leave_with(DENIED_TEXT);
             return;
@@ -643,6 +652,7 @@ impl Session {
                     self.send(json!({ "type": "possession", "proof": proof })).await;
                 }
                 self.proven = true;
+                self.reauthenticating = false;
                 self.signal_online = true;
                 self.reconnect_attempts = 0;
                 self.host_online = message.get("hostPeer").is_some_and(|h| !h.is_null());
@@ -723,6 +733,11 @@ impl Session {
                 "denied" => self.leave_with(DENIED_TEXT),
                 // The relay speaks a newer protocol than this client; only an update helps.
                 "outdated" => self.leave_with(OUTDATED_TEXT),
+                // Closed for a new access token and now refused: the invitation was renewed.
+                "auth" if self.reauthenticating && !self.authenticated => {
+                    self.notify(INVITE_RENEWED_TEXT);
+                    self.shared.update(|v| v.error = INVITE_RENEWED_TEXT.to_owned());
+                }
                 _ => {
                     let text = crate::link::clean_message(&field("message"));
                     self.notify(text.clone());
@@ -881,7 +896,13 @@ impl Session {
         }
         let fresh = self.room_state.as_ref().is_none_or(|s| command.state.version > s.version);
         let mut secret_changed = false;
-        if command.action == proto::AdminAction::Remove && command.access_token.is_some() {
+        // A removal and a renewal without removal (`rotate`) both replace the access token
+        // and the invitation secret; later reconnects must use the new token.
+        let renews = matches!(command.action, proto::AdminAction::Remove | proto::AdminAction::Rotate);
+        if renews && command.access_token.is_some() {
+            if fresh {
+                self.shared.update(|v| v.invite_renewals += 1);
+            }
             self.cfg.link.invite.access_token = command.access_token.clone().unwrap_or_default();
             match (secret, &command.secret_hash) {
                 (Some(secret), Some(hash)) if proto::js::is_token(secret) && proto::secret_hash(secret) == *hash => {

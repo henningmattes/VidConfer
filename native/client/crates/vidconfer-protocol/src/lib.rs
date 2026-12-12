@@ -570,6 +570,12 @@ pub fn verify_admin_at(
                 && matches!(p.get("accessToken"), Some(Value::String(t)) if is_token(t))
                 && matches!(p.get("secretHash"), Some(Value::String(t)) if is_token(t))
         }
+        // A renewal without removal names nobody, but renews like a removal.
+        AdminAction::Rotate => {
+            !p.contains_key("target")
+                && matches!(p.get("accessToken"), Some(Value::String(t)) if is_token(t))
+                && matches!(p.get("secretHash"), Some(Value::String(t)) if is_token(t))
+        }
         AdminAction::WaitingRoom => matches!(p.get("waitingRoom"), Some(Value::Bool(_))),
         AdminAction::Chat => p.get("chat").and_then(Value::as_str).and_then(ChatMode::parse).is_some(),
         AdminAction::Whiteboard => {

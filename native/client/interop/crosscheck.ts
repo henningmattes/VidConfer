@@ -34,6 +34,7 @@ import {
   signAdmin,
   signChatDeletion,
   signMute,
+  signPossession,
   signRenewal,
   signSignal,
   verifyAdmin,
@@ -41,6 +42,7 @@ import {
   verifyChatDeletion,
   verifyInvitationProof,
   verifyMute,
+  verifyPossession,
   verifyRenewal,
   verifySignal,
 } from '../../../packages/protocol/crypto.ts';
@@ -188,6 +190,13 @@ const remove: AdminCommand = {
 const waiting: AdminCommand = { ...lock, action: 'waiting-room', waitingRoom: true };
 const chatHost: AdminCommand = { ...lock, action: 'chat', chat: 'host' };
 const chatId = crypto.randomUUID();
+const challenge = randomSecret();
+const rotate: AdminCommand = {
+  ...lock,
+  action: 'rotate',
+  accessToken: randomSecret(),
+  secretHash: await secretHash(randomSecret()),
+};
 const deletion = await signChatDeletion(invite, { peer: alice.id, message: chatId });
 const muteBob = await signMute(invite, { peer: bob.id, session: bob.session });
 const goodChat = { type: 'chat', id: chatId, sentAt: Date.now(), text: ' Hallo\r\nWelt‮ ' };
@@ -333,6 +342,12 @@ const cases = [
     recipient,
     expect: false,
   },
+  { name: 'possession ok', kind: 'possession', token: await signPossession(alice, invite.roomId, challenge), peer: alice.id, session: alice.session, challenge, expect: true },
+  { name: 'possession other challenge', kind: 'possession', token: await signPossession(alice, invite.roomId, randomSecret()), peer: alice.id, session: alice.session, challenge, expect: false },
+  { name: 'possession of another participant', kind: 'possession', token: await signPossession(bob, invite.roomId, challenge), peer: alice.id, session: alice.session, challenge, expect: false },
+  { name: 'renewal is no possession', kind: 'possession', token: await signRenewal(alice, invite.roomId), peer: alice.id, session: alice.session, challenge, expect: false },
+  { name: 'admin rotate', kind: 'admin', token: await signAdmin(invite, rotate), expect: true },
+  { name: 'admin rotate with target', kind: 'admin', token: await signAdmin(invite, { ...rotate, target: bob.id }), expect: false },
   { name: 'admin token is no mute', kind: 'mute', token: await signAdmin(invite, lock), recipient, expect: false },
   ...chatPayloads.map(([name, payload, expect]) => ({ name: `chat payload ${name}`, kind: 'chatPayload', payload, expect })),
   ...iceLists.map(([name, servers, expect]) => ({ name: `ice servers ${name}`, kind: 'iceServers', servers, expect })),
@@ -381,6 +396,7 @@ const produced = rust({
   recipient: { id: alice.id, session: alice.session },
   roomExpiresAt: Date.now() + 120_000,
   signals: 32,
+  challenge,
 });
 const request = await verifyInvitationProof(produced.proof, invite);
 assert.equal(request.peer, produced.identity.id);
@@ -420,6 +436,18 @@ assert.equal((await verifyMute(produced.muteOne, invite.hostPublic, invite.roomI
 await assert.rejects(verifyMute(produced.muteOne, invite.hostPublic, invite.roomId, bob));
 assert.equal((await verifyMute(produced.muteAll, invite.hostPublic, invite.roomId, bob)).scope, 'all');
 checked += 4;
+const proven = await verifyPossession(produced.possession, {
+  room: invite.roomId,
+  peer: produced.identity.id,
+  session: produced.identity.session,
+  challenge,
+});
+assert.deepEqual(proven, { kty: 'EC', crv: 'P-256', x: produced.identity.publicKey.x, y: produced.identity.publicKey.y });
+await assert.rejects(verifyPossession(produced.possession, { room: invite.roomId, peer: produced.identity.id, session: produced.identity.session, challenge: randomSecret() }));
+const rotated = await verifyAdmin(produced.rotate.token, invite.hostPublic, invite.roomId);
+assert.equal(rotated.action, 'rotate');
+assert.equal(rotated.accessToken, produced.rotate.command.accessToken);
+checked += 3;
 assert.equal(await secretHash(produced.secretHash.input), produced.secretHash.hash);
 assert.equal(produced.hostLink, hostLink, 'Rust inviteUrl(host) is byte-identical');
 assert.equal(produced.guestLink, guestLink, 'Rust inviteUrl(guest) is byte-identical');
@@ -430,7 +458,7 @@ console.log(
   JSON.stringify({
     ok: true,
     tsTokensCheckedByRust: cases.length,
-    rustTokensCheckedByTs: produced.signals.length + produced.admin.length + 6,
+    rustTokensCheckedByTs: produced.signals.length + produced.admin.length + 8,
     assertions: checked,
     highS: { typescript: tsHighS, rust: rustHighS, of: 32 },
   }),

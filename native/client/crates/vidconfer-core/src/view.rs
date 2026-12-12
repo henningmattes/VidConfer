@@ -146,6 +146,8 @@ pub struct View {
     pub certificates: u32,
     /// How often the relay connection was established in this call (1 + reconnects).
     pub relay_connections: u32,
+    /// Host commands that renewed the invitation (removal or `rotate`) in this call.
+    pub invite_renewals: u32,
 }
 
 impl Default for View {
@@ -176,6 +178,7 @@ impl Default for View {
             errors: Vec::new(),
             certificates: 0,
             relay_connections: 0,
+            invite_renewals: 0,
         }
     }
 }
@@ -208,5 +211,6 @@ impl View {
         self.errors.clear();
         self.certificates = 0;
         self.relay_connections = 0;
+        self.invite_renewals = 0;
     }
 }

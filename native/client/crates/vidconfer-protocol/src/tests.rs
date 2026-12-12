@@ -338,6 +338,29 @@ fn newer_admin_actions_need_their_setting() {
 }
 
 #[test]
+fn rotation_renews_like_a_removal_without_target() {
+    let f = fixture();
+    let room = &f.invite.room_id;
+    let secret = random_secret();
+    let rotate = AdminCommand {
+        state: RoomState { version: 1, ..state() },
+        room: room.clone(),
+        action: AdminAction::Rotate,
+        target: None,
+        access_token: Some(random_secret()),
+        secret_hash: Some(secret_hash(&secret)),
+    };
+    let verified = verify_admin(&sign_admin(&f.invite, &rotate).unwrap(), &f.invite.host_public, room).unwrap();
+    assert_eq!(verified, rotate);
+    let with_target = AdminCommand { target: Some(f.alice.id.clone()), ..rotate.clone() };
+    assert!(verify_admin(&sign_admin(&f.invite, &with_target).unwrap(), &f.invite.host_public, room).is_err());
+    let without_token = AdminCommand { access_token: None, ..rotate.clone() };
+    assert!(verify_admin(&sign_admin(&f.invite, &without_token).unwrap(), &f.invite.host_public, room).is_err());
+    let without_hash = AdminCommand { secret_hash: None, ..rotate };
+    assert!(verify_admin(&sign_admin(&f.invite, &without_hash).unwrap(), &f.invite.host_public, room).is_err());
+}
+
+#[test]
 fn chat_deletions_come_only_from_the_host() {
     let f = fixture();
     let room = &f.invite.room_id;

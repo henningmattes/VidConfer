@@ -17,6 +17,7 @@
 // DATA_DIR and never reuses a server it did not start. Writes logs, reports and screenshots to
 // native/client/interop/artifacts and exits non-zero if any check fails.
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createWriteStream, existsSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
@@ -35,7 +36,7 @@ const repo = resolve(option('repo', resolve(workspace, '../..')));
 const artifacts = resolve(here, 'artifacts');
 const dataDir = resolve(here, 'server-data');
 const port = Number(option('port', '4412'));
-const rounds = option('rounds', 'main,waiting').split(',');
+const rounds = option('rounds', 'main,waiting,renew').split(',');
 const headed = process.argv.includes('--headed');
 if (!(port >= 4410 && port <= 4419)) throw new Error('Only ports 4410-4419 may be used.');
 const origin = `http://localhost:${port}`;
@@ -197,9 +198,9 @@ async function createRoom(page, waitingRoom) {
   return invite;
 }
 
-function startNative(round, args, invite) {
+function startNative(round, args, invite, name = NATIVE) {
   const reportPath = resolve(artifacts, `native-${round}.json`);
-  const child = spawn(headlessBin, ['--invite-stdin', '--name', NATIVE, '--report', reportPath, ...args], {
+  const child = spawn(headlessBin, ['--invite-stdin', '--name', name, '--report', reportPath, ...args], {
     cwd: workspace,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -412,6 +413,56 @@ async function roundWaiting(browser) {
   }
 }
 
+// The host denies a waiting guest and renews the invitation (signed `rotate`): the admitted
+// native client stays connected and takes over the new link, the denied one is told so, and
+// another waiting native client is turned away because its link no longer works.
+async function roundRenew(browser) {
+  const round = 'renew';
+  log(`=== round ${round}: deny and renew the invitation`);
+  const context = await browser.newContext({ permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 860 } });
+  await context.addInitScript(instrument, { image: personImage });
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on('pageerror', (e) => pageErrors.push(e.message));
+  const natives = [];
+  try {
+    const invite = await createRoom(page, true);
+    await page.getByRole('button', { name: /Teilnehmer/ }).first().click();
+    const admitted = startNative('renew-admitted', ['--duration', '40', '--timeout', '90'], invite);
+    natives.push(admitted);
+    await page.getByRole('button', { name: `${NATIVE} zulassen`, exact: true }).click({ timeout: 30_000 });
+    await checkBrowserMedia(page, round, admitted);
+    const denied = startNative('renew-denied', ['--timeout', '60', '--min-frames', '0'], invite, 'Windows-Abgelehnt');
+    const other = startNative('renew-other', ['--timeout', '60', '--min-frames', '0'], invite, 'Windows-Wartend');
+    natives.push(denied, other);
+    const waiting = page.getByTestId('waiting-guest');
+    await soft(`${round}: two native clients in the waiting room`, waiting.nth(1).waitFor({ timeout: 30_000 }));
+    await page.getByRole('button', { name: 'Windows-Abgelehnt ablehnen und Einladungslink erneuern', exact: true }).click();
+    await page.getByTestId('confirm-deny-renew').click();
+    const [d, o] = await Promise.all([denied.finish(90_000), other.finish(90_000)]);
+    check(`${round}: denied native client is told so`, d.report.reason === 'Der Gastgeber hat deine Teilnahme abgelehnt.', d.report.reason);
+    check(
+      `${round}: waiting native client learns that the link was renewed`,
+      String(o.report.reason).includes('Der Gastgeber hat den Einladungslink erneuert'),
+      o.report.reason,
+    );
+    await page.getByRole('contentinfo').getByRole('button', { name: 'Einladen', exact: true }).click();
+    const newLink = await page.locator('#invitation').inputValue();
+    check(`${round}: host has a renewed link`, newLink !== invite);
+    await page.keyboard.press('Escape');
+    const { code, report } = await admitted.finish(120_000);
+    checkNativeReport(round, report, code, { minFrames: 30 });
+    check(`${round}: admitted native client took over the renewal`, report.inviteRenewals >= 1, `${report.inviteRenewals} renewals`);
+    const hash = createHash('sha256').update(newLink).digest('base64url');
+    check(`${round}: its invitation link equals the host's new link`, report.guestLinkHash === hash);
+    check(`${round}: no page errors`, pageErrors.length === 0, pageErrors.join(' | '));
+    return report;
+  } finally {
+    for (const n of natives) if (n.child.exitCode === null) n.child.kill();
+    await context.close();
+  }
+}
+
 await rm(artifacts, { recursive: true, force: true });
 await mkdir(artifacts, { recursive: true });
 const personImage = `data:image/png;base64,${(await readFile(resolve(repo, 'tests/fixtures/astronaut.png'))).toString('base64')}`;
@@ -427,6 +478,7 @@ try {
   for (const round of rounds) {
     if (round === 'main') reports.main = await roundMain(browser);
     else if (round === 'waiting') reports.waiting = await roundWaiting(browser);
+    else if (round === 'renew') reports.renew = await roundRenew(browser);
     else throw new Error(`unknown round ${round}`);
   }
 } catch (error) {

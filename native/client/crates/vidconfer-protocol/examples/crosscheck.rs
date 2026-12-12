@@ -87,6 +87,15 @@ fn verify(request: &Value) -> Value {
             )
             .map(|m| json!({ "id": m.id, "scope": m.scope, "issuedAt": m.issued_at, "expiresAt": m.expires_at }))
             .map_err(|e| e.to_string()),
+            "possession" => verify_possession(
+                token,
+                &room,
+                case["peer"].as_str().unwrap(),
+                case["session"].as_str().unwrap(),
+                case["challenge"].as_str().unwrap(),
+            )
+            .map(|key| key.to_value())
+            .map_err(|e| e.to_string()),
             "chatPayload" => vidconfer_protocol::chat::parse_chat_payload(&case["payload"])
                 .map(|p| serde_json::to_value(p).unwrap())
                 .ok_or_else(|| "invalid".to_owned()),
@@ -200,6 +209,14 @@ fn produce(request: &Value) -> Value {
         secret_hash: None,
     };
     let chat_message = uuid::Uuid::new_v4().to_string();
+    let rotate = AdminCommand {
+        state: RoomState { version: 4, locked: true, revoked: vec![recipient_id.to_owned()], ..Default::default() },
+        room: invite.room_id.clone(),
+        action: AdminAction::Rotate,
+        target: None,
+        access_token: Some(random_secret()),
+        secret_hash: Some(secret_hash(&random_secret())),
+    };
     let new_secret = random_secret();
     let remove = AdminCommand {
         state: RoomState { version: 2, locked: true, revoked: vec![recipient_id.to_owned()], ..Default::default() },
@@ -230,6 +247,8 @@ fn produce(request: &Value) -> Value {
             session: recipient_session.to_owned(),
         }).unwrap(),
         "muteAll": sign_mute(&invite, &MuteTarget::All).unwrap(),
+        "possession": sign_possession(&identity, &invite.room_id, request["challenge"].as_str().unwrap()).unwrap(),
+        "rotate": { "command": rotate, "token": sign_admin(&invite, &rotate).unwrap() },
         "secretHash": { "input": new_secret, "hash": secret_hash(&new_secret) },
         "guestLink": invite_url(&invite, origin, false).unwrap(),
         "hostLink": invite_url(&invite, origin, true).unwrap(),
