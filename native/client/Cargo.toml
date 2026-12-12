@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/vidconfer-protocol", "crates/vidconfer-core"]
+members = ["crates/vidconfer-protocol", "crates/vidconfer-core", "crates/vidconfer-app"]
 
 [workspace.package]
 edition = "2021"

@@ -1,0 +1,27 @@
+[package]
+name = "vidconfer-app"
+version = "0.1.0"
+description = "VidConfer für Windows: native client with egui"
+edition = "2024"
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vidconfer"
+path = "src/main.rs"
+
+[dependencies]
+vidconfer-core = { path = "../vidconfer-core" }
+eframe = { version = "=0.38.0", default-features = false, features = ["accesskit", "default_fonts", "wgpu"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+chrono = { version = "=0.4.46", default-features = false, features = ["clock", "std"] }
+# Install, update and uninstall hooks of the Velopack installer (per-user, no admin rights).
+velopack = { version = "=1.2.161", default-features = false }
+
+[dev-dependencies]
+egui_kittest = { version = "=0.38.0" }
+
+[build-dependencies]
+cc = "=1.14.0"
+winresource = "=0.1.34"
