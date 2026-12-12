@@ -46,7 +46,13 @@ for (const [path, item] of Object.entries(lock.packages)) {
 const modelNotice = await readFile('licenses/models/NOTICE.txt', 'utf8').catch(
   () => 'See licenses/models for the Apache-2.0 model notices and original model card.',
 );
-const notice = `VidConfer third-party notices\nGenerated from package-lock.json; runtime dependencies only.\n\n${modelNotice}\n\n${await readFile('LICENSE', 'utf8')}\n\n${sections.join('\n')}`;
+// LICENSE and the model notice are checked out with CRLF on Windows (core.autocrlf);
+// normalise the whole text so the generated file is identical on every platform.
+const notice =
+  `VidConfer third-party notices\nGenerated from package-lock.json; runtime dependencies only.\n\n${modelNotice}\n\n${await readFile('LICENSE', 'utf8')}\n\n${sections.join('\n')}`.replace(
+    /\r\n?/g,
+    '\n',
+  );
 await mkdir('licenses', { recursive: true });
 await mkdir('apps/web/public/legal', { recursive: true });
 await writeFile('licenses/dependencies.json', JSON.stringify(inventory, null, 2) + '\n');
