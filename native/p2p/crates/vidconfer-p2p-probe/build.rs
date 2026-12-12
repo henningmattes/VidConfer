@@ -3,6 +3,10 @@
 //! toolsets lack. The object is passed straight to the linker (not as an archive member), so
 //! its /ALTERNATENAME directives are always seen; they only apply to unresolved symbols.
 
+// Only a version pin (see Cargo.toml): webrtc-sys generates its bridge with cxx-build, and
+// that must match the cxx runtime version.
+use cxx_build as _;
+
 fn main() {
     println!("cargo:rerun-if-changed=compat/msvc_stl_compat.cpp");
     let target = std::env::var("TARGET").unwrap_or_default();
