@@ -2,7 +2,7 @@
 // native client's core (vidconfer-headless, synthetic camera and microphone) in one real
 // VidConfer room on the repository's own Node server.
 //
-//   node native/client/interop/run-interop.mjs [--rounds main,waiting] [--port 4412]
+//   node native/client/interop/run-interop.mjs [--rounds main,waiting] [--port 4861]
 //        [--headless-bin PATH] [--repo PATH] [--headed]
 //
 // Round "main" (native client makes the first offer, stays ~100 s so that its admission is
@@ -13,7 +13,7 @@
 // client, media and chat flow.
 //
 // Starts the server of `--repo` (default: this repository; build it first or let the script
-// run `npm ci --ignore-scripts && npm run build`) on an unused port in 4410-4419 with its own
+// run `npm ci --ignore-scripts && npm run build`) on an unused port in 4861-4899 with its own
 // DATA_DIR and never reuses a server it did not start. Writes logs, reports and screenshots to
 // native/client/interop/artifacts and exits non-zero if any check fails.
 import { spawn, spawnSync } from 'node:child_process';
@@ -34,11 +34,12 @@ const option = (name, fallback) => {
 };
 const repo = resolve(option('repo', resolve(workspace, '../..')));
 const artifacts = resolve(here, 'artifacts');
-const dataDir = resolve(here, 'server-data');
-const port = Number(option('port', '4412'));
+const port = Number(option('port', '4861'));
+const dataDir = resolve(here, `server-data-${port}`);
 const rounds = option('rounds', 'main,waiting,renew').split(',');
 const headed = process.argv.includes('--headed');
-if (!(port >= 4410 && port <= 4419)) throw new Error('Only ports 4410-4419 may be used.');
+// Other test runs on this machine use lower ports; 4861 and up are free for these checks.
+if (!(port >= 4861 && port <= 4899)) throw new Error('Only ports 4861-4899 may be used.');
 const origin = `http://localhost:${port}`;
 const exe = process.platform === 'win32' ? '.exe' : '';
 const targetDir = process.env.CARGO_TARGET_DIR || resolve(workspace, 'target');

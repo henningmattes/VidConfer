@@ -2,7 +2,7 @@
 // the local server, joins automatically and takes screenshots of the call with the chat
 // panel and with the participant list. The browser checks that the app's video arrives.
 //
-//   node native/client/interop/gui-check.mjs [--port 4413] [--app PATH] [--repo PATH]
+//   node native/client/interop/gui-check.mjs [--port 4862] [--app PATH] [--repo PATH] [--shots DIR]
 //
 // Uses the diagnostic environment variables of vidconfer.exe (see src/main.rs). Screenshots
 // land in native/client/interop/artifacts/gui-*.png. A visible desktop session is needed.
@@ -21,14 +21,16 @@ const option = (name, fallback) => {
   return i > 0 ? process.argv[i + 1] : fallback;
 };
 const repo = resolve(option('repo', resolve(workspace, '../..')));
-const port = Number(option('port', '4413'));
-if (!(port >= 4410 && port <= 4419)) throw new Error('Only ports 4410-4419 may be used.');
+const port = Number(option('port', '4862'));
+// Other test runs on this machine use lower ports; 4861 and up are free for these checks.
+if (!(port >= 4861 && port <= 4899)) throw new Error('Only ports 4861-4899 may be used.');
 const origin = `http://localhost:${port}`;
 const targetDir = process.env.CARGO_TARGET_DIR || resolve(workspace, 'target');
 const app = option('app') || resolve(targetDir, 'release/vidconfer.exe');
 if (!existsSync(app)) throw new Error('Build the app first: cargo build --release -p vidconfer-app');
-const artifacts = resolve(here, 'artifacts');
-const dataDir = resolve(here, 'server-data-gui');
+// Screenshots may go outside the repository (--shots DIR).
+const artifacts = resolve(option('shots', resolve(here, 'artifacts')));
+const dataDir = resolve(here, `server-data-gui-${port}`);
 await mkdir(artifacts, { recursive: true });
 await rm(dataDir, { recursive: true, force: true });
 
