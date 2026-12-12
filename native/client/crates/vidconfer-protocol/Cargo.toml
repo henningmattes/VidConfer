@@ -1,7 +1,7 @@
 [package]
 name = "vidconfer-protocol"
 version = "0.1.0"
-description = "Rust port of the guest side of packages/protocol (invites, JOSE proofs, admissions, signed signals)"
+description = "Rust port of packages/protocol for the native client (invites, JOSE proofs, admissions, signed signals, chat, mute requests)"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true

@@ -14,6 +14,11 @@ laufendem 320×180-Testbild und eingeschaltetem Mikrofon an.
 
 ## Aufbau
 
+Hinweis: Die Protokollcrate `vidconfer-protocol` und `interop/crosscheck.ts` liegen seit dem
+nativen Windows-Client unter `native/client` (`crates/vidconfer-protocol`,
+`interop/crosscheck.ts`) und werden von diesem Prototyp per Pfad eingebunden. Die Pfade in
+der folgenden Tabelle und unter „Ausführen“ beschreiben den Stand des Prototyps.
+
 | Ort | Inhalt |
 | --- | --- |
 | `Cargo.toml`, `Cargo.lock`, `.cargo/config.toml` | eigener Workspace, alle direkten Abhängigkeiten mit `=x.y.z` fixiert |

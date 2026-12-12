@@ -23,6 +23,8 @@ pub enum Purpose {
     Signal,
     Admin,
     Renew,
+    ChatDelete,
+    Mute,
 }
 
 impl Purpose {
@@ -33,6 +35,8 @@ impl Purpose {
             Purpose::Signal => "VC-SIGNAL",
             Purpose::Admin => "VC-ADMIN",
             Purpose::Renew => "VC-RENEW",
+            Purpose::ChatDelete => "VC-CHAT-DELETE",
+            Purpose::Mute => "VC-MUTE",
         }
     }
     pub fn alg(self) -> &'static str {

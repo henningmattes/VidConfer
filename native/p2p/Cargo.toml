@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/vidconfer-protocol", "crates/vidconfer-p2p-probe"]
+# The protocol crate moved to native/client/crates/vidconfer-protocol (shared with the client).
+members = ["crates/vidconfer-p2p-probe"]
 
 [workspace.package]
 edition = "2021"

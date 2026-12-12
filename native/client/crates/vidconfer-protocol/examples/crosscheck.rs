@@ -75,6 +75,24 @@ fn verify(request: &Value) -> Value {
             "admin" => verify_admin(token, &guest_invite.host_public, &room)
                 .map(|c| serde_json::to_value(c).unwrap())
                 .map_err(|e| e.to_string()),
+            "chatDeletion" => verify_chat_deletion(token, &guest_invite.host_public, &room)
+                .map(|d| json!({ "peer": d.peer, "message": d.message }))
+                .map_err(|e| e.to_string()),
+            "mute" => verify_mute(
+                token,
+                &guest_invite.host_public,
+                &room,
+                case["recipient"]["id"].as_str().unwrap(),
+                case["recipient"]["session"].as_str().unwrap(),
+            )
+            .map(|m| json!({ "id": m.id, "scope": m.scope, "issuedAt": m.issued_at, "expiresAt": m.expires_at }))
+            .map_err(|e| e.to_string()),
+            "chatPayload" => vidconfer_protocol::chat::parse_chat_payload(&case["payload"])
+                .map(|p| serde_json::to_value(p).unwrap())
+                .ok_or_else(|| "invalid".to_owned()),
+            "iceServers" => check_ice_servers(&case["servers"])
+                .map(|s| serde_json::to_value(s).unwrap())
+                .map_err(|e| e.to_string()),
             other => panic!("unknown case kind {other}"),
         };
         results.push(match outcome {
@@ -158,16 +176,33 @@ fn produce(request: &Value) -> Value {
         signals.push(json!({ "signal": signal, "token": token }));
     }
     let command = AdminCommand {
-        state: RoomState { version: 1, locked: true, ended: false, revoked: vec![] },
+        state: RoomState { version: 1, locked: true, ..Default::default() },
         room: invite.room_id.clone(),
         action: AdminAction::Lock,
         target: None,
         access_token: None,
         secret_hash: None,
     };
+    let settings = AdminCommand {
+        state: RoomState {
+            version: 3,
+            locked: true,
+            revoked: vec![recipient_id.to_owned()],
+            waiting_room: Some(true),
+            chat: Some(ChatMode::Host),
+            whiteboard: Some(WhiteboardMode::Off),
+            ..Default::default()
+        },
+        room: invite.room_id.clone(),
+        action: AdminAction::Chat,
+        target: None,
+        access_token: None,
+        secret_hash: None,
+    };
+    let chat_message = uuid::Uuid::new_v4().to_string();
     let new_secret = random_secret();
     let remove = AdminCommand {
-        state: RoomState { version: 2, locked: true, ended: false, revoked: vec![recipient_id.to_owned()] },
+        state: RoomState { version: 2, locked: true, revoked: vec![recipient_id.to_owned()], ..Default::default() },
         room: invite.room_id.clone(),
         action: AdminAction::Remove,
         target: Some(recipient_id.to_owned()),
@@ -186,7 +221,15 @@ fn produce(request: &Value) -> Value {
         "admin": [
             { "command": command, "token": sign_admin(&invite, &command).unwrap() },
             { "command": remove, "token": sign_admin(&invite, &remove).unwrap() },
+            { "command": settings, "token": sign_admin(&invite, &settings).unwrap() },
         ],
+        "chatDeletion": sign_chat_deletion(&invite, recipient_id, &chat_message).unwrap(),
+        "chatMessage": chat_message,
+        "muteOne": sign_mute(&invite, &MuteTarget::One {
+            peer: recipient_id.to_owned(),
+            session: recipient_session.to_owned(),
+        }).unwrap(),
+        "muteAll": sign_mute(&invite, &MuteTarget::All).unwrap(),
         "secretHash": { "input": new_secret, "hash": secret_hash(&new_secret) },
         "guestLink": invite_url(&invite, origin, false).unwrap(),
         "hostLink": invite_url(&invite, origin, true).unwrap(),

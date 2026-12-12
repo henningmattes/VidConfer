@@ -10,6 +10,7 @@
 //! three seconds. Divergences from JavaScript semantics are documented where they occur:
 //! fields that TypeScript coerces with `String(x)` must be real strings here.
 
+pub mod chat;
 pub mod js;
 pub mod jws;
 mod types;
@@ -32,6 +33,8 @@ use jws::{Purpose, SignKey, VerifyKey};
 pub const MAX_PARTICIPANTS: usize = 30;
 pub const CERTIFICATE_SECONDS: i64 = 300;
 pub const MESSAGE_SECONDS: i64 = 45;
+/// A host's request to switch a microphone off is acted on right away or not at all.
+pub const MUTE_SECONDS: i64 = 15;
 /// Issuer and audience prefix of every token.
 pub const AUD: &str = "vidconfer-v1";
 
@@ -73,6 +76,14 @@ pub enum Error {
     Admin,
     #[error("Erneuerung nicht authentifiziert.")]
     Renewal,
+    #[error("Löschung nicht vom Gastgeber signiert.")]
+    ChatDeletion,
+    #[error("Stummschaltung nicht vom Gastgeber signiert.")]
+    Mute,
+    #[error("Die Stummschaltung gilt einem anderen Teilnehmer.")]
+    MuteRecipient,
+    #[error("Nur STUN und das eigene TURN-Relay mit Zugangsdaten sind zugelassen.")]
+    IceServers,
     #[error("JSON: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -549,21 +560,25 @@ pub fn verify_admin_at(
     let key = host_public.verifying_key()?;
     let p = jws::verify(token, VerifyKey::Ecdsa(&key), Purpose::Admin, MESSAGE_SECONDS, None, now)?;
     let as_value = Value::Object(p.clone());
-    let action = js_string(p.get("action"));
-    let remove_ok = action != "remove"
-        || (matches!(p.get("target"), Some(Value::String(t)) if is_uuid(t))
-            && matches!(p.get("accessToken"), Some(Value::String(t)) if is_token(t))
-            && matches!(p.get("secretHash"), Some(Value::String(t)) if is_token(t)));
-    if !str_eq(p.get("room"), room)
-        || !RoomState::is_room_state(&as_value)
-        || !["state", "lock", "unlock", "remove", "end"].contains(&action.as_str())
-        || !remove_ok
-    {
+    let action = AdminAction::parse(&js_string(p.get("action"))).ok_or(Error::Admin)?;
+    let action_ok = match action {
+        // Stricter than TypeScript, which also accepts non-strings via `String(x)`.
+        AdminAction::Remove => {
+            matches!(p.get("target"), Some(Value::String(t)) if is_uuid(t))
+                && matches!(p.get("accessToken"), Some(Value::String(t)) if is_token(t))
+                && matches!(p.get("secretHash"), Some(Value::String(t)) if is_token(t))
+        }
+        AdminAction::WaitingRoom => matches!(p.get("waitingRoom"), Some(Value::Bool(_))),
+        AdminAction::Chat => p.get("chat").and_then(Value::as_str).and_then(ChatMode::parse).is_some(),
+        AdminAction::Whiteboard => {
+            p.get("whiteboard").and_then(Value::as_str).and_then(WhiteboardMode::parse).is_some()
+        }
+        _ => true,
+    };
+    if !str_eq(p.get("room"), room) || !RoomState::is_room_state(&as_value) || !action_ok {
         return Err(Error::Admin);
     }
     let state = RoomState::from_value(&as_value).ok_or(Error::Admin)?;
-    let action: AdminAction =
-        serde_json::from_value(Value::String(action)).map_err(|_| Error::Admin)?;
     let string = |name: &str| p.get(name).and_then(Value::as_str).map(str::to_owned);
     Ok(AdminCommand {
         state,
@@ -610,6 +625,142 @@ pub fn verify_renewal_at(token: &str, admission: &Admission, now: i64) -> Result
         return Err(Error::Renewal);
     }
     Ok(())
+}
+
+/// `signChatDeletion(invite, target)` (host side).
+pub fn sign_chat_deletion(invite: &Invite, peer: &str, message: &str) -> Result<String> {
+    let host = invite.host_private.as_ref().ok_or(Error::MissingHostAuthority)?.signing_key()?;
+    let payload = serde_json::json!({ "room": invite.room_id, "peer": peer, "message": message });
+    jws::sign(object(payload), Purpose::ChatDelete, MESSAGE_SECONDS, SignKey::Ecdsa(&host), now_s())
+}
+
+/// `verifyChatDeletion(token, hostPublic, room)`: only the host deletes chat messages.
+pub fn verify_chat_deletion(token: &str, host_public: &PublicJwk, room: &str) -> Result<ChatDeletion> {
+    verify_chat_deletion_at(token, host_public, room, now_s())
+}
+
+pub fn verify_chat_deletion_at(
+    token: &str,
+    host_public: &PublicJwk,
+    room: &str,
+    now: i64,
+) -> Result<ChatDeletion> {
+    let key = host_public.verifying_key().map_err(|_| Error::ChatDeletion)?;
+    let p = jws::verify(token, VerifyKey::Ecdsa(&key), Purpose::ChatDelete, MESSAGE_SECONDS, None, now)?;
+    match (p.get("peer"), p.get("message")) {
+        (Some(Value::String(peer)), Some(Value::String(message)))
+            if str_eq(p.get("room"), room) && is_uuid(peer) && is_uuid(message) =>
+        {
+            Ok(ChatDeletion { peer: peer.clone(), message: message.clone() })
+        }
+        _ => Err(Error::ChatDeletion),
+    }
+}
+
+/// `signMute(invite, target)` (host side).
+pub fn sign_mute(invite: &Invite, target: &MuteTarget) -> Result<String> {
+    let host = invite.host_private.as_ref().ok_or(Error::MissingHostAuthority)?.signing_key()?;
+    let payload = match target {
+        MuteTarget::All => serde_json::json!({ "room": invite.room_id, "scope": "all" }),
+        MuteTarget::One { peer, session } => serde_json::json!({
+            "room": invite.room_id, "scope": "one", "peer": peer, "session": session,
+        }),
+    };
+    jws::sign(object(payload), Purpose::Mute, MUTE_SECONDS, SignKey::Ecdsa(&host), now_s())
+}
+
+/// `verifyMute(token, hostPublic, room, recipient)`: the host asks this device (or every
+/// guest) to switch its own microphone off. Fails unless the host signed it for this room
+/// and for this recipient.
+pub fn verify_mute(
+    token: &str,
+    host_public: &PublicJwk,
+    room: &str,
+    recipient_id: &str,
+    recipient_session: &str,
+) -> Result<MuteRequest> {
+    verify_mute_at(token, host_public, room, recipient_id, recipient_session, now_s())
+}
+
+pub fn verify_mute_at(
+    token: &str,
+    host_public: &PublicJwk,
+    room: &str,
+    recipient_id: &str,
+    recipient_session: &str,
+    now: i64,
+) -> Result<MuteRequest> {
+    let key = host_public.verifying_key().map_err(|_| Error::Mute)?;
+    let p = jws::verify(token, VerifyKey::Ecdsa(&key), Purpose::Mute, MUTE_SECONDS, None, now)
+        .map_err(|_| Error::Mute)?;
+    let uuid = |name: &str| matches!(p.get(name), Some(Value::String(v)) if is_uuid(v));
+    let scope = match p.get("scope") {
+        Some(Value::String(s)) if s == "all" && !p.contains_key("peer") && !p.contains_key("session") => {
+            MuteScope::All
+        }
+        Some(Value::String(s)) if s == "one" && uuid("peer") && uuid("session") => MuteScope::One,
+        _ => return Err(Error::Mute),
+    };
+    if !str_eq(p.get("room"), room) || !uuid("jti") {
+        return Err(Error::Mute);
+    }
+    if scope == MuteScope::One
+        && (!str_eq(p.get("peer"), recipient_id) || !str_eq(p.get("session"), recipient_session))
+    {
+        return Err(Error::MuteRecipient);
+    }
+    Ok(MuteRequest {
+        id: p.get("jti").and_then(Value::as_str).unwrap_or_default().to_owned(),
+        scope,
+        issued_at: (js::number(p.get("iat")).unwrap_or_default() as i64) * 1000,
+        expires_at: (js::number(p.get("exp")).unwrap_or_default() as i64) * 1000,
+    })
+}
+
+/// `checkIceServers(servers)` from mesh.ts: only STUN without credentials, or TURN with the
+/// time-limited credentials the relay issues to authenticated members. Anything else (other
+/// schemes, credentials on STUN, whitespace in URLs) refuses the whole list.
+pub fn check_ice_servers(servers: &Value) -> Result<Vec<IceServer>> {
+    let list = servers.as_array().ok_or(Error::IceServers)?;
+    let mut out = Vec::with_capacity(list.len());
+    for server in list {
+        let s = server.as_object().ok_or(Error::IceServers)?;
+        // `[s.urls].flat()`: a string or an array of strings.
+        let urls: Vec<String> = match s.get("urls") {
+            Some(Value::String(u)) => vec![u.clone()],
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|u| u.as_str().map(str::to_owned).ok_or(Error::IceServers))
+                .collect::<Result<_>>()?,
+            _ => return Err(Error::IceServers),
+        };
+        if urls.is_empty() || urls.iter().any(|u| u.chars().any(|c| js::is_js_whitespace(c))) {
+            return Err(Error::IceServers);
+        }
+        let scheme = |u: &str, a: &str, b: &str| {
+            [a, b].iter().any(|p| u.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
+        };
+        let text = |name: &str| match s.get(name) {
+            Some(Value::String(v)) if !v.is_empty() => Some(v.clone()),
+            _ => None,
+        };
+        if urls.iter().all(|u| scheme(u, "stun:", "stuns:")) {
+            if truthy(s.get("username")) || truthy(s.get("credential")) {
+                return Err(Error::IceServers);
+            }
+            out.push(IceServer { urls, username: String::new(), credential: String::new() });
+        } else if urls.iter().all(|u| scheme(u, "turn:", "turns:")) {
+            match (text("username"), text("credential")) {
+                (Some(username), Some(credential)) => {
+                    out.push(IceServer { urls, username, credential })
+                }
+                _ => return Err(Error::IceServers),
+            }
+        } else {
+            return Err(Error::IceServers);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

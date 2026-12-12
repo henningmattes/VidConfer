@@ -265,6 +265,168 @@ fn signature_encoding_is_raw_r_s() {
 }
 
 #[test]
+fn room_state_settings_round_trip_and_stay_absent() {
+    let old: serde_json::Value =
+        serde_json::json!({ "version": 3, "locked": false, "ended": false, "revoked": [] });
+    let state = RoomState::from_value(&old).unwrap();
+    assert_eq!(state.waiting_room, None);
+    assert_eq!(state.chat_mode(), ChatMode::All);
+    assert_eq!(state.whiteboard_mode(), WhiteboardMode::All);
+    assert_eq!(serde_json::to_value(&state).unwrap(), old);
+    let new = serde_json::json!({
+        "version": 4, "locked": true, "ended": false, "revoked": [],
+        "waitingRoom": true, "chat": "host", "whiteboard": "off",
+    });
+    let state = RoomState::from_value(&new).unwrap();
+    assert!(state.waiting_room_on());
+    assert_eq!(state.chat_mode(), ChatMode::Host);
+    assert_eq!(state.whiteboard_mode(), WhiteboardMode::Off);
+    assert_eq!(serde_json::to_value(&state).unwrap(), new);
+    for (field, value) in [
+        ("waitingRoom", serde_json::Value::Null),
+        ("waitingRoom", "yes".into()),
+        ("chat", "everyone".into()),
+        ("chat", serde_json::Value::Null),
+        ("whiteboard", 1.into()),
+    ] {
+        let mut bad = new.clone();
+        bad[field] = value;
+        assert!(!RoomState::is_room_state(&bad), "{field}");
+    }
+    // `sameState` treats an absent setting like its default.
+    let mut a = RoomState::from_value(&old).unwrap();
+    let mut b = a.clone();
+    b.chat = Some(ChatMode::All);
+    b.waiting_room = Some(false);
+    assert!(a.same(&b));
+    b.whiteboard = Some(WhiteboardMode::Host);
+    assert!(!a.same(&b));
+    a.revoked = vec![uuid::Uuid::new_v4().to_string()];
+    assert!(!a.same(&RoomState::from_value(&old).unwrap()));
+}
+
+#[test]
+fn newer_admin_actions_need_their_setting() {
+    let f = fixture();
+    let room = &f.invite.room_id;
+    let base = RoomState { version: 1, ..state() };
+    let command = |action, state: RoomState| AdminCommand {
+        state,
+        room: room.clone(),
+        action,
+        target: None,
+        access_token: None,
+        secret_hash: None,
+    };
+    let ok = [
+        command(AdminAction::WaitingRoom, RoomState { waiting_room: Some(true), ..base.clone() }),
+        command(AdminAction::Chat, RoomState { chat: Some(ChatMode::Off), ..base.clone() }),
+        command(AdminAction::Whiteboard, RoomState { whiteboard: Some(WhiteboardMode::Host), ..base.clone() }),
+    ];
+    for c in &ok {
+        let token = sign_admin(&f.invite, c).unwrap();
+        let verified = verify_admin(&token, &f.invite.host_public, room).unwrap();
+        assert_eq!(verified, *c);
+    }
+    for action in [AdminAction::WaitingRoom, AdminAction::Chat, AdminAction::Whiteboard] {
+        let token = sign_admin(&f.invite, &command(action, base.clone())).unwrap();
+        assert!(verify_admin(&token, &f.invite.host_public, room).is_err(), "{action:?}");
+    }
+    let token = sign_admin(&f.invite, &command(AdminAction::Lock, base)).unwrap();
+    let unknown = tamper(&token, |p| p["action"] = "promote".into());
+    assert!(verify_admin(&unknown, &f.invite.host_public, room).is_err());
+}
+
+#[test]
+fn chat_deletions_come_only_from_the_host() {
+    let f = fixture();
+    let room = &f.invite.room_id;
+    let message = uuid::Uuid::new_v4().to_string();
+    let token = sign_chat_deletion(&f.invite, &f.alice.id, &message).unwrap();
+    let deletion = verify_chat_deletion(&token, &f.invite.host_public, room).unwrap();
+    assert_eq!(deletion, ChatDeletion { peer: f.alice.id.clone(), message: message.clone() });
+    assert!(verify_chat_deletion(&token, &f.invite.host_public, &uuid::Uuid::new_v4().to_string()).is_err());
+    let (other, _) = create_host_keys();
+    assert!(verify_chat_deletion(&token, &other, room).is_err());
+    // A guest's key, or an admin token, never deletes.
+    let claims = jws::decode_unverified(&token).unwrap();
+    let by_guest = sign(claims, Purpose::ChatDelete, 45, SignKey::Ecdsa(&f.alice.private_key), now_s()).unwrap();
+    assert!(verify_chat_deletion(&by_guest, &f.invite.host_public, room).is_err());
+    let bad = sign_chat_deletion(&f.invite, "not-a-uuid", &message).unwrap();
+    assert!(verify_chat_deletion(&bad, &f.invite.host_public, room).is_err());
+    assert!(verify_chat_deletion(&f.certificate, &f.invite.host_public, room).is_err());
+}
+
+#[test]
+fn mute_requests_are_bound_to_room_recipient_and_time() {
+    let f = fixture();
+    let room = &f.invite.room_id;
+    let one = MuteTarget::One { peer: f.alice.id.clone(), session: f.alice.session.clone() };
+    let token = sign_mute(&f.invite, &one).unwrap();
+    let request =
+        verify_mute(&token, &f.invite.host_public, room, &f.alice.id, &f.alice.session).unwrap();
+    assert_eq!(request.scope, MuteScope::One);
+    assert!(request.expires_at - request.issued_at <= 15_000);
+    assert!(matches!(
+        verify_mute(&token, &f.invite.host_public, room, &f.bob.id, &f.bob.session),
+        Err(Error::MuteRecipient)
+    ));
+    assert!(verify_mute(&token, &f.invite.host_public, room, &f.alice.id, &f.bob.session).is_err());
+    let all = sign_mute(&f.invite, &MuteTarget::All).unwrap();
+    assert_eq!(
+        verify_mute(&all, &f.invite.host_public, room, &f.bob.id, &f.bob.session).unwrap().scope,
+        MuteScope::All
+    );
+    // "all" with a peer field, or "one" without, is malformed.
+    let host = f.invite.host_private.as_ref().unwrap().signing_key().unwrap();
+    let mut claims = jws::decode_unverified(&all).unwrap();
+    claims.insert("peer".into(), f.bob.id.clone().into());
+    let mixed = sign(claims, Purpose::Mute, 15, SignKey::Ecdsa(&host), now_s()).unwrap();
+    assert!(verify_mute(&mixed, &f.invite.host_public, room, &f.bob.id, &f.bob.session).is_err());
+    // Expired after 15 seconds (plus the 3 s tolerance).
+    let claims = jws::decode_unverified(&token).unwrap();
+    let old = sign(claims, Purpose::Mute, 15, SignKey::Ecdsa(&host), now_s() - 30).unwrap();
+    assert!(verify_mute(&old, &f.invite.host_public, room, &f.alice.id, &f.alice.session).is_err());
+    // A longer lifetime than 15 s is refused.
+    let claims = jws::decode_unverified(&token).unwrap();
+    let long = sign(claims, Purpose::Mute, 45, SignKey::Ecdsa(&host), now_s()).unwrap();
+    assert!(verify_mute(&long, &f.invite.host_public, room, &f.alice.id, &f.alice.session).is_err());
+    // Guests cannot sign mute requests.
+    let claims = jws::decode_unverified(&all).unwrap();
+    let by_guest = sign(claims, Purpose::Mute, 15, SignKey::Ecdsa(&f.bob.private_key), now_s()).unwrap();
+    assert!(verify_mute(&by_guest, &f.invite.host_public, room, &f.alice.id, &f.alice.session).is_err());
+}
+
+#[test]
+fn ice_servers_allow_only_stun_and_turn_with_credentials() {
+    use serde_json::json;
+    let ok = check_ice_servers(&json!([
+        { "urls": "stun:stun.example.org:3478" },
+        { "urls": ["turn:turn.example.org:3478?transport=udp", "turns:turn.example.org:5349"],
+          "username": "1700000000:peer", "credential": "c2VjcmV0" },
+    ]))
+    .unwrap();
+    assert_eq!(ok.len(), 2);
+    assert!(!ok[0].is_turn() && ok[1].is_turn());
+    assert_eq!(ok[1].username, "1700000000:peer");
+    assert!(check_ice_servers(&json!([])).unwrap().is_empty());
+    for bad in [
+        json!([{ "urls": "turn:turn.example.org" }]),
+        json!([{ "urls": "turn:turn.example.org", "username": "u", "credential": "" }]),
+        json!([{ "urls": "stun:stun.example.org", "username": "u" }]),
+        json!([{ "urls": ["stun:a.example.org", "turn:b.example.org"], "username": "u", "credential": "c" }]),
+        json!([{ "urls": "http://relay.example.org" }]),
+        json!([{ "urls": "stun:" }]),
+        json!([{ "urls": "stun:a.example.org b" }]),
+        json!([{ "urls": [] }]),
+        json!([{ "urls": [["stun:a.example.org"]] }]),
+        json!({ "urls": "stun:a.example.org" }),
+    ] {
+        assert!(check_ice_servers(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn clean_name_matches_typescript() {
     assert_eq!(clean_name("  Anna\u{0007} ", "Teilnehmer"), "Anna");
     assert_eq!(clean_name("\u{0000}\u{001f}", "Teilnehmer"), "Teilnehmer");

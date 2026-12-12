@@ -1,12 +1,15 @@
 // Cross-checks the Rust port (crates/vidconfer-protocol) against packages/protocol.
 //
 // Run from the repository root (needs the root node_modules for jose and tsx):
-//   node --import tsx native/p2p/interop/crosscheck.ts
+//   node --import tsx native/client/interop/crosscheck.ts
 //
 // 1. TypeScript creates a room invitation, identities and valid as well as manipulated
-//    tokens; the Rust example `crosscheck` must accept exactly the valid ones.
+//    tokens (admissions, signals, renewals, admin commands with the newer room settings,
+//    chat deletions, mute requests) plus chat payloads and ICE server lists; the Rust
+//    example `crosscheck` must accept exactly the valid ones.
 // 2. Rust creates an identity, an invitation proof, a host-issued admission, signals, a
-//    renewal proof and admin commands; TypeScript must accept all of them.
+//    renewal proof, admin commands, a chat deletion and mute requests; TypeScript must
+//    accept all of them.
 import { spawnSync } from 'node:child_process';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,14 +32,19 @@ import {
   randomSecret,
   secretHash,
   signAdmin,
+  signChatDeletion,
+  signMute,
   signRenewal,
   signSignal,
   verifyAdmin,
   verifyAdmission,
+  verifyChatDeletion,
   verifyInvitationProof,
+  verifyMute,
   verifyRenewal,
   verifySignal,
 } from '../../../packages/protocol/crypto.ts';
+import { parseChatPayload } from '../../../packages/protocol/chat.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const workspace = resolve(here, '..');
@@ -177,6 +185,39 @@ const remove: AdminCommand = {
   accessToken: randomSecret(),
   secretHash: await secretHash(randomSecret()),
 };
+const waiting: AdminCommand = { ...lock, action: 'waiting-room', waitingRoom: true };
+const chatHost: AdminCommand = { ...lock, action: 'chat', chat: 'host' };
+const chatId = crypto.randomUUID();
+const deletion = await signChatDeletion(invite, { peer: alice.id, message: chatId });
+const muteBob = await signMute(invite, { peer: bob.id, session: bob.session });
+const goodChat = { type: 'chat', id: chatId, sentAt: Date.now(), text: ' Hallo\r\nWelt‮ ' };
+// [name, payload, accepted by parseChatPayload]
+const chatPayloads: [string, unknown, boolean][] = [
+  ['ok', goodChat, true],
+  ['with name', { ...goodChat, name: 'Gastgeber' }, false],
+  ['with role', { ...goodChat, role: 'host' }, false],
+  ['bad id', { ...goodChat, id: 'x' }, false],
+  ['zero time', { ...goodChat, sentAt: 0 }, false],
+  ['blank text', { ...goodChat, text: ' ⁦ ' }, false],
+  ['too long', { ...goodChat, text: 'x'.repeat(2001) }, false],
+  ['max length', { ...goodChat, text: '😀'.repeat(1000) }, true],
+];
+// [name, iceServers, accepted by checkIceServers]
+const iceLists: [string, RTCIceServer[], boolean][] = [
+  ['stun', [{ urls: 'stun:stun.example.org:3478' }], true],
+  [
+    'stun and turn',
+    [
+      { urls: ['stun:stun.example.org'] },
+      { urls: ['turn:t.example.org:3478?transport=udp', 'turns:t.example.org:5349'], username: '1:x', credential: 'c' },
+    ],
+    true,
+  ],
+  ['turn without credential', [{ urls: 'turn:t.example.org' }], false],
+  ['stun with credential', [{ urls: 'stun:s.example.org', username: 'u', credential: 'c' }], false],
+  ['mixed schemes', [{ urls: ['stun:s.example.org', 'turn:t.example.org'], username: 'u', credential: 'c' }], false],
+  ['other scheme', [{ urls: 'https://relay.example.org' }], false],
+];
 const cases = [
   { name: 'proof ok', kind: 'invitationProof', token: await invitationProof(invite, alice), expect: true },
   {
@@ -247,6 +288,54 @@ const cases = [
   { name: 'admin remove', kind: 'admin', token: await signAdmin(invite, remove), expect: true },
   { name: 'admin other room', kind: 'admin', token: await signAdmin(invite, { ...lock, room: crypto.randomUUID() }), expect: false },
   { name: 'certificate is no admin command', kind: 'admin', token: certificate, expect: false },
+  { name: 'admin waiting room', kind: 'admin', token: await signAdmin(invite, waiting), expect: true },
+  { name: 'admin chat mode', kind: 'admin', token: await signAdmin(invite, chatHost), expect: true },
+  {
+    name: 'admin chat without mode',
+    kind: 'admin',
+    token: await signAdmin(invite, { ...chatHost, chat: undefined }),
+    expect: false,
+  },
+  {
+    name: 'admin whiteboard mode',
+    kind: 'admin',
+    token: await signAdmin(invite, { ...lock, action: 'whiteboard', whiteboard: 'host' }),
+    expect: true,
+  },
+  { name: 'chat deletion ok', kind: 'chatDeletion', token: deletion, expect: true },
+  {
+    name: 'chat deletion other room',
+    kind: 'chatDeletion',
+    token: await signChatDeletion({ ...invite, roomId: crypto.randomUUID() }, { peer: alice.id, message: chatId }),
+    expect: false,
+  },
+  {
+    name: 'chat deletion signed by a guest',
+    kind: 'chatDeletion',
+    token: await new SignJWT({ room: invite.roomId, peer: alice.id, message: chatId })
+      .setProtectedHeader({ alg: 'ES256', typ: 'VC-CHAT-DELETE' })
+      .setIssuer('vidconfer-v1')
+      .setAudience('vidconfer-v1:VC-CHAT-DELETE')
+      .setIssuedAt()
+      .setNotBefore(time - 2)
+      .setExpirationTime(time + 45)
+      .setJti(crypto.randomUUID())
+      .sign(bob.privateKey),
+    expect: false,
+  },
+  { name: 'mute one ok', kind: 'mute', token: muteBob, recipient, expect: true },
+  { name: 'mute one for somebody else', kind: 'mute', token: muteBob, recipient: { id: alice.id, session: alice.session }, expect: false },
+  { name: 'mute all ok', kind: 'mute', token: await signMute(invite, 'all'), recipient, expect: true },
+  {
+    name: 'mute other room',
+    kind: 'mute',
+    token: await signMute({ ...invite, roomId: crypto.randomUUID() }, 'all'),
+    recipient,
+    expect: false,
+  },
+  { name: 'admin token is no mute', kind: 'mute', token: await signAdmin(invite, lock), recipient, expect: false },
+  ...chatPayloads.map(([name, payload, expect]) => ({ name: `chat payload ${name}`, kind: 'chatPayload', payload, expect })),
+  ...iceLists.map(([name, servers, expect]) => ({ name: `ice servers ${name}`, kind: 'iceServers', servers, expect })),
 ];
 const names = ['  Anna ', '\u0000', 'Zoë 😀', 'x'.repeat(80), '﻿BOM　', 'a\u0085'];
 
@@ -263,6 +352,16 @@ for (const [i, s] of goodSignals.entries()) {
   const r = verified.results[cases.findIndex((c) => c.name === `signal ${i + 1}`)];
   assert.deepEqual(r.value.signal, JSON.parse(JSON.stringify(s)), `signal ${i + 1} content`);
 }
+// The chat expectations are TypeScript's own verdicts, and the cleaned text agrees.
+for (const [name, payload, expect] of chatPayloads) {
+  const ts = parseChatPayload(payload);
+  assert.equal(!!ts, expect, `TypeScript chat payload ${name}`);
+  const r = verified.results[cases.findIndex((c) => c.name === `chat payload ${name}`)];
+  if (ts) assert.deepEqual(r.value, ts, `chat payload ${name} content`);
+}
+const settings = verified.results[cases.findIndex((c) => c.name === 'admin chat mode')];
+assert.equal(settings.value.chat, 'host');
+assert.equal(settings.value.action, 'chat');
 const unicode = verified.results[cases.findIndex((c) => c.name === 'admission unicode name')];
 assert.equal(unicode.value.name, cleanName('  Zoë 😀 Müller-Lüdenscheidt\u0007 '));
 assert.deepEqual(verified.hostInvite, JSON.parse(JSON.stringify(parseInvite(hostLink))));
@@ -313,6 +412,14 @@ for (const { command, token } of produced.admin) {
   for (const key of Object.keys(command)) assert.deepEqual((result as any)[key], command[key], key);
   checked++;
 }
+assert.deepEqual(await verifyChatDeletion(produced.chatDeletion, invite.hostPublic, invite.roomId), {
+  peer: alice.id,
+  message: produced.chatMessage,
+});
+assert.equal((await verifyMute(produced.muteOne, invite.hostPublic, invite.roomId, alice)).scope, 'one');
+await assert.rejects(verifyMute(produced.muteOne, invite.hostPublic, invite.roomId, bob));
+assert.equal((await verifyMute(produced.muteAll, invite.hostPublic, invite.roomId, bob)).scope, 'all');
+checked += 4;
 assert.equal(await secretHash(produced.secretHash.input), produced.secretHash.hash);
 assert.equal(produced.hostLink, hostLink, 'Rust inviteUrl(host) is byte-identical');
 assert.equal(produced.guestLink, guestLink, 'Rust inviteUrl(guest) is byte-identical');
@@ -323,7 +430,7 @@ console.log(
   JSON.stringify({
     ok: true,
     tsTokensCheckedByRust: cases.length,
-    rustTokensCheckedByTs: produced.signals.length + produced.admin.length + 3,
+    rustTokensCheckedByTs: produced.signals.length + produced.admin.length + 6,
     assertions: checked,
     highS: { typescript: tsHighS, rust: rustHighS, of: 32 },
   }),

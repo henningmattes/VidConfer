@@ -143,16 +143,69 @@ impl std::fmt::Debug for PeerIdentity {
     }
 }
 
+/// `ChatMode` from index.ts: who may write in the chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatMode {
+    #[default]
+    All,
+    Host,
+    Off,
+}
+
+impl ChatMode {
+    pub fn parse(value: &str) -> Option<ChatMode> {
+        match value {
+            "all" => Some(ChatMode::All),
+            "host" => Some(ChatMode::Host),
+            "off" => Some(ChatMode::Off),
+            _ => None,
+        }
+    }
+}
+
+/// `WhiteboardMode` from index.ts: who may draw on the shared whiteboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WhiteboardMode {
+    #[default]
+    All,
+    Host,
+    Off,
+}
+
+impl WhiteboardMode {
+    pub fn parse(value: &str) -> Option<WhiteboardMode> {
+        match value {
+            "all" => Some(WhiteboardMode::All),
+            "host" => Some(WhiteboardMode::Host),
+            "off" => Some(WhiteboardMode::Off),
+            _ => None,
+        }
+    }
+}
+
+/// `RoomState` from index.ts. The optional fields were added later: states, certificates
+/// and commands without them stay valid and mean "no waiting room", "everybody may chat"
+/// and "everybody may draw". Absent fields stay absent when serialized.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct RoomState {
     pub version: i64,
     pub locked: bool,
     pub ended: bool,
     pub revoked: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_room: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<ChatMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whiteboard: Option<WhiteboardMode>,
 }
 
 impl RoomState {
-    /// `isRoomState(value)` from index.ts.
+    /// `isRoomState(value)` from index.ts. A field is "undefined" in TypeScript only when the
+    /// key is absent; JSON `null` is a different value and invalid.
     pub fn is_room_state(value: &Value) -> bool {
         let Some(s) = value.as_object() else {
             return false;
@@ -163,7 +216,20 @@ impl RoomState {
             && matches!(s.get("revoked"), Some(Value::Array(items))
                 if items.len() <= 1000
                     && items.iter().all(|x| matches!(x, Value::String(id) if is_uuid(id))))
+            && matches!(s.get("waitingRoom"), None | Some(Value::Bool(_)))
+            && match s.get("chat") {
+                None => true,
+                Some(Value::String(mode)) => ChatMode::parse(mode).is_some(),
+                Some(_) => false,
+            }
+            && match s.get("whiteboard") {
+                None => true,
+                Some(Value::String(mode)) => WhiteboardMode::parse(mode).is_some(),
+                Some(_) => false,
+            }
     }
+    /// The bare room state of `value` (`roomState(s)`): command fields such as `action` are
+    /// dropped, absent optional fields stay absent.
     pub fn from_value(value: &Value) -> Option<RoomState> {
         if !Self::is_room_state(value) {
             return None;
@@ -179,7 +245,33 @@ impl RoomState {
                 .iter()
                 .filter_map(|v| v.as_str().map(str::to_owned))
                 .collect(),
+            waiting_room: s.get("waitingRoom").and_then(Value::as_bool),
+            chat: s.get("chat").and_then(Value::as_str).and_then(ChatMode::parse),
+            whiteboard: s.get("whiteboard").and_then(Value::as_str).and_then(WhiteboardMode::parse),
         })
+    }
+    /// `waitingRoomOn(s)`.
+    pub fn waiting_room_on(&self) -> bool {
+        self.waiting_room == Some(true)
+    }
+    /// `chatMode(s)`.
+    pub fn chat_mode(&self) -> ChatMode {
+        self.chat.unwrap_or_default()
+    }
+    /// `whiteboardMode(s)`.
+    pub fn whiteboard_mode(&self) -> WhiteboardMode {
+        self.whiteboard.unwrap_or_default()
+    }
+    /// `sameState(a, b)`: equal versions, flags, settings and revocation sets.
+    pub fn same(&self, other: &RoomState) -> bool {
+        self.version == other.version
+            && self.locked == other.locked
+            && self.ended == other.ended
+            && self.waiting_room_on() == other.waiting_room_on()
+            && self.chat_mode() == other.chat_mode()
+            && self.whiteboard_mode() == other.whiteboard_mode()
+            && self.revoked.len() == other.revoked.len()
+            && self.revoked.iter().all(|id| other.revoked.contains(id))
     }
 }
 
@@ -291,14 +383,34 @@ pub struct VerifiedSignal {
     pub jti: String,
 }
 
+/// `ADMIN_ACTIONS` from index.ts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum AdminAction {
     State,
     Lock,
     Unlock,
     Remove,
     End,
+    WaitingRoom,
+    Chat,
+    Whiteboard,
+}
+
+impl AdminAction {
+    pub fn parse(value: &str) -> Option<AdminAction> {
+        match value {
+            "state" => Some(AdminAction::State),
+            "lock" => Some(AdminAction::Lock),
+            "unlock" => Some(AdminAction::Unlock),
+            "remove" => Some(AdminAction::Remove),
+            "end" => Some(AdminAction::End),
+            "waiting-room" => Some(AdminAction::WaitingRoom),
+            "chat" => Some(AdminAction::Chat),
+            "whiteboard" => Some(AdminAction::Whiteboard),
+            _ => None,
+        }
+    }
 }
 
 /// `AdminCommand` from index.ts (`RoomState` fields are flattened into the command).
@@ -315,4 +427,50 @@ pub struct AdminCommand {
     pub access_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret_hash: Option<String>,
+}
+
+/// A host-signed deletion of one chat message (`VC-CHAT-DELETE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatDeletion {
+    pub peer: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MuteScope {
+    One,
+    All,
+}
+
+/// Whom a host asks to switch the microphone off (`MuteTarget`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MuteTarget {
+    One { peer: String, session: String },
+    All,
+}
+
+/// A verified host request to switch this device's microphone off (`VC-MUTE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuteRequest {
+    pub id: String,
+    pub scope: MuteScope,
+    /// Milliseconds since the epoch.
+    pub issued_at: i64,
+    pub expires_at: i64,
+}
+
+/// One entry of the `iceServers` list in the relay's `hello`, after `checkIceServers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IceServer {
+    pub urls: Vec<String>,
+    /// Only for TURN: time-limited REST credentials issued to authenticated members.
+    pub username: String,
+    pub credential: String,
+}
+
+impl IceServer {
+    pub fn is_turn(&self) -> bool {
+        self.urls.iter().any(|u| u.starts_with("turn:") || u.starts_with("turns:"))
+    }
 }

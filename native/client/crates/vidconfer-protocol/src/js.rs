@@ -112,8 +112,9 @@ pub fn utf16_len(value: &str) -> usize {
     value.encode_utf16().count()
 }
 
-/// Characters removed by `String.prototype.trim` (WhiteSpace and LineTerminator).
-fn is_js_whitespace(c: char) -> bool {
+/// Characters removed by `String.prototype.trim` (WhiteSpace and LineTerminator), which is
+/// also the set `\s` matches in a JavaScript regular expression.
+pub fn is_js_whitespace(c: char) -> bool {
     matches!(
         c,
         '\u{0009}'
