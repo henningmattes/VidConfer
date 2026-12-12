@@ -634,6 +634,11 @@ label {
   background: #faeee8;
   border: 1px solid #eed4c8;
 }
+.alert-warning {
+  color: #6f5520;
+  background: #fbf3df;
+  border: 1px solid #ecdcb0;
+}
 .spinner {
   width: 20px;
   height: 20px;

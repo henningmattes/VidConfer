@@ -499,6 +499,27 @@
   line-height: 1.5;
   color: #8ea47f;
 }
+.waiting-room-locked,
+.waiting-room-unverified {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  margin: 8px 0 0;
+  padding: 7px 9px;
+  border-radius: 8px;
+  font-size: 9px;
+  line-height: 1.5;
+  color: #f0e2c0;
+  background: #3a3a24;
+}
+.waiting-room-locked svg {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.waiting-room .button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
 .switch {
   position: relative;
   width: 38px;

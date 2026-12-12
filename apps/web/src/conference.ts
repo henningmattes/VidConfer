@@ -39,7 +39,8 @@ import {
 } from '../../../packages/protocol/index.ts';
 import {
   CHAT_HISTORY,
-  CHAT_RATE,
+  CHAT_RECEIVE_RATE,
+  CHAT_SEND_RATE,
   RateLimit,
   cleanChatText,
   mayChat,
@@ -72,32 +73,53 @@ const RECOVERY_ERROR =
 const WAITING_TEXT = 'Du bist im Warteraum. Der Gastgeber lässt dich gleich herein.';
 const DENIED_TEXT = 'Der Gastgeber hat deine Teilnahme abgelehnt.';
 const MAX_WAITING = 50;
+const LOCKED_TEXT =
+  'Der Raum ist gesperrt. Wartende kommen erst herein, wenn du ihn wieder öffnest.';
+
+// A new room starts with a host-signed state of version 0 that already contains the
+// waiting-room choice. The host chooses the room ID for it, so the server can store the
+// signed state together with the room and hand it to the host link on any device.
+export async function prepareRoom(waitingRoom: boolean) {
+  const keys = await createHostKeys();
+  const roomId = crypto.randomUUID();
+  const state: RoomState = { ...initialState(), waitingRoom, chat: 'all' };
+  return {
+    keys,
+    roomId,
+    state,
+    stateToken: await signRoomState({ roomId, hostPrivate: keys.privateKey }, state),
+  };
+}
 
 // The room state a host restores after a reload or with its link on another device.
-// A host-signed state from the server is verified with the host's own key. Rooms changed
-// only by older releases have no signed state; their unsigned state is accepted with the
-// original fields only, and never overrides a newer state this browser tab signed itself.
-// Returns undefined when the tab's own saved state is to be kept.
+// A host-signed state from the server is verified with the host's own key. Without one
+// (rooms only changed by older releases, or a server that withholds it) the unsigned
+// state is accepted with the original fields only, marked as unverified, and never
+// overrides a newer state this browser tab signed itself. `state` is undefined when
+// the tab's own saved state is to be kept.
 export async function resolveHostState(
   room: RoomInfo,
   invite: Invite,
   saved?: RoomState,
-): Promise<RoomState | undefined> {
+): Promise<{ state?: RoomState; verified: boolean }> {
   if (room.stateToken) {
     try {
-      return await verifyRoomState(room.stateToken, invite.hostPublic, invite.roomId);
+      return {
+        state: await verifyRoomState(room.stateToken, invite.hostPublic, invite.roomId),
+        verified: true,
+      };
     } catch {
       throw new Error(RECOVERY_ERROR);
     }
   }
   if (!room.state || !isRoomState(room.state)) throw new Error(RECOVERY_ERROR);
-  if (room.state.version === 0) return initialState();
   if (saved) {
     if (room.state.version > saved.version) throw new Error(RECOVERY_ERROR);
-    return undefined;
+    return { verified: true };
   }
+  if (room.state.version === 0) return { state: initialState(), verified: false };
   const { version, locked, ended, revoked } = room.state;
-  return { version, locked, ended, revoked: [...revoked] };
+  return { state: { version, locked, ended, revoked: [...revoked] }, verified: false };
 }
 
 export class Conference {
@@ -144,6 +166,8 @@ export class Conference {
     // Host only: guests waiting for a decision. Guest only: waiting for the host.
     waiting: [] as WaitingGuest[],
     inWaitingRoom: false,
+    // Host only: the restored settings carry no host signature and may be outdated.
+    stateUnverified: false,
     // Chat since this device joined; nothing is stored or fetched from elsewhere.
     chat: [] as ChatEntry[],
     chatIncoming: 0,
@@ -164,20 +188,23 @@ export class Conference {
   private messageQueue = Promise.resolve();
   private pendingPeers = new Map<string, string>();
   private issued = new Map<string, { admission: Admission; certificate: string }>();
-  private roomState: RoomState = initialState();
+  // Placeholder until the first real state arrives. It is no reference for consistency
+  // checks: a room's version 0 may already carry a signed waiting-room setting.
+  private readonly noState: RoomState = initialState();
+  private roomState: RoomState = this.noState;
   private lastAdmin?: { token: string; secret?: string; timestamp: number };
   private toastTimer?: ReturnType<typeof setTimeout>;
   private expiryTimer?: ReturnType<typeof setTimeout>;
   private adminQueue = Promise.resolve();
   private outgoingAdminQueue = Promise.resolve();
-  // Waiting-room setting chosen when creating the room; signed when the host connects.
-  private pendingWaitingRoom?: boolean;
+  // Version of a state restored without host signature, until a signed newer one arrives.
+  private unverifiedVersion?: number;
   private waitingRequests = new Map<string, { request: AdmissionRequest; since: number }>();
   private denied = new Set<string>();
   private chatKeys = new Set<string>();
   private deletedChat = new Set<string>();
-  private chatLimit = new RateLimit(CHAT_RATE.messages, CHAT_RATE.windowMs);
-  private ownChatLimit = new RateLimit(CHAT_RATE.messages, CHAT_RATE.windowMs);
+  private chatLimit = new RateLimit(CHAT_RECEIVE_RATE.messages, CHAT_RECEIVE_RATE.windowMs);
+  private ownChatLimit = new RateLimit(CHAT_SEND_RATE.messages, CHAT_SEND_RATE.windowMs);
   private deletionLimit = new RateLimit(30, 10_000);
 
   constructor() {
@@ -229,14 +256,22 @@ export class Conference {
     try {
       if (!window.isSecureContext || !crypto.subtle)
         throw new Error('VidConfer benötigt HTTPS. Für lokale Tests ist localhost geeignet.');
-      const keys = await createHostKeys();
+      const { keys, roomId, state, stateToken } = await prepareRoom(waitingRoom);
       const result = await this.json(
         await fetch('/api/rooms', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ title, password, durationMinutes, hostPublic: keys.publicKey }),
+          body: JSON.stringify({
+            title,
+            password,
+            durationMinutes,
+            hostPublic: keys.publicKey,
+            roomId,
+            state: stateToken,
+          }),
         }),
       );
+      if (result.room?.id !== roomId) throw new Error('Der Raum konnte nicht angelegt werden.');
       this.invite = {
         roomId: result.room.id,
         secret: randomSecret(),
@@ -251,8 +286,8 @@ export class Conference {
         expiresAt: Math.min(result.room.expiresAt, Date.now() + durationMinutes * 60_000),
       };
       this.state.host = true;
-      this.roomState = initialState();
-      this.setPendingWaitingRoom(waitingRoom || undefined);
+      // The server keeps this signed state; this tab keeps its own copy as well.
+      this.adoptState(state);
       history.pushState(null, '', inviteUrl(this.invite, location.origin, true));
       this.updateInviteLink();
       this.preparePreview();
@@ -299,31 +334,16 @@ export class Conference {
           sessionStorage.getItem(`vidconfer-state:${this.invite.roomId}`) || 'null',
         );
         if (isRoomState(value)) saved = roomState(value);
-        const pending = sessionStorage.getItem(`vidconfer-waiting:${this.invite.roomId}`);
-        if (pending === 'on') this.pendingWaitingRoom = true;
       } catch {
         /* A new host device starts from the server's version, without restoring admissions. */
       }
       if (saved) this.roomState = saved;
       const restored = await resolveHostState(this.state.room!, this.invite, saved);
-      if (restored) this.applyState(restored);
-      else this.applyState(this.roomState);
+      this.applyState(restored.state || this.roomState, restored.verified);
     }
     this.state.locked = this.state.host ? this.roomState.locked : this.state.room!.locked;
     this.updateInviteLink();
     this.preparePreview();
-  }
-  private setPendingWaitingRoom(value: boolean | undefined) {
-    this.pendingWaitingRoom = value;
-    this.syncSettings();
-    if (!this.invite) return;
-    try {
-      const key = `vidconfer-waiting:${this.invite.roomId}`;
-      if (value) sessionStorage.setItem(key, 'on');
-      else sessionStorage.removeItem(key);
-    } catch {
-      /* Optional until the host has connected and signed the setting. */
-    }
   }
   private preparePreview() {
     this.state.stage = 'preview';
@@ -525,14 +545,6 @@ export class Conference {
           void this.receiveChatDeletion(token, from);
         };
       }
-      // The waiting-room choice from room creation becomes a signed state before the
-      // host reports `ready`, so no admission request can arrive before it applies.
-      if (this.state.host && this.pendingWaitingRoom !== undefined) {
-        const wanted = this.pendingWaitingRoom;
-        this.setPendingWaitingRoom(undefined);
-        if (wanted !== waitingRoomOn(this.roomState))
-          await this.queueAdmin('waiting-room', undefined, { waitingRoom: wanted }).catch(() => {});
-      }
       if (this.state.host)
         await this.installCertificate(
           await issueAdmission(
@@ -566,12 +578,12 @@ export class Conference {
       )
         return;
       // A guest this host already admitted with the same session key is returning,
-      // for example after a network drop. Only new sessions wait for a decision.
-      if (waitingRoomOn(this.roomState) && !this.admittedSession(request)) {
-        this.enqueueWaiting(request);
-        return;
-      }
-      await this.admitGuest(request);
+      // for example after a network drop. It keeps the name it was admitted with, so a
+      // new name cannot slip past the waiting room. Only new sessions wait for a decision.
+      const known = this.admittedSession(request);
+      if (known) await this.admitGuest({ ...request, name: known.name });
+      else if (waitingRoomOn(this.roomState)) this.enqueueWaiting(request);
+      else await this.admitGuest(request);
     } else if (message.type === 'renew' && this.state.host) {
       if (this.roomState.revoked.includes(message.from)) return;
       const previous = await verifyRenewableAdmission(
@@ -721,7 +733,11 @@ export class Conference {
     else this.send({ type: 'renew', token: await signRenewal(this.identity, this.invite.roomId) });
   }
   private validateState(state: RoomState): boolean {
+    if (this.roomState === this.noState) return true;
     if (state.version < this.roomState.version) return false;
+    // An unsigned state restored from the server is no reference: a host-signed state
+    // of the same or a newer version replaces it.
+    if (this.unverifiedVersion !== undefined) return true;
     if (
       this.roomState.revoked.some((id) => !state.revoked.includes(id)) ||
       (state.version === this.roomState.version && !sameState(state, this.roomState))
@@ -732,11 +748,21 @@ export class Conference {
     return true;
   }
   private syncSettings() {
-    this.state.waitingRoom = this.pendingWaitingRoom ?? waitingRoomOn(this.roomState);
+    this.state.waitingRoom = waitingRoomOn(this.roomState);
     this.state.chatMode = chatMode(this.roomState);
   }
-  private applyState(state: RoomState) {
+  // `verified` is false only for a state restored without host signature. The warning
+  // stays until a signed state with a newer version arrives, for example the host's next
+  // own change: certificates this host issues itself carry the unverified state.
+  private applyState(state: RoomState, verified = true) {
     if (!this.validateState(state)) return;
+    if (!verified) this.unverifiedVersion = state.version;
+    else if (this.unverifiedVersion !== undefined && state.version > this.unverifiedVersion)
+      this.unverifiedVersion = undefined;
+    this.state.stateUnverified = this.unverifiedVersion !== undefined;
+    this.adoptState(state);
+  }
+  private adoptState(state: RoomState) {
     this.roomState = roomState(state);
     this.state.locked = state.locked;
     this.syncSettings();
@@ -769,14 +795,10 @@ export class Conference {
     return task;
   }
   async setWaitingRoom(on: boolean) {
-    if (!this.state.host) return;
-    if (this.stopped) {
-      // Before joining, the choice is kept and signed when the host connects.
-      this.setPendingWaitingRoom(on === waitingRoomOn(this.roomState) ? undefined : on);
-      return;
-    }
+    if (!this.state.host || this.stopped) return;
     await this.queueAdmin('waiting-room', undefined, { waitingRoom: on });
-    // Switching it off opens the door for everyone who is waiting right now.
+    // Switching it off opens the door for everyone waiting right now, unless the room
+    // is locked: then nobody gets in until it is opened again.
     if (!on && !waitingRoomOn(this.roomState)) await this.admitAllWaiting();
   }
   async setChatMode(mode: ChatMode) {
@@ -849,17 +871,26 @@ export class Conference {
     if ((fresh || secretChanged) && !this.stopped)
       this.mesh?.sendControl(token, secret, undefined, command.target);
   }
-  private admittedSession(request: AdmissionRequest): boolean {
+  // The earlier admission of the same participant, session and session key, if any.
+  private admittedSession(request: AdmissionRequest): Admission | undefined {
     const known = this.issued.get(request.peer)?.admission;
-    return (
-      !!known &&
+    return known &&
       known.session === request.session &&
       known.key.x === request.key.x &&
       known.key.y === request.key.y
-    );
+      ? known
+      : undefined;
   }
-  private async admitGuest(request: AdmissionRequest) {
-    if (!this.invite || !this.state.room || this.roomState.revoked.includes(request.peer)) return;
+  // A locked or ended room admits nobody, including guests in the waiting room.
+  private async admitGuest(request: AdmissionRequest): Promise<boolean> {
+    if (
+      !this.invite ||
+      !this.state.room ||
+      this.roomState.locked ||
+      this.roomState.ended ||
+      this.roomState.revoked.includes(request.peer)
+    )
+      return false;
     const certificate = await issueAdmission(
       this.invite,
       request,
@@ -873,6 +904,7 @@ export class Conference {
     });
     this.dropWaiting(request.peer);
     this.send({ type: 'certificate', to: request.peer, certificate });
+    return true;
   }
   private enqueueWaiting(request: AdmissionRequest) {
     const known = this.waitingRequests.get(request.peer);
@@ -897,6 +929,10 @@ export class Conference {
   async admitWaiting(id: string) {
     const entry = this.waitingRequests.get(id);
     if (!entry || !this.state.host || this.stopped) return;
+    if (this.roomState.locked) {
+      this.notify(LOCKED_TEXT);
+      return;
+    }
     try {
       await this.admitGuest(entry.request);
     } catch {
@@ -904,6 +940,10 @@ export class Conference {
     }
   }
   async admitAllWaiting() {
+    if (this.roomState.locked) {
+      if (this.waitingRequests.size) this.notify(LOCKED_TEXT);
+      return;
+    }
     for (const id of [...this.waitingRequests.keys()]) await this.admitWaiting(id);
   }
   denyWaiting(id: string) {
@@ -929,7 +969,8 @@ export class Conference {
       this.chatKeys.delete(old.key);
     this.state.chat = entries;
   }
-  // Sends to every directly connected participant. Returns false if nothing was sent.
+  // Sends to every directly connected participant. Returns false if nothing was sent;
+  // the interface then keeps the draft.
   sendChat(text: string): boolean {
     if (!this.mesh || !this.identity || !this.state.authenticated || this.stopped) return false;
     const clean = cleanChatText(text);
@@ -942,6 +983,12 @@ export class Conference {
       );
       return false;
     }
+    const unreachable =
+      'Gerade ist niemand direkt verbunden. Die Nachricht wurde nicht gesendet; dein Entwurf bleibt erhalten.';
+    if (!this.mesh.reachable()) {
+      this.notify(unreachable);
+      return false;
+    }
     if (!this.ownChatLimit.allow('self')) {
       this.notify('Bitte etwas langsamer schreiben. Die Nachricht wurde nicht gesendet.');
       return false;
@@ -952,7 +999,10 @@ export class Conference {
       sentAt: Date.now(),
       text: clean,
     };
-    this.mesh.broadcast(message);
+    if (!this.mesh.broadcast(message)) {
+      this.notify(unreachable);
+      return false;
+    }
     this.addChat({
       key: `${this.identity.id}:${message.id}`,
       id: message.id,
@@ -1101,8 +1151,9 @@ export class Conference {
     this.stopConnection();
     this.invite = undefined;
     this.identity = undefined;
-    this.roomState = initialState();
-    this.pendingWaitingRoom = undefined;
+    this.roomState = this.noState;
+    this.unverifiedVersion = undefined;
+    this.state.stateUnverified = false;
     this.syncSettings();
     this.denied.clear();
     this.resetChat();

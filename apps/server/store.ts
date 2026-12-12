@@ -49,20 +49,37 @@ export class RoomStore {
     this.cleanup();
   }
   create(room: StoredRoom): void {
-    this.db
-      .prepare(
-        'INSERT INTO rooms (id, title, expiresAt, hostPublic, hostHash, accessHash, passwordHash, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      )
-      .run(
-        room.id,
-        room.title,
-        room.expiresAt,
-        JSON.stringify(room.hostPublic),
-        room.hostHash,
-        room.accessHash,
-        room.passwordHash,
-        JSON.stringify(room.state),
-      );
+    this.db.exec('BEGIN');
+    try {
+      this.db
+        .prepare(
+          'INSERT INTO rooms (id, title, expiresAt, hostPublic, hostHash, accessHash, passwordHash, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          room.id,
+          room.title,
+          room.expiresAt,
+          JSON.stringify(room.hostPublic),
+          room.hostHash,
+          room.accessHash,
+          room.passwordHash,
+          JSON.stringify(room.state),
+        );
+      if (room.stateToken)
+        this.db
+          .prepare(
+            'INSERT INTO room_states (id, version, token) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version, token = excluded.token',
+          )
+          .run(room.id, room.state.version, room.stateToken);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  // Also counts expired rooms that are not deleted yet: their IDs stay taken.
+  exists(id: string): boolean {
+    return !!this.db.prepare('SELECT 1 AS found FROM rooms WHERE id = ?').get(id);
   }
   get(id: string): StoredRoom | undefined {
     const row = this.db

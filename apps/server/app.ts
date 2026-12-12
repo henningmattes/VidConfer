@@ -12,10 +12,12 @@ import {
   cleanName,
   initialState,
   isPublicKey,
+  isUuid,
   roomState,
   sameState,
   type Admission,
   type RoomInfo,
+  type RoomState,
   type ServerMessage,
 } from '../../packages/protocol/index.ts';
 import {
@@ -126,14 +128,12 @@ export async function buildServer(options: ServerOptions = {}) {
     participants: rooms.get(r.id)?.size ?? 0,
   });
 
+  const tooMany = 'Zu viele Versuche. Bitte kurz warten.';
   await app.register(rateLimit, {
     global: false,
     max: 100,
     timeWindow: '1 minute',
-    errorResponseBuilder: () => ({
-      statusCode: 429,
-      error: 'Zu viele Versuche. Bitte kurz warten.',
-    }),
+    errorResponseBuilder: () => ({ statusCode: 429, error: tooMany }),
   });
   await app.register(websocket, { options: { maxPayload: 128_000, perMessageDeflate: false } });
   app.addHook('onRequest', async (request, reply) => {
@@ -169,7 +169,8 @@ export async function buildServer(options: ServerOptions = {}) {
     const status = Number((error as { statusCode?: number }).statusCode) || 500;
     reply
       .code(status >= 400 && status <= 599 ? status : 500)
-      .send({ error: 'Die Anfrage konnte nicht verarbeitet werden.' });
+      // The rate limit's own text tells people to wait instead of reporting a failure.
+      .send({ error: status === 429 ? tooMany : 'Die Anfrage konnte nicht verarbeitet werden.' });
   });
   app.get('/api/health', async () => ({ status: 'ok', version: '0.1.0' }));
   app.get('/api/config', async () => ({
@@ -186,6 +187,8 @@ export async function buildServer(options: ServerOptions = {}) {
         password?: unknown;
         durationMinutes?: unknown;
         hostPublic?: unknown;
+        roomId?: unknown;
+        state?: unknown;
       } | null;
       if (
         !body ||
@@ -194,6 +197,33 @@ export async function buildServer(options: ServerOptions = {}) {
           (typeof body.password !== 'string' || body.password.length > 200))
       )
         return reply.code(400).send({ error: 'Ungültige Raumdaten.' });
+      // Current hosts sign the initial state, including the waiting-room choice, for a
+      // room ID they choose. Kept from the start, it reaches the host link on any device.
+      // Older hosts send neither; their rooms get an ID and the unsigned initial state.
+      let id: string = randomUUID();
+      let state: RoomState = initialState();
+      let stateToken: string | null = null;
+      if (body.state !== undefined || body.roomId !== undefined) {
+        try {
+          if (!isUuid(body.roomId) || typeof body.state !== 'string' || body.state.length > 8000)
+            throw new Error('invalid');
+          state = await verifyRoomState(body.state, body.hostPublic, body.roomId);
+        } catch {
+          return reply.code(400).send({ error: 'Ungültige Raumdaten.' });
+        }
+        if (
+          !sameState(state, {
+            ...initialState(),
+            waitingRoom: state.waitingRoom,
+            chat: state.chat,
+          })
+        )
+          return reply.code(400).send({ error: 'Ungültige Raumdaten.' });
+        if (store.exists(body.roomId))
+          return reply.code(409).send({ error: 'Diese Raumkennung ist bereits vergeben.' });
+        id = body.roomId;
+        stateToken = body.state;
+      }
       if (store.count() >= (options.maxRooms || 100))
         return reply
           .code(503)
@@ -206,15 +236,19 @@ export async function buildServer(options: ServerOptions = {}) {
       const accessToken = randomSecret();
       const hostToken = randomSecret();
       const room: StoredRoom = {
-        id: randomUUID(),
+        id,
         title: cleanName(body.title, 'Unsere Konferenz'),
         expiresAt: Date.now() + (options.roomLifetimeMs || duration * 60_000),
         hostPublic: body.hostPublic,
         hostHash: hashToken(hostToken),
         accessHash: hashToken(accessToken),
         passwordHash: body.password ? await hashPassword(body.password as string) : null,
-        state: initialState(),
+        state,
+        stateToken,
       };
+      // The password hash above is awaited; the ID may have been taken meanwhile.
+      if (store.exists(id))
+        return reply.code(409).send({ error: 'Diese Raumkennung ist bereits vergeben.' });
       store.create(room);
       return reply.code(201).send({ room: roomInfo(room), accessToken, hostToken });
     },
@@ -298,8 +332,8 @@ export async function buildServer(options: ServerOptions = {}) {
               const host =
                 typeof m.hostToken === 'string' && matchesToken(m.hostToken, room.hostHash);
               if (
-                !UUID.test(String(m.peer)) ||
-                !UUID.test(String(m.session)) ||
+                !isUuid(m.peer) ||
+                !isUuid(m.session) ||
                 typeof m.accessToken !== 'string' ||
                 !matchesToken(m.accessToken, room.accessHash) ||
                 (!host &&

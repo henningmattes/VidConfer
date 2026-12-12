@@ -4,7 +4,12 @@ import { UUID, type ChatMode } from './index.ts';
 // data channels. The sender's name and role are never taken from the message: receivers
 // use the host-signed admission of the channel's peer.
 export const MAX_CHAT_TEXT = 2000;
-export const CHAT_RATE = { messages: 8, windowMs: 10_000 };
+// A sender allows itself 8 messages in any 10 seconds. Receivers allow twice as many,
+// because delivery delays vary: a slow first burst and a fast second one can land in the
+// same receiver window. With less than 10 seconds of variation no message a regular
+// sender may send is dropped.
+export const CHAT_SEND_RATE = { messages: 8, windowMs: 10_000 };
+export const CHAT_RECEIVE_RATE = { messages: 16, windowMs: 10_000 };
 export const CHAT_HISTORY = 500;
 export interface ChatPayload {
   type: 'chat';

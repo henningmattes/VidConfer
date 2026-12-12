@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { SignJWT, decodeJwt, importJWK } from 'jose';
+import { SignJWT, base64url, decodeJwt, importJWK } from 'jose';
 import {
-  CHAT_RATE,
+  CHAT_RECEIVE_RATE,
+  CHAT_SEND_RATE,
   MAX_CHAT_TEXT,
   RateLimit,
   cleanChatText,
@@ -28,6 +29,7 @@ import {
   chatMode,
   initialState,
   isRoomState,
+  isUuid,
   roomState,
   sameState,
   waitingRoomOn,
@@ -297,11 +299,80 @@ test('chat modes and per-sender rate limits', () => {
       [false, false],
     ],
   );
-  const limit = new RateLimit(CHAT_RATE.messages, CHAT_RATE.windowMs);
+  const limit = new RateLimit(CHAT_SEND_RATE.messages, CHAT_SEND_RATE.windowMs);
   const start = 1_000_000;
-  for (let i = 0; i < CHAT_RATE.messages; i++) assert.equal(limit.allow('a', start + i), true);
+  for (let i = 0; i < CHAT_SEND_RATE.messages; i++) assert.equal(limit.allow('a', start + i), true);
   assert.equal(limit.allow('a', start + 100), false);
   assert.equal(limit.allow('b', start + 100), true);
-  assert.equal(limit.allow('a', start + CHAT_RATE.windowMs - 1), false);
-  assert.equal(limit.allow('a', start + CHAT_RATE.windowMs + 10), true);
+  assert.equal(limit.allow('a', start + CHAT_SEND_RATE.windowMs - 1), false);
+  assert.equal(limit.allow('a', start + CHAT_SEND_RATE.windowMs + 10), true);
+});
+
+test('receivers allow more chat messages than a sender allows itself', () => {
+  assert.equal(CHAT_RECEIVE_RATE.windowMs, CHAT_SEND_RATE.windowMs);
+  assert.ok(CHAT_RECEIVE_RATE.messages >= 2 * CHAT_SEND_RATE.messages);
+});
+
+test('identifiers must be strings, not values that merely turn into one', async () => {
+  const { invite } = await fixture();
+  const guest = await createIdentity('Gast');
+  const id = crypto.randomUUID();
+  const hostKey = (await importJWK(invite.hostPrivate!, 'ES256')) as CryptoKey;
+  const proofKey = base64url.decode(invite.secret);
+  const wrap = <T extends Record<string, unknown>>(claims: T, field: keyof T) => ({
+    ...claims,
+    [field]: [claims[field]],
+  });
+  const request = {
+    room: invite.roomId,
+    peer: guest.id,
+    session: guest.session,
+    name: guest.name,
+    key: guest.publicKey,
+  };
+  const proof = (claims: Record<string, unknown>) =>
+    token(claims, proofKey, 'VC-INVITE', undefined, 'HS256');
+  await verifyInvitationProof(await proof(request), invite);
+  for (const field of ['peer', 'session'] as const)
+    await assert.rejects(verifyInvitationProof(await proof(wrap(request, field)), invite));
+  const admission = {
+    ...request,
+    role: 'guest',
+    state: initialState(),
+    roomExpiresAt: Date.now() + 60_000,
+  };
+  const certificate = (claims: Record<string, unknown>) => token(claims, hostKey, 'VC-ADMISSION');
+  await verifyAdmission(await certificate(admission), invite.hostPublic, invite.roomId);
+  for (const field of ['peer', 'session'] as const)
+    await assert.rejects(
+      verifyAdmission(await certificate(wrap(admission, field)), invite.hostPublic, invite.roomId),
+    );
+  const removal = {
+    ...initialState(),
+    version: 1,
+    revoked: [id],
+    room: invite.roomId,
+    action: 'remove',
+    target: id,
+    accessToken: randomSecret(),
+    secretHash: randomSecret(),
+  };
+  await verifyAdmin(await token(removal, hostKey, 'VC-ADMIN'), invite.hostPublic, invite.roomId);
+  await assert.rejects(
+    verifyAdmin(
+      await token(wrap(removal, 'target'), hostKey, 'VC-ADMIN'),
+      invite.hostPublic,
+      invite.roomId,
+    ),
+  );
+  const deletion = { room: invite.roomId, peer: id, message: crypto.randomUUID() };
+  const deleting = (claims: Record<string, unknown>) => token(claims, hostKey, 'VC-CHAT-DELETE');
+  await verifyChatDeletion(await deleting(deletion), invite.hostPublic, invite.roomId);
+  for (const field of ['peer', 'message'] as const)
+    await assert.rejects(
+      verifyChatDeletion(await deleting(wrap(deletion, field)), invite.hostPublic, invite.roomId),
+    );
+  assert.equal(isUuid(id), true);
+  for (const value of [[id], { id }, Object(id), undefined]) assert.equal(isUuid(value), false);
+  assert.equal(isRoomState({ ...initialState(), revoked: [[id]] }), false);
 });

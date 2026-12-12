@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Conference, resolveHostState } from '../apps/web/src/conference.ts';
+import { Conference, prepareRoom, resolveHostState } from '../apps/web/src/conference.ts';
 import {
   createHostKeys,
   createIdentity,
@@ -91,13 +91,25 @@ test('waiting room: new sessions wait; returning sessions and renewals never do'
     assert.equal(admission.state.waitingRoom, true);
     assert.equal(c.state.waiting.length, 0);
 
-    // Back after a network drop with the same session key: admitted at once.
+    // Back after a network drop with the same session and key: admitted at once.
     sent.length = 0;
     await c.handle(await admit(invite, erika));
     assert.deepEqual(types(sent), [`certificate:${erika.id}`]);
-    // The same participant ID with another session key is a new session.
+    // A returning session keeps its admitted name; a new name cannot skip the waiting room.
+    sent.length = 0;
+    await c.handle(await admit(invite, { ...erika, name: 'Gastgeberin' }));
+    assert.deepEqual(types(sent), [`certificate:${erika.id}`]);
+    const renamed = await verifyAdmission(sent[0].certificate, invite.hostPublic, invite.roomId);
+    assert.equal(renamed.name, 'Erika');
+    // The same participant ID with another session is a new session.
     sent.length = 0;
     await c.handle(await admit(invite, { ...erika, session: crypto.randomUUID() }));
+    assert.deepEqual(types(sent), [`waiting:${erika.id}`]);
+    c.dropWaiting(erika.id);
+    // So is the same session with another session key.
+    sent.length = 0;
+    const otherKey = (await createIdentity('Erika')).publicKey;
+    await c.handle(await admit(invite, { ...erika, publicKey: otherKey }));
     assert.deepEqual(types(sent), [`waiting:${erika.id}`]);
     c.dropWaiting(erika.id);
 
@@ -170,38 +182,49 @@ test('waiting room decisions: deny ends further requests, switching off admits w
   }
 });
 
-test('the waiting room chosen at room creation is signed before the host reports ready', async () => {
-  const { c, invite, sent } = await hostConference(false);
+test('a locked room admits nobody from the waiting room until it is opened again', async () => {
+  const { c, invite, sent } = await hostConference(true);
   try {
-    c.roomState = initialState();
-    c.state.room = room(initialState(), invite.roomId);
-    c.setPendingWaitingRoom(true);
-    assert.equal(c.state.waitingRoom, true);
-    c.media = {
-      microphoneOn: false,
-      camera: { setParticipantCount: () => false },
-      infos: () => [],
-      streams: new Map(),
-      dispose() {},
-    };
-    await c.handle({
-      type: 'hello',
-      hostPeer: null,
-      peers: [],
-      expiresAt: c.state.room.expiresAt,
-      iceServers: [],
-    });
-    assert.deepEqual(types(sent), ['admin', 'ready']);
-    const command = await verifyAdmin(sent[0].token, invite.hostPublic, invite.roomId);
-    assert.equal(command.version, 1);
-    assert.equal(command.waitingRoom, true);
-    const own = await verifyAdmission(sent[1].certificate, invite.hostPublic, invite.roomId);
-    assert.equal(own.role, 'host');
-    assert.equal(own.state.waitingRoom, true);
-    assert.equal(c.pendingWaitingRoom, undefined);
+    const [anna, bob] = await Promise.all(['Anna', 'Bob'].map(createIdentity));
+    for (const guest of [anna, bob]) await c.handle(await admit(invite, guest));
+    await c.admin('lock');
+    sent.length = 0;
+    await c.admitWaiting(anna.id);
+    await c.admitAllWaiting();
+    // Switching the waiting room off is signed, but lets nobody in while locked.
+    await c.setWaitingRoom(false);
+    assert.deepEqual(types(sent), ['admin']);
+    assert.equal(c.state.waiting.length, 2);
+    assert.match(c.state.toast, /gesperrt/);
+    await c.admin('unlock');
+    sent.length = 0;
+    await c.admitWaiting(anna.id);
+    assert.deepEqual(types(sent), [`certificate:${anna.id}`]);
   } finally {
     c.dispose();
   }
+});
+
+test('a new room starts with a host-signed state that carries the waiting room to any device', async () => {
+  for (const waitingRoom of [true, false]) {
+    const created = await prepareRoom(waitingRoom);
+    const state = await verifyRoomState(created.stateToken, created.keys.publicKey, created.roomId);
+    assert.deepEqual(state, { ...initialState(), waitingRoom, chat: 'all' });
+    assert.deepEqual(state, created.state);
+  }
+  const created = await prepareRoom(true);
+  const invite: Invite = {
+    roomId: created.roomId,
+    secret: randomSecret(),
+    accessToken: randomSecret(),
+    hostPublic: created.keys.publicKey,
+    hostPrivate: created.keys.privateKey,
+  };
+  // A host link opened on another device, before the host ever joined.
+  assert.deepEqual(
+    await resolveHostState(room(initialState(), created.roomId, created.stateToken), invite),
+    { state: created.state, verified: true },
+  );
 });
 
 test('host recovery trusts only host-signed state; unsigned states cannot raise or add settings', async () => {
@@ -218,7 +241,7 @@ test('host recovery trusts only host-signed state; unsigned states cannot raise 
   // The signature counts, not the server's readable copy next to it.
   assert.deepEqual(
     await resolveHostState(room({ ...signed, waitingRoom: false }, invite.roomId, token), invite),
-    signed,
+    { state: signed, verified: true },
   );
   await assert.rejects(
     resolveHostState(
@@ -241,26 +264,55 @@ test('host recovery trusts only host-signed state; unsigned states cannot raise 
       invite,
     ),
   );
-  // Version 0 has no signed state yet: the initial state, whatever the server claims.
+  // Without a signed state: the initial state, whatever the server claims, marked as
+  // unverified (a room of an older release, or a server withholding the signed state).
   assert.deepEqual(
     await resolveHostState(room({ ...initialState(), waitingRoom: true, chat: 'off' }), invite),
-    initialState(),
+    { state: initialState(), verified: false },
   );
   // Rooms only changed by older releases: the original fields, without new settings.
-  const unsigned: RoomState = { ...signed, version: 5, waitingRoom: false, chat: 'all' };
+  const unsigned: RoomState = { ...signed, version: 5, waitingRoom: true, chat: 'all' };
   assert.deepEqual(await resolveHostState(room(unsigned), invite), {
-    version: 5,
-    locked: false,
-    ended: false,
-    revoked: signed.revoked,
+    state: { version: 5, locked: false, ended: false, revoked: signed.revoked },
+    verified: false,
   });
-  // Never above the state this browser tab signed itself.
+  // Never above the state this browser tab signed itself, which it keeps.
   await assert.rejects(resolveHostState(room(unsigned), invite, signed), /Gastgeberzustand/);
-  assert.equal(
-    await resolveHostState(room({ ...unsigned, version: 4 }), invite, signed),
-    undefined,
-  );
+  assert.deepEqual(await resolveHostState(room({ ...unsigned, version: 4 }), invite, signed), {
+    verified: true,
+  });
   await assert.rejects(resolveHostState(room({ version: -1 } as RoomState), invite));
+});
+
+test('a host restored without signed state is warned until a newer signed state arrives', async () => {
+  const { c, invite } = await hostConference(false);
+  try {
+    c.roomState = initialState();
+    // The server withholds the signed state of version 3, which had the waiting room on.
+    const withheld = await resolveHostState(
+      room({ ...initialState(), version: 3, waitingRoom: true }, invite.roomId),
+      invite,
+    );
+    c.applyState(withheld.state, withheld.verified);
+    assert.equal(c.state.stateUnverified, true);
+    assert.equal(c.state.waitingRoom, false);
+    // The host's own certificate carries the same unverified state: still a warning.
+    c.applyState({ ...c.roomState });
+    assert.equal(c.state.stateUnverified, true);
+    // A genuine signed state of that version, e.g. in a guest's certificate, replaces it
+    // without a conflict error. The warning stays until a newer signed state.
+    c.applyState({ ...initialState(), version: 3, waitingRoom: true });
+    assert.equal(c.state.waitingRoom, true);
+    assert.equal(c.state.stateUnverified, true);
+    // The host's next own change is signed and newer.
+    await c.setChatMode('host');
+    assert.equal(c.state.stateUnverified, false);
+    assert.equal(c.state.chatMode, 'host');
+    // From then on, contradicting states are errors again.
+    assert.throws(() => c.applyState({ ...c.roomState, chat: 'off' }));
+  } finally {
+    c.dispose();
+  }
 });
 
 test('equal-version states must agree on waiting room and chat mode', () => {
@@ -299,6 +351,19 @@ test('equal-version states must agree on waiting room and chat mode', () => {
     c.applyState({ version: 4, locked: false, ended: false, revoked: [], chat: 'host' });
     assert.equal(c.state.chatMode, 'host');
     assert.equal(c.state.waitingRoom, false);
+  } finally {
+    c.dispose();
+  }
+});
+
+test('a first state of version 0 that carries settings replaces the empty placeholder', () => {
+  const c = new Conference() as any;
+  try {
+    // A guest's first certificate in a room created with the waiting room switched on.
+    c.applyState({ ...initialState(), waitingRoom: true, chat: 'all' });
+    assert.equal(c.state.waitingRoom, true);
+    // From then on the usual consistency checks apply.
+    assert.throws(() => c.applyState(initialState()));
   } finally {
     c.dispose();
   }

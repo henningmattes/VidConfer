@@ -46,6 +46,8 @@ const chatHint = computed(() =>
         ? 'Nur der Gastgeber kann gerade schreiben.'
         : '',
 );
+const unverifiedText =
+  'Für diesen Raum liegt kein vom Gastgeber signierter Zustand vor, etwa weil er vor dem letzten Update angelegt wurde oder der Vermittlungsdienst ihn zurückhält. Warteraum und Chat stehen deshalb auf der Voreinstellung (Warteraum aus, Chat für alle). Bitte prüfen und bei Bedarf neu einstellen.';
 const clock = (time: number) =>
   new Intl.DateTimeFormat('de', { hour: '2-digit', minute: '2-digit' }).format(time);
 watch(
@@ -524,6 +526,14 @@ onBeforeUnmount(() => {
               <Icon name="clock" :size="14" />Warteraum eingeschaltet: Gäste warten, bis du sie
               zulässt.
             </p>
+            <p
+              v-if="state.stateUnverified"
+              class="alert alert-warning state-unverified"
+              role="alert"
+              data-testid="state-unverified"
+            >
+              {{ unverifiedText }}
+            </p>
           </div>
           <p class="expiry-note">
             <Icon name="clock" :size="14" />Einladung gültig bis {{ expiry }}
@@ -692,6 +702,17 @@ onBeforeUnmount(() => {
                   : 'Gäste mit gültiger Einladung kommen direkt herein.'
               }}
             </p>
+            <p
+              v-if="state.locked && state.waiting.length"
+              class="waiting-room-locked"
+              data-testid="waiting-locked"
+            >
+              <Icon name="lock" :size="13" />Der Raum ist gesperrt. Wartende kommen erst herein,
+              wenn du ihn wieder öffnest.
+            </p>
+            <p v-if="state.stateUnverified" class="waiting-room-unverified">
+              {{ unverifiedText }}
+            </p>
             <ul v-if="state.waiting.length" class="waiting-list" aria-label="Wartende Gäste">
               <li
                 v-for="guest in state.waiting"
@@ -708,6 +729,7 @@ onBeforeUnmount(() => {
                   <button
                     class="button button-small button-primary"
                     :aria-label="`${guest.name} zulassen`"
+                    :disabled="state.locked"
                     @click="conference.admitWaiting(guest.id)"
                   >
                     Zulassen</button
@@ -724,6 +746,7 @@ onBeforeUnmount(() => {
             <button
               v-if="state.waiting.length"
               class="button button-primary button-full"
+              :disabled="state.locked"
               @click="conference.admitAllWaiting()"
             >
               Alle zulassen

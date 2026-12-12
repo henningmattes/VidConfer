@@ -807,3 +807,108 @@ test('a database of the previous release opens unchanged and remains usable by t
     await rm(dir, { recursive: true, force: true });
   }
 });
+test('a room may start with a host-signed initial state, which only the host link receives', async () => {
+  const app = await buildServer({ database: ':memory:', origins: [origin] });
+  try {
+    // Room creation is limited per address; each request here comes from its own.
+    let address = 0;
+    const post = (payload: object) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/rooms',
+        headers: { origin },
+        payload,
+        remoteAddress: `10.0.0.${++address}`,
+      });
+    const keys = await createHostKeys();
+    const other = await createHostKeys();
+    const roomId = crypto.randomUUID();
+    const state: RoomState = { ...initial, waitingRoom: true, chat: 'all' };
+    const sign = (s: RoomState, id = roomId, hostPrivate = keys.privateKey) =>
+      signRoomState({ roomId: id, hostPrivate }, s);
+    const base = { title: 'Signiert', hostPublic: keys.publicKey, durationMinutes: 60 };
+    for (const [label, bad] of Object.entries({
+      'other key': { roomId, state: await sign(state, roomId, other.privateKey) },
+      'other room': { roomId, state: await sign(state, crypto.randomUUID()) },
+      'not version 0': { roomId, state: await sign({ ...state, version: 1 }) },
+      locked: { roomId, state: await sign({ ...state, locked: true }) },
+      ended: { roomId, state: await sign({ ...state, ended: true }) },
+      revoked: { roomId, state: await sign({ ...state, revoked: [crypto.randomUUID()] }) },
+      'no token': { roomId, state: 'kein.token' },
+      'array ID': { roomId: [roomId], state: await sign(state) },
+      'no ID': { state: await sign(state) },
+      'no state': { roomId },
+    }))
+      assert.equal((await post({ ...base, ...bad })).statusCode, 400, label);
+    const created = await post({ ...base, roomId, state: await sign(state) });
+    assert.equal(created.statusCode, 201);
+    const body = created.json();
+    assert.equal(body.room.id, roomId);
+    const view = async (host: boolean) =>
+      (
+        await app.inject({
+          url: `/api/rooms/${roomId}`,
+          headers: {
+            'x-room-access': body.accessToken,
+            ...(host ? { 'x-host-access': body.hostToken } : {}),
+          },
+        })
+      ).json();
+    const hostView = await view(true);
+    assert.deepEqual(await verifyRoomState(hostView.stateToken, keys.publicKey, roomId), state);
+    assert.equal(hostView.state.waitingRoom, true);
+    const guestView = await view(false);
+    assert.equal(guestView.stateToken, undefined);
+    assert.equal(guestView.state, undefined);
+    // An ID is never handed out twice.
+    assert.equal((await post({ ...base, roomId, state: await sign(state) })).statusCode, 409);
+    // Older hosts send neither and still get a room with an ID chosen by the server.
+    const legacy = await post(base);
+    assert.equal(legacy.statusCode, 201);
+    assert.notEqual(legacy.json().room.id, roomId);
+  } finally {
+    await app.close();
+  }
+});
+test('too many new rooms get the rate-limit message instead of a generic failure', async () => {
+  const app = await buildServer({ database: ':memory:', origins: [origin] });
+  try {
+    const keys = await createHostKeys();
+    const codes: number[] = [];
+    let last;
+    for (let i = 0; i < 7; i++) {
+      last = await app.inject({
+        method: 'POST',
+        url: '/api/rooms',
+        headers: { origin },
+        payload: { hostPublic: keys.publicKey },
+      });
+      codes.push(last.statusCode);
+    }
+    assert.deepEqual(codes, [201, 201, 201, 201, 201, 201, 429]);
+    assert.equal(last!.json().error, 'Zu viele Versuche. Bitte kurz warten.');
+    assert.ok(Number(last!.headers['retry-after']) > 0);
+  } finally {
+    await app.close();
+  }
+});
+test('participant and session IDs must be strings when authenticating', async () => {
+  const f = await fixture();
+  const sockets: ReturnType<typeof client>[] = [];
+  try {
+    const peer = await createIdentity('Gast');
+    for (const field of ['peer', 'session'] as const) {
+      const c = client(f.address, f.invite.roomId);
+      sockets.push(c);
+      await c.open;
+      const message = auth(f.invite, peer);
+      c.send({ ...message, [field]: [message[field]] });
+      assert.equal((await c.wait('error')).code, 'auth');
+    }
+    const good = await connect(f, sockets, peer);
+    await good.wait('hello');
+  } finally {
+    sockets.forEach((s) => s.socket.terminate());
+    await f.app.close();
+  }
+});

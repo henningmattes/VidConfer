@@ -1,5 +1,6 @@
 import { test, expect, type Browser, type BrowserContext, type Page } from '@playwright/test';
 import {
+  ORIGIN,
   captureDataChannels,
   createRoom,
   installMediaInstrumentation,
@@ -102,12 +103,14 @@ test('waiting room: the host admits and rejects, rejected guests stop retrying',
   }
 });
 
-test('waiting room toggled during the call: on, "Alle zulassen", off admits waiting guests', async ({
+test('waiting room toggled during the call: on, "Alle zulassen", off admits, a lock admits nobody', async ({
   browser,
 }) => {
-  const all = await contexts(browser, 5);
+  const all = await contexts(browser, 6);
   try {
-    const [host, direct, second, third, late] = await Promise.all(all.map((c) => c.newPage()));
+    const [host, direct, second, third, late, locked] = await Promise.all(
+      all.map((c) => c.newPage()),
+    );
     const link = await createRoom(host);
     await join(host, 'Gastgeberin', false);
     await openParticipants(host);
@@ -144,52 +147,144 @@ test('waiting room toggled during the call: on, "Alle zulassen", off admits wait
     await expect(waiting).toHaveCount(0);
     await expect(late.getByTestId('waiting-notice')).toBeHidden();
     await expect(host.locator(connected)).toHaveCount(4);
+
+    // A locked room lets nobody in, not even from the waiting room.
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-checked', 'true');
+    await locked.goto(link);
+    await join(locked, 'Gesperrt', false);
+    await expect(waiting).toHaveCount(1);
+    await host
+      .getByRole('button', { name: 'Raum für neue Teilnehmer sperren', exact: true })
+      .click();
+    await expect(host.getByTestId('waiting-locked')).toContainText('Der Raum ist gesperrt');
+    await expect(
+      host.getByRole('button', { name: 'Gesperrt zulassen', exact: true }),
+    ).toBeDisabled();
+    await expect(host.getByRole('button', { name: 'Alle zulassen', exact: true })).toBeDisabled();
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-checked', 'false');
+    // Longer than the guest's retry interval: its requests are not answered either.
+    await locked.waitForTimeout(6000);
+    await expect(waiting).toHaveCount(1);
+    await expect(locked.getByTestId('waiting-notice')).toBeVisible();
+    await expect(host.locator(connected)).toHaveCount(4);
+    // Opened again, without waiting room, the guest's next request gets in.
+    await host.getByRole('button', { name: 'Raum wieder öffnen', exact: true }).click();
+    await expect(waiting).toHaveCount(0);
+    await expect(locked.getByTestId('waiting-notice')).toBeHidden();
+    await expect(host.locator(connected)).toHaveCount(5);
   } finally {
     await Promise.all(all.map((c) => c.close()));
   }
 });
 
-test('returning guests skip the waiting room; the setting survives a host reload', async ({
+test('returning guests skip the waiting room; settings survive host-link recovery on a new device', async ({
   browser,
 }) => {
-  const all = await contexts(browser, 2);
+  const all = await contexts(browser, 3);
   try {
     await installMediaInstrumentation(all[1], false);
-    const [host, guest] = await Promise.all(all.map((c) => c.newPage()));
-    host.on('dialog', (dialog) => void dialog.accept());
+    const [host, guest] = await Promise.all(all.slice(0, 2).map((c) => c.newPage()));
+    const frames = { sent: [] as string[], received: [] as string[] };
+    guest.on('websocket', (socket) => {
+      socket.on('framesent', (frame) => frames.sent.push(String(frame.payload)));
+      socket.on('framereceived', (frame) => frames.received.push(String(frame.payload)));
+    });
+    const types = (list: string[]) => list.map((frame) => JSON.parse(frame).type);
     const link = await createRoom(host, '', true);
     await join(host, 'Gastgeberin', false);
     await openParticipants(host);
     const waiting = host.getByTestId('waiting-guest');
     await guest.goto(link);
     await join(guest, 'Rückkehrer', false);
+    await expect(waiting).toHaveCount(1);
     await host.getByRole('button', { name: 'Rückkehrer zulassen', exact: true }).click();
     await expect(host.locator(connected)).toHaveCount(1);
 
-    // Relay connection drops and returns with the same session: no waiting room.
-    await guest.evaluate(() => (window as any).__sockets.at(-1).close(4001, 'test-reconnect'));
-    await expect.poll(() => guest.evaluate(() => (window as any).__sockets.length)).toBe(2);
-    await expect
-      .poll(async () => (await guest.locator('.call-status').allTextContents()).join(''))
-      .not.toContain('unterbrochen');
-    await guest.waitForTimeout(3000);
+    // An admission request of the admitted session reaches the host again, as after a
+    // long network drop with an expired certificate. The host recognises session and
+    // key and answers with a certificate instead of the waiting room.
+    const request = frames.sent.filter((frame) => JSON.parse(frame).type === 'admit').at(-1)!;
+    let mark = frames.received.length;
+    await guest.evaluate((frame) => (window as any).__sockets.at(-1).send(frame), request);
+    await expect.poll(() => types(frames.received.slice(mark))).toContain('certificate');
+    expect(types(frames.received.slice(mark))).not.toContain('waiting');
     await expect(waiting).toHaveCount(0);
     await expect(guest.getByTestId('waiting-notice')).toHaveCount(0);
-    await expect(host.locator(connected)).toHaveCount(1);
 
-    // The host reloads. The restored, host-signed state keeps the waiting room on, and
-    // the admitted guest renews its admission with the new host session without waiting.
-    await host.reload();
-    await expect(host.locator('.preview-waiting')).toContainText('Warteraum eingeschaltet');
-    await join(host, 'Gastgeberin', false);
-    await openParticipants(host);
-    await expect(host.getByRole('switch', { name: 'Warteraum' })).toHaveAttribute(
+    // The host changes the chat rule, then continues on another device with its link.
+    await openChat(host);
+    await host.getByRole('radio', { name: 'Nur Gastgeber' }).check();
+    const hostLink = host.url();
+    const fragment = new URLSearchParams(new URL(hostLink).hash.slice(1));
+    const roomId = new URL(hostLink).pathname.split('/').at(-1);
+    await expect
+      .poll(async () => {
+        const response = await host.request.get(`${ORIGIN}/api/rooms/${roomId}`, {
+          headers: { 'x-room-access': fragment.get('a')!, 'x-host-access': fragment.get('h')! },
+        });
+        return (await response.json()).state.chat;
+      })
+      .toBe('host');
+    await all[0].close();
+    const device = await all[2].newPage();
+    mark = frames.sent.length;
+    const received = frames.received.length;
+    await device.goto(hostLink);
+    await expect(device.locator('.preview-waiting')).toContainText('Warteraum eingeschaltet');
+    await expect(device.getByTestId('state-unverified')).toHaveCount(0);
+    await join(device, 'Gastgeberin', false);
+    await openParticipants(device);
+    await expect(device.getByRole('switch', { name: 'Warteraum' })).toHaveAttribute(
       'aria-checked',
       'true',
     );
-    await expect(host.locator(connected)).toHaveCount(1);
-    await expect(waiting).toHaveCount(0);
-    await expect(guest.getByTestId('waiting-notice')).toHaveCount(0);
+    await openChat(device);
+    await expect(device.getByRole('radio', { name: 'Nur Gastgeber' })).toBeChecked();
+    // The guest renews its admission with the new host session, without waiting.
+    await expect(device.locator(connected)).toHaveCount(1);
+    await expect.poll(() => types(frames.sent.slice(mark))).toContain('renew');
+    await expect.poll(() => types(frames.received.slice(received))).toContain('certificate');
+    expect(types(frames.received.slice(received))).not.toContain('waiting');
+    await expect(device.getByTestId('waiting-guest')).toHaveCount(0);
+  } finally {
+    await Promise.all(all.map((c) => c.close()));
+  }
+});
+
+test('the waiting room chosen at creation holds on any device; a withheld signed state is flagged', async ({
+  browser,
+}) => {
+  const all = await contexts(browser, 4);
+  try {
+    const [creator, device, guest, withheld] = await Promise.all(all.map((c) => c.newPage()));
+    const link = await createRoom(creator, '', true);
+    const hostLink = creator.url();
+    // The host never joins on the device it created the room with.
+    await all[0].close();
+    await device.goto(hostLink);
+    await expect(device.locator('.preview-waiting')).toContainText('Warteraum eingeschaltet');
+    await expect(device.getByTestId('state-unverified')).toHaveCount(0);
+    await join(device, 'Gastgeberin', false);
+    await guest.goto(link);
+    await join(guest, 'Gast', false);
+    await expect(guest.getByTestId('waiting-notice')).toBeVisible();
+    await openParticipants(device);
+    await expect(device.getByTestId('waiting-guest')).toHaveCount(1);
+
+    // A relay that withholds the signed state cannot silently switch the waiting room off.
+    await withheld.route('**/api/rooms/*', async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      delete body.stateToken;
+      await route.fulfill({ response, json: body });
+    });
+    await withheld.goto(hostLink);
+    await expect(withheld.getByTestId('state-unverified')).toContainText(
+      'kein vom Gastgeber signierter Zustand',
+    );
+    await expect(withheld.locator('.preview-waiting')).toHaveCount(0);
   } finally {
     await Promise.all(all.map((c) => c.close()));
   }
@@ -203,6 +298,16 @@ test('chat among three participants: admitted names, host marking, unread badge,
     const [host, anna, ben, late] = await Promise.all(all.map((c) => c.newPage()));
     const link = await createRoom(host);
     await join(host, 'Gastgeberin', false);
+    // Alone in the room nobody receives a message: it is not sent and the draft remains.
+    await openChat(host);
+    await host.locator('#chat-input').fill('Ist jemand da?');
+    await host.locator('#chat-input').press('Enter');
+    await expect(host.locator('.toast')).toContainText('niemand direkt verbunden');
+    await expect(host.locator('#chat-input')).toHaveValue('Ist jemand da?');
+    await expect(messages(host)).toHaveCount(0);
+    await host.locator('#chat-input').fill('');
+    await host.locator('#chat-input').press('Escape');
+    await expect(host.locator('#chat-panel')).toBeHidden();
     for (const [page, name] of [
       [anna, 'Anna'],
       [ben, 'Ben'],

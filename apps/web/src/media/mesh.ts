@@ -431,6 +431,12 @@ export class Mesh {
       )
         peer.channel.send(JSON.stringify({ type: 'admin', token, secret }));
   }
+  // Participants with an open, authenticated data channel.
+  reachable(): number {
+    return [...this.peers].filter(
+      ([id, peer]) => !this.revoked.has(id) && peer.channel?.readyState === 'open',
+    ).length;
+  }
   // Chat and chat deletions go directly to every connected participant, never via the server.
   broadcast(message: object, except?: string): number {
     const data = JSON.stringify(message);

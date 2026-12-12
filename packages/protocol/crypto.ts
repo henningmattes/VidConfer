@@ -19,6 +19,7 @@ import {
   cleanName,
   isPublicKey,
   isRoomState,
+  isUuid,
   roomState,
   type Admission,
   type AdminCommand,
@@ -118,8 +119,8 @@ export async function verifyInvitationProof(
   const p = await verify(proof, base64url.decode(invite.secret), 'VC-INVITE', MESSAGE_SECONDS);
   if (
     p.room !== invite.roomId ||
-    !UUID.test(String(p.peer)) ||
-    !UUID.test(String(p.session)) ||
+    !isUuid(p.peer) ||
+    !isUuid(p.session) ||
     !isPublicKey(p.key) ||
     typeof p.name !== 'string' ||
     p.name !== cleanName(p.name)
@@ -157,8 +158,8 @@ async function admissionClaims(
   );
   if (
     p.room !== room ||
-    !UUID.test(String(p.peer)) ||
-    !UUID.test(String(p.session)) ||
+    !isUuid(p.peer) ||
+    !isUuid(p.session) ||
     !isPublicKey(p.key) ||
     typeof p.name !== 'string' ||
     p.name !== cleanName(p.name) ||
@@ -291,7 +292,7 @@ export async function verifyAdmin(
     !isRoomState(p) ||
     !(ADMIN_ACTIONS as readonly string[]).includes(String(p.action)) ||
     (p.action === 'remove' &&
-      (!UUID.test(String(p.target)) ||
+      (!isUuid(p.target) ||
         !TOKEN.test(String(p.accessToken)) ||
         !TOKEN.test(String(p.secretHash)))) ||
     (p.action === 'waiting-room' && typeof p.waitingRoom !== 'boolean') ||
@@ -304,7 +305,10 @@ export async function verifyAdmin(
 // the readable access token of a removal, so the server may keep it. A host restores
 // its settings from it after a reload or on another device and verifies the signature
 // itself; the server can withhold or replay an older signed state, but cannot alter one.
-export async function signRoomState(invite: Invite, state: RoomState): Promise<string> {
+export async function signRoomState(
+  invite: Pick<Invite, 'roomId' | 'hostPrivate'>,
+  state: RoomState,
+): Promise<string> {
   if (!invite.hostPrivate) throw new Error('Gastgeberberechtigung fehlt.');
   return jwt(
     { room: invite.roomId, state: roomState(state) } as unknown as JWTPayload,
@@ -352,7 +356,7 @@ export async function verifyChatDeletion(
     'VC-CHAT-DELETE',
     MESSAGE_SECONDS,
   );
-  if (p.room !== room || !UUID.test(String(p.peer)) || !UUID.test(String(p.message)))
+  if (p.room !== room || !isUuid(p.peer) || !isUuid(p.message))
     throw new Error('Löschung nicht vom Gastgeber signiert.');
   return { peer: String(p.peer), message: String(p.message) };
 }

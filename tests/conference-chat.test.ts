@@ -8,7 +8,12 @@ import {
   signChatDeletion,
   verifyChatDeletion,
 } from '../packages/protocol/crypto.ts';
-import { CHAT_RATE, MAX_CHAT_TEXT, parseChatPayload } from '../packages/protocol/chat.ts';
+import {
+  CHAT_RECEIVE_RATE,
+  CHAT_SEND_RATE,
+  MAX_CHAT_TEXT,
+  parseChatPayload,
+} from '../packages/protocol/chat.ts';
 import { initialState, type ChatMode, type Invite } from '../packages/protocol/index.ts';
 
 async function participant(role: 'host' | 'guest', chat: ChatMode) {
@@ -28,13 +33,25 @@ async function participant(role: 'host' | 'guest', chat: ChatMode) {
   c.stopped = false;
   c.applyState({ ...initialState(), version: 1, chat });
   const broadcasts: { message: any; except?: string }[] = [];
+  // Open data channels; a test sets 0 to simulate that nobody is directly connected.
+  const channels = { open: 2 };
   c.mesh = {
-    broadcast: (message: object, except?: string) => broadcasts.push({ message, except }),
+    reachable: () => channels.open,
+    broadcast: (message: object, except?: string) => {
+      broadcasts.push({ message, except });
+      return channels.open;
+    },
     applyRevocations() {},
     announceDeparture: () => false,
     dispose() {},
   };
-  return { c, invite, broadcasts, hostInvite: { ...invite, hostPrivate: keys.privateKey } };
+  return {
+    c,
+    invite,
+    broadcasts,
+    channels,
+    hostInvite: { ...invite, hostPrivate: keys.privateKey },
+  };
 }
 const message = (text: string) => ({
   type: 'chat',
@@ -83,10 +100,10 @@ test('receivers enforce the chat mode and the rate limit and show the admitted s
       ],
     );
     // Four attempts so far count toward Mallory's window; the rest of it is accepted.
-    for (let i = 0; i < 10; i++) c.receiveChat(mallory, message(`Flut ${i}`));
+    for (let i = 0; i < 20; i++) c.receiveChat(mallory, message(`Flut ${i}`));
     assert.equal(
       c.state.chat.filter((e: any) => e.from === mallory.peer).length,
-      1 + CHAT_RATE.messages - 4,
+      1 + CHAT_RECEIVE_RATE.messages - 4,
     );
     // Other senders have their own limit.
     c.receiveChat(host, message('weiter'));
@@ -168,7 +185,7 @@ test('sending follows the chat mode and the own rate limit and uses the strict s
     assert.equal(guest.c.sendChat(' \n '), false);
     assert.equal(guest.c.sendChat('x'.repeat(MAX_CHAT_TEXT + 1)), false);
     for (let i = 0; i < 20; i++) guest.c.sendChat(`Nachricht ${i}`);
-    assert.equal(guest.broadcasts.length, CHAT_RATE.messages);
+    assert.equal(guest.broadcasts.length, CHAT_SEND_RATE.messages);
     assert.match(guest.c.state.toast, /langsamer/);
 
     // The host may write in host-only mode; nobody may when the chat is off.
@@ -193,5 +210,56 @@ test('sending follows the chat mode and the own rate limit and uses the strict s
   } finally {
     guest.c.dispose();
     host.c.dispose();
+  }
+});
+
+test('a message that reaches nobody is reported as not sent and costs no rate budget', async () => {
+  const { c, broadcasts, channels } = await participant('guest', 'all');
+  try {
+    channels.open = 0;
+    assert.equal(c.sendChat('Hallo?'), false);
+    assert.equal(c.state.chat.length, 0);
+    assert.equal(broadcasts.length, 0);
+    assert.match(c.state.toast, /niemand direkt verbunden/);
+    for (let i = 0; i < 20; i++) c.sendChat(`ins Leere ${i}`);
+    channels.open = 1;
+    for (let i = 0; i < 20; i++) c.sendChat(`Nachricht ${i}`);
+    assert.equal(c.state.chat.length, CHAT_SEND_RATE.messages);
+    // A channel that closes between the check and sending also counts as not sent.
+    c.mesh.reachable = () => 1;
+    channels.open = 0;
+    c.ownChatLimit.clear();
+    assert.equal(c.sendChat('zu spät'), false);
+    assert.equal(c.state.chat.at(-1).text, `Nachricht ${CHAT_SEND_RATE.messages - 1}`);
+  } finally {
+    c.dispose();
+  }
+});
+
+test('receivers accept everything a regular sender may send, despite varying delays', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const start = Date.now();
+  const alice = await participant('guest', 'all');
+  const bob = await participant('guest', 'all');
+  try {
+    // Alice writes as fast as her own limit allows, for 25 seconds.
+    const sent: { at: number; message: unknown }[] = [];
+    for (let at = 0; at <= 25_000; at += 100) {
+      t.mock.timers.setTime(start + at);
+      if (alice.c.sendChat(`Nachricht ${at}`))
+        sent.push({ at, message: alice.broadcasts.at(-1)!.message });
+    }
+    assert.equal(sent.length, 3 * CHAT_SEND_RATE.messages);
+    // The ordered channel delivers her first burst 900 ms late and the others at once,
+    // so two bursts fall into one receiver window.
+    const from = { peer: alice.c.identity.id, name: 'Gast', role: 'guest' };
+    for (const [i, { at, message }] of sent.entries()) {
+      t.mock.timers.setTime(start + at + (i < CHAT_SEND_RATE.messages ? 900 : 0));
+      bob.c.receiveChat(from, message);
+    }
+    assert.equal(bob.c.state.chat.length, sent.length);
+  } finally {
+    alice.c.dispose();
+    bob.c.dispose();
   }
 });

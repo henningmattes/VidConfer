@@ -5,6 +5,9 @@ export const CERTIFICATE_SECONDS = 300;
 export const MESSAGE_SECONDS = 45;
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const TOKEN = /^[A-Za-z0-9_-]{43}$/;
+// Only real strings: `UUID.test(String(x))` would also accept `["<uuid>"]`.
+export const isUuid = (value: unknown): value is string =>
+  typeof value === 'string' && UUID.test(value);
 export interface Invite {
   roomId: string;
   secret: string;
@@ -145,7 +148,7 @@ export function isRoomState(value: unknown): value is RoomState {
     typeof s.ended === 'boolean' &&
     Array.isArray(s.revoked) &&
     s.revoked.length <= 1000 &&
-    s.revoked.every((x) => typeof x === 'string' && UUID.test(x)) &&
+    s.revoked.every(isUuid) &&
     (s.waitingRoom === undefined || typeof s.waitingRoom === 'boolean') &&
     (s.chat === undefined || CHAT_MODES.includes(s.chat))
   );
