@@ -4,6 +4,7 @@ import {
   MAX_STROKE_POINTS,
   WHITEBOARD_ASPECT,
   WHITEBOARD_WIDTHS,
+  type OwnStroke,
   type SnapshotStroke,
   type StrokePart,
 } from '../../../packages/protocol/whiteboard.ts';
@@ -138,6 +139,35 @@ export class Board {
     this.points -= stroke.points.length / 2;
     this.emit({ kind: 'reset' });
     return true;
+  }
+  // The author's own list is authoritative for its strokes: strokes it no longer has
+  // disappear, without being remembered as removed (the author may still send them live).
+  prune(author: string, keep: Set<string>): boolean {
+    let changed = false;
+    for (const [key, stroke] of this.strokes)
+      if (stroke.author === author && !keep.has(stroke.id)) {
+        this.strokes.delete(key);
+        this.points -= stroke.points.length / 2;
+        changed = true;
+      }
+    if (changed) this.emit({ kind: 'reset' });
+    return changed;
+  }
+  // A stroke as its author reports it. A differing copy, for example an older one from a
+  // snapshot, is replaced; a stroke removed here before stays removed.
+  adopt(author: string, own: OwnStroke): boolean {
+    const key = strokeKey(author, own.id);
+    const nextPart = own.next || Infinity;
+    const known = this.strokes.get(key);
+    if (known) {
+      if (known.points.length === own.points.length && known.nextPart === nextPart) return false;
+      this.strokes.delete(key);
+      this.points -= known.points.length / 2;
+    }
+    const added = !!this.start(author, own.id, own.color, own.width, own.points, nextPart);
+    // A replaced copy may differ from what is painted: repaint everything.
+    if (known) this.emit({ kind: 'reset' });
+    return added && !known;
   }
   // Strokes of removed participants disappear with them.
   removeAuthors(authors: Iterable<string>): boolean {

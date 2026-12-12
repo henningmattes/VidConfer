@@ -16,6 +16,8 @@ import {
   WHITEBOARD_WIDTHS,
   mayDraw,
   mayShareBoard,
+  ownParts,
+  parseOwnPart,
   parseSnapshotPart,
   parseStrokePart,
   parseStrokeRemoval,
@@ -366,4 +368,55 @@ test('drawing rights per mode, snapshot trust and rate headroom', () => {
   // A sender flushing every 80 ms stays within its own limit.
   assert.ok(WHITEBOARD_SEND_RATE.windowMs / 80 <= WHITEBOARD_SEND_RATE.messages);
   assert.equal(initialState().whiteboard, undefined);
+});
+
+test('own-stroke lists name no author and are validated like snapshots', () => {
+  const own = { id: crypto.randomUUID(), color: 0, width: 1, points: [1, 2, 3, 4], next: 0 };
+  const valid = {
+    type: 'wb-own',
+    part: 0,
+    done: true,
+    strokes: [own, { ...own, id: crypto.randomUUID(), next: 3 }],
+    cleared: [crypto.randomUUID()],
+  };
+  assert.deepEqual(parseOwnPart(valid), valid);
+  const { next: _next, ...withoutNext } = own;
+  for (const [label, bad] of Object.entries({
+    // The channel names the author; a list that names one is a forgery.
+    'author in list': { ...valid, author: crypto.randomUUID() },
+    'author in stroke': { ...valid, strokes: [{ ...own, author: crypto.randomUUID() }] },
+    'request field': { ...valid, request: crypto.randomUUID() },
+    'other type': { ...valid, type: 'wb-snapshot' },
+    'negative next': { ...valid, strokes: [{ ...own, next: -1 }] },
+    'next too high': { ...valid, strokes: [{ ...own, next: MAX_STROKE_POINTS }] },
+    'fractional next': { ...valid, strokes: [{ ...own, next: 1.5 }] },
+    'missing next': { ...valid, strokes: [withoutNext] },
+    'stroke too long': {
+      ...valid,
+      strokes: [{ ...own, points: Array.from({ length: 2 * MAX_STROKE_POINTS + 2 }, () => 1) }],
+    },
+    'free colour': { ...valid, strokes: [{ ...own, color: '#000' }] },
+    'too many cleared': {
+      ...valid,
+      cleared: Array.from({ length: MAX_CLEARED + 1 }, () => crypto.randomUUID()),
+    },
+    'part too high': { ...valid, part: MAX_SNAPSHOT_PARTS },
+  }))
+    assert.equal(parseOwnPart(bad), undefined, label);
+  // Own strokes up to the board cap fit into bounded parts below the message limit.
+  const strokes = Array.from({ length: MAX_BOARD_POINTS / MAX_STROKE_POINTS }, () => ({
+    ...own,
+    id: crypto.randomUUID(),
+    points: Array.from({ length: 2 * MAX_STROKE_POINTS }, () => WHITEBOARD_SCALE),
+  }));
+  const parts = ownParts(strokes, []);
+  assert.ok(parts.length > 1 && parts.length <= MAX_SNAPSHOT_PARTS);
+  for (const part of parts) {
+    assert.ok(JSON.stringify(part).length <= SNAPSHOT_PART_CHARS);
+    assert.deepEqual(parseOwnPart(JSON.parse(JSON.stringify(part))), part);
+  }
+  assert.deepEqual(
+    parts.flatMap((p) => p.strokes),
+    strokes,
+  );
 });

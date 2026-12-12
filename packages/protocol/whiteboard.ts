@@ -76,11 +76,29 @@ export interface WhiteboardClear {
   type: 'wb-clear';
   token: string;
 }
+// When a data channel opens, each side hands over its own strokes. The author is the
+// channel's peer; `next` is the next live part of a stroke still being drawn, else 0.
+export interface OwnStroke {
+  id: string;
+  color: number;
+  width: number;
+  points: number[];
+  next: number;
+}
+export interface OwnPart {
+  type: 'wb-own';
+  part: number;
+  done: boolean;
+  strokes: OwnStroke[];
+  cleared: string[];
+}
 
 const STROKE_KEYS = ['color', 'id', 'part', 'points', 'type', 'width'].join();
 const ID_KEYS = ['id', 'type'].join();
 const SNAPSHOT_KEYS = ['cleared', 'done', 'part', 'request', 'strokes', 'type'].join();
 const SNAPSHOT_STROKE_KEYS = ['author', 'color', 'id', 'points', 'width'].join();
+const OWN_KEYS = ['cleared', 'done', 'part', 'strokes', 'type'].join();
+const OWN_STROKE_KEYS = ['color', 'id', 'next', 'points', 'width'].join();
 const CLEAR_KEYS = ['token', 'type'].join();
 
 // A plain object with exactly the given keys. Extra fields, for example a claimed
@@ -158,13 +176,29 @@ function parseSnapshotStroke(value: unknown): SnapshotStroke | undefined {
     return;
   return { author: m.author, id: m.id, color: m.color, width: m.width, points: [...m.points] };
 }
-// A part of a snapshot. One malformed stroke invalidates the whole part.
-export function parseSnapshotPart(value: unknown): SnapshotPart | undefined {
-  const m = shaped(value, SNAPSHOT_KEYS);
+function parseOwnStroke(value: unknown): OwnStroke | undefined {
+  const m = shaped(value, OWN_STROKE_KEYS);
   if (
     !m ||
-    m.type !== 'wb-snapshot' ||
-    !isId(m.request) ||
+    !isId(m.id) ||
+    !isColor(m.color) ||
+    !isWidth(m.width) ||
+    !isPoints(m.points, MAX_STROKE_POINTS) ||
+    !isIndex(m.next, MAX_STROKE_POINTS)
+  )
+    return;
+  return { id: m.id, color: m.color, width: m.width, points: [...m.points], next: m.next };
+}
+// The envelope shared by snapshots and own-stroke lists. One malformed stroke
+// invalidates the whole part.
+function parseParts<T>(
+  m: Record<string, unknown> | undefined,
+  type: string,
+  stroke: (value: unknown) => T | undefined,
+): { part: number; done: boolean; strokes: T[]; cleared: string[] } | undefined {
+  if (
+    !m ||
+    m.type !== type ||
     !isIndex(m.part, MAX_SNAPSHOT_PARTS) ||
     typeof m.done !== 'boolean' ||
     !Array.isArray(m.strokes) ||
@@ -174,28 +208,30 @@ export function parseSnapshotPart(value: unknown): SnapshotPart | undefined {
     !m.cleared.every(isId)
   )
     return;
-  const strokes: SnapshotStroke[] = [];
+  const strokes: T[] = [];
   for (const entry of m.strokes) {
-    const stroke = parseSnapshotStroke(entry);
-    if (!stroke) return;
-    strokes.push(stroke);
+    const parsed = stroke(entry);
+    if (!parsed) return;
+    strokes.push(parsed);
   }
-  return {
-    type: 'wb-snapshot',
-    request: m.request,
-    part: m.part,
-    done: m.done,
-    strokes,
-    cleared: [...(m.cleared as string[])],
-  };
+  return { part: m.part, done: m.done, strokes, cleared: [...(m.cleared as string[])] };
 }
-// Splits the strokes of a board into snapshot parts that each fit into one message.
-export function snapshotParts(
-  strokes: SnapshotStroke[],
-  cleared: string[],
-  request: string,
-): SnapshotPart[] {
-  const groups: SnapshotStroke[][] = [[]];
+// A part of a snapshot someone asked for.
+export function parseSnapshotPart(value: unknown): SnapshotPart | undefined {
+  const m = shaped(value, SNAPSHOT_KEYS);
+  const parts = parseParts(m, 'wb-snapshot', parseSnapshotStroke);
+  return parts && isId(m!.request)
+    ? { type: 'wb-snapshot', request: m!.request, ...parts }
+    : undefined;
+}
+// A part of the list of the sender's own strokes.
+export function parseOwnPart(value: unknown): OwnPart | undefined {
+  const parts = parseParts(shaped(value, OWN_KEYS), 'wb-own', parseOwnStroke);
+  return parts ? { type: 'wb-own', ...parts } : undefined;
+}
+// Groups strokes so that each group fits into one message.
+function groupStrokes<T>(strokes: T[], cleared: string[]): T[][] {
+  const groups: T[][] = [[]];
   const room = SNAPSHOT_PART_CHARS - 200 - JSON.stringify(cleared).length;
   let size = 0;
   for (const stroke of strokes) {
@@ -208,9 +244,28 @@ export function snapshotParts(
     groups.at(-1)!.push(stroke);
     size += length;
   }
+  return groups;
+}
+// Splits the strokes of a board into snapshot parts that each fit into one message.
+export function snapshotParts(
+  strokes: SnapshotStroke[],
+  cleared: string[],
+  request: string,
+): SnapshotPart[] {
+  const groups = groupStrokes(strokes, cleared);
   return groups.map((group, part) => ({
     type: 'wb-snapshot',
     request,
+    part,
+    done: part === groups.length - 1,
+    strokes: group,
+    cleared: part === 0 ? cleared.slice(-MAX_CLEARED) : [],
+  }));
+}
+export function ownParts(strokes: OwnStroke[], cleared: string[]): OwnPart[] {
+  const groups = groupStrokes(strokes, cleared);
+  return groups.map((group, part) => ({
+    type: 'wb-own',
     part,
     done: part === groups.length - 1,
     strokes: group,

@@ -377,7 +377,7 @@ export async function verifyWhiteboardClear(
   token: string,
   hostPublic: JWK,
   room: string,
-): Promise<{ id: string }> {
+): Promise<{ id: string; issuedAt: number }> {
   const p = await verify(
     token,
     (await importJWK(hostPublic, 'ES256')) as CryptoKey,
@@ -386,7 +386,8 @@ export async function verifyWhiteboardClear(
   );
   if (p.room !== room || !isUuid(p.jti))
     throw new Error('Löschen des Whiteboards nicht vom Gastgeber signiert.');
-  return { id: p.jti };
+  // Signing time in milliseconds; verify() has checked it against this device's clock.
+  return { id: p.jti, issuedAt: Number(p.iat) * 1000 };
 }
 export async function signRenewal(identity: PeerIdentity, room: string): Promise<string> {
   return jwt(

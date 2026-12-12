@@ -16,6 +16,8 @@ import {
   MAX_STROKE_POINTS,
   WHITEBOARD_RECEIVE_RATE,
   WHITEBOARD_SEND_RATE,
+  ownParts,
+  parseOwnPart,
   parseSnapshotPart,
   parseStrokePart,
   snapshotParts,
@@ -469,15 +471,124 @@ test('a late joiner asks the host first and accepts only the snapshot it asked f
     // A clear that happened before the snapshot cannot be replayed against it.
     await c.receiveWhiteboardClear(before, ben.peer);
     assert.equal(c.board.strokes.size, 2);
-    // A clear during a transfer ends it: later parts, perhaps older, are not applied.
+  } finally {
+    c.dispose();
+  }
+});
+
+test('a clear during a transfer asks again; only a snapshot that includes the clear is taken', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  const { c, direct, open, hostInvite } = await participant('guest');
+  try {
+    const host = sender('Gastgeberin', 'host');
     c.beginBoardSync(true);
+    open.push(host);
     c.requestBoard();
-    const again = direct.at(-1)!.message;
-    assert.equal(again.type, 'wb-sync');
-    await c.receiveWhiteboardClear(await signWhiteboardClear(hostInvite), host.peer);
-    assert.equal(c.state.whiteboardLoading, false);
-    c.receiveWhiteboard(host, snapshotParts([snapshotStroke(host.peer)], [], again.id)[0]);
+    const first = direct.at(-1)!.message.id;
+    const token = await signWhiteboardClear(hostInvite);
+    const cleared = (await verifyWhiteboardClear(token, hostInvite.hostPublic, hostInvite.roomId))
+      .id;
+    await c.receiveWhiteboardClear(token, host.peer);
+    // The transfer goes on with a new request.
+    const second = direct.at(-1)!.message;
+    assert.equal(second.type, 'wb-sync');
+    assert.notEqual(second.id, first);
+    assert.equal(c.state.whiteboardLoading, true);
+    // Parts of the earlier request, perhaps taken before the clear, are ignored.
+    c.receiveWhiteboard(host, snapshotParts([snapshotStroke(host.peer)], [cleared], first)[0]);
     assert.equal(c.board.strokes.size, 0);
+    // A snapshot without the clear predates it; the sender is asked again a moment later.
+    c.receiveWhiteboard(host, snapshotParts([snapshotStroke(host.peer)], [], second.id)[0]);
+    assert.equal(c.board.strokes.size, 0);
+    const asked = direct.length;
+    t.mock.timers.tick(1000);
+    assert.equal(direct.length, asked + 1);
+    const third = direct.at(-1)!.message.id;
+    c.receiveWhiteboard(host, snapshotParts([snapshotStroke(host.peer)], [cleared], third)[0]);
+    assert.equal(c.board.strokes.size, 1);
+    assert.equal(c.state.whiteboardLoading, false);
+  } finally {
+    c.dispose();
+  }
+});
+
+test('a clear signed before joining, replayed by a guest, changes nothing and the snapshot is kept', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  const { c, direct, open, broadcasts, hostInvite } = await participant('guest', 'host');
+  try {
+    const host = sender('Gastgeberin', 'host');
+    const mallory = sender('Mallory');
+    // The host cleared the board 30 seconds before this participant was admitted; the
+    // token is still valid for 15 seconds.
+    const old = await signWhiteboardClear(hostInvite);
+    t.mock.timers.setTime(1_030_000);
+    c.beginBoardSync(true);
+    open.push(host, mallory);
+    c.requestBoard();
+    const request = direct.at(-1)!.message.id;
+    const live = dot();
+    c.receiveWhiteboard(host, live);
+    // Mallory, who may not draw, replays the old token before the snapshot arrives.
+    await c.receiveWhiteboardClear(old, mallory.peer);
+    assert.deepEqual(authors(c), [host.peer]);
+    assert.equal(broadcasts.length, 0);
+    assert.equal(c.state.toast, '');
+    assert.equal(direct.length, 1);
+    const earlier = snapshotStroke(crypto.randomUUID());
+    for (const p of snapshotParts([snapshotStroke(host.peer), earlier], [], request))
+      c.receiveWhiteboard(host, p);
+    assert.equal(c.board.strokes.size, 3);
+    assert.equal(c.state.whiteboardLoading, false);
+    // With the whole board this participant may answer the next newcomer.
+    assert.equal(c.boardComplete, true);
+  } finally {
+    c.dispose();
+  }
+});
+
+test('giving up waiting does not make a board complete; a clear does', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  // A host that reloaded under "Nur Gastgeber": guests may not hand it their board.
+  const { c, direct, open } = await participant('host', 'host');
+  try {
+    c.beginBoardSync(true);
+    open.push(sender('Anna'));
+    c.requestBoard();
+    t.mock.timers.tick(25_000);
+    assert.equal(c.state.whiteboardLoading, false);
+    c.receiveWhiteboard(sender('Ben'), { type: 'wb-sync', id: crypto.randomUUID() });
+    assert.equal(direct.length, 0);
+    // After a clear the board is known again: empty plus what is drawn afterwards.
+    await c.clearWhiteboard();
+    c.receiveWhiteboard(sender('Ben'), { type: 'wb-sync', id: crypto.randomUUID() });
+    assert.deepEqual(
+      direct.map((d) => d.message.type),
+      ['wb-snapshot'],
+    );
+  } finally {
+    c.dispose();
+  }
+});
+
+test("the host's head start counts from the first open channel, not from admission", async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  const { c, direct, open } = await participant('guest');
+  try {
+    c.beginBoardSync(true);
+    // Admitted, but the data channels take a while.
+    c.requestBoard();
+    t.mock.timers.tick(10_000);
+    open.push(sender('Anna'));
+    c.requestBoard();
+    t.mock.timers.tick(2000);
+    assert.equal(direct.length, 0);
+    const host = sender('Gastgeberin', 'host');
+    open.push(host);
+    c.requestBoard();
+    assert.deepEqual(
+      direct.map((d) => d.peer),
+      [host.peer],
+    );
   } finally {
     c.dispose();
   }
@@ -495,11 +606,19 @@ test('snapshots respect the mode: from guests only while everybody may draw; ove
     // In host-only mode a guest is never asked, and its snapshot would not count.
     assert.equal(watcher.direct.length, 0);
     watcher.c.boardRequest = { peer: ben.peer, id: crypto.randomUUID(), part: 0, timer: undefined };
-    const [forged] = snapshotParts(
-      [snapshotStroke(crypto.randomUUID())],
-      [],
-      watcher.c.boardRequest.id,
-    );
+    // Even strokes of a known participant: the mode alone rules this snapshot out.
+    watcher.c.state.peers = [
+      {
+        id: ben.peer,
+        name: ben.name,
+        role: ben.role,
+        status: 'connected',
+        streams: [],
+        microphoneOn: false,
+        cameraOn: false,
+      },
+    ];
+    const [forged] = snapshotParts([snapshotStroke(ben.peer)], [], watcher.c.boardRequest.id);
     watcher.c.receiveWhiteboard(ben, forged);
     assert.equal(watcher.c.board.strokes.size, 0);
   } finally {
@@ -526,14 +645,31 @@ test('snapshots respect the mode: from guests only while everybody may draw; ove
       [anna.peer, ben.peer],
     );
     const request = direct[1].message.id;
-    // More than the board may hold: everything beyond the caps is dropped.
-    const huge = Array.from({ length: 60 }, () =>
+    // A guest vouches only for admitted participants this device knows; invented
+    // authors cannot fill the board. More than the board may hold is dropped as well.
+    c.state.peers = [anna, ben].map((p) => ({
+      id: p.peer,
+      name: p.name,
+      role: p.role,
+      status: 'connected',
+      streams: [],
+      microphoneOn: false,
+      cameraOn: false,
+    }));
+    const invented = Array.from({ length: 30 }, () =>
       snapshotStroke(
         crypto.randomUUID(),
         Array.from({ length: 2 * MAX_STROKE_POINTS }, () => 5),
       ),
     );
-    for (const p of snapshotParts(huge, [], request)) c.receiveWhiteboard(ben, p);
+    const huge = Array.from({ length: 60 }, (_, i) =>
+      snapshotStroke(
+        i % 2 ? anna.peer : ben.peer,
+        Array.from({ length: 2 * MAX_STROKE_POINTS }, () => 5),
+      ),
+    );
+    for (const p of snapshotParts([...invented, ...huge], [], request)) c.receiveWhiteboard(ben, p);
+    assert.deepEqual(new Set(authors(c)), new Set([anna.peer, ben.peer]));
     assert.equal(c.board.points, MAX_BOARD_POINTS);
     assert.equal(c.state.whiteboardFull, true);
     assert.match(c.state.whiteboardAnnouncement, /voll/);
@@ -586,5 +722,139 @@ test('requests are answered only by participants that have the board, within lim
     assert.equal(guest.direct.length, 0);
   } finally {
     guest.c.dispose();
+  }
+});
+
+test('each new channel gets the own strokes; the list replaces what is known of that author', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  const a = await participant('guest');
+  const b = await participant('guest');
+  try {
+    a.c.beginStroke(0, 0, 100, 100);
+    a.c.extendStroke(500, 500);
+    a.c.endStroke();
+    const kept = a.c.board.lastOf(a.c.identity.id);
+    a.c.beginStroke(1, 0, 1000, 1000);
+    a.c.extendStroke(1500, 1500);
+    a.c.endStroke();
+    const undone = a.c.board.lastOf(a.c.identity.id);
+    a.c.undoStroke();
+    // A third stroke is still being drawn: one part sent, newer points still pending.
+    a.c.beginStroke(2, 1, 3000, 3000);
+    a.c.extendStroke(3500, 3500);
+    t.mock.timers.tick(100);
+    a.c.extendStroke(4000, 4000);
+    const drawing = a.c.drawing.stroke;
+    // A data channel opens, for the first time or after a dropped connection.
+    const peer = crypto.randomUUID();
+    a.c.controlReady(peer);
+    assert.deepEqual(new Set(a.direct.map((d) => d.peer)), new Set([peer]));
+    const list = a.direct.map((d) => d.message);
+    assert.deepEqual(
+      list.map((m) => m.type),
+      ['wb-own'],
+    );
+    assert.deepEqual(parseOwnPart(list[0]), list[0]);
+    assert.deepEqual(
+      list[0].strokes.map((s: any) => [s.id, s.points, s.next]),
+      [
+        [kept.id, [100, 100, 500, 500], 0],
+        [drawing.id, [3000, 3000, 3500, 3500], 1],
+      ],
+    );
+
+    // The receiver holds an outdated copy of the undone stroke and a forgery in A's name,
+    // both from a snapshot. A's list, with A as the channel's author, replaces them.
+    const author = { peer: a.c.identity.id, name: 'Gast', role: 'guest' as const };
+    b.c.board.merge([
+      { author: author.peer, id: undone.id, color: 1, width: 0, points: [1000, 1000] },
+      { author: author.peer, id: crypto.randomUUID(), color: 4, width: 1, points: [1, 1] },
+      { author: author.peer, id: kept.id, color: 0, width: 0, points: [100, 100] },
+    ]);
+    b.c.receiveWhiteboard(author, list[0]);
+    const held = () => [...b.c.board.strokes.values()].map((s: any) => [s.id, s.points.length / 2]);
+    assert.deepEqual(held(), [
+      [kept.id, 2],
+      [drawing.id, 2],
+    ]);
+    // The stroke in progress continues with its next live part.
+    a.c.endStroke();
+    t.mock.timers.tick(10);
+    b.c.receiveWhiteboard(author, a.broadcasts.at(-1)!.message);
+    assert.deepEqual(held(), [
+      [kept.id, 2],
+      [drawing.id, 3],
+    ]);
+    // A list never names its author: one that does is invalid.
+    const fake = { ...list[0], author: crypto.randomUUID() };
+    b.c.receiveWhiteboard(sender('Mallory'), fake);
+    assert.equal(b.c.board.strokes.size, 2);
+    // Snapshot strokes in the name of an author who handed over its list over an open
+    // channel are not taken; the author speaks for itself.
+    const host = sender('Gastgeberin', 'host');
+    b.open.push(author, host);
+    b.c.boardRequest = { peer: host.peer, id: crypto.randomUUID(), part: 0, timer: undefined };
+    for (const p of snapshotParts(
+      [{ author: author.peer, id: crypto.randomUUID(), color: 0, width: 0, points: [9, 9] }],
+      [],
+      b.c.boardRequest.id,
+    ))
+      b.c.receiveWhiteboard(host, p);
+    assert.equal(b.c.board.strokes.size, 2);
+  } finally {
+    a.c.dispose();
+    b.c.dispose();
+  }
+});
+
+test('own-stroke lists follow the mode, the sender limit and recent clears', async () => {
+  const { c, hostInvite } = await participant('guest', 'host');
+  try {
+    const anna = sender('Anna');
+    const host = sender('Gastgeberin', 'host');
+    const own = (id = crypto.randomUUID()) => ({
+      id,
+      color: 0,
+      width: 0,
+      points: [10, 10, 20, 20],
+      next: 0,
+    });
+    // Only the host may draw, so a guest's list is not taken, the host's is.
+    c.receiveWhiteboard(anna, ownParts([own()], [])[0]);
+    c.receiveWhiteboard(host, ownParts([own()], [])[0]);
+    assert.deepEqual(authors(c), [host.peer]);
+    setMode(c, 'all');
+    // A list made before a clear applied here would bring cleared strokes back.
+    const token = await signWhiteboardClear(hostInvite);
+    await c.receiveWhiteboardClear(token, host.peer);
+    const id = (await verifyWhiteboardClear(token, hostInvite.hostPublic, hostInvite.roomId)).id;
+    c.receiveWhiteboard(anna, ownParts([own()], [])[0]);
+    assert.equal(c.board.strokes.size, 0);
+    c.receiveWhiteboard(anna, ownParts([own()], [id])[0]);
+    assert.deepEqual(authors(c), [anna.peer]);
+    // Parts out of order are dropped; lists count toward the sender's limit.
+    const two = ownParts(
+      Array.from({ length: 12 }, () => ({
+        ...own(),
+        points: Array.from({ length: 2 * MAX_STROKE_POINTS }, () => 10_000),
+      })),
+      [id],
+    );
+    assert.ok(two.length > 2);
+    const cara = sender('Cara');
+    c.receiveWhiteboard(cara, two[0]);
+    c.receiveWhiteboard(cara, two[2]);
+    assert.equal(c.board.count(cara.peer), two[0].strokes.length);
+    c.receiveWhiteboard(cara, two[1]);
+    c.receiveWhiteboard(cara, two[2]);
+    assert.equal(c.board.count(cara.peer), 12);
+    const ben = sender('Ben');
+    c.receiveWhiteboard(ben, two[1]);
+    assert.equal(c.board.count(ben.peer), 0);
+    for (let i = 0; i < WHITEBOARD_RECEIVE_RATE.messages; i++) c.receiveWhiteboard(ben, dot());
+    c.receiveWhiteboard(ben, two[0]);
+    assert.equal(c.board.count(ben.peer), WHITEBOARD_RECEIVE_RATE.messages - 1);
+  } finally {
+    c.dispose();
   }
 });

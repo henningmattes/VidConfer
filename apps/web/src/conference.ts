@@ -64,12 +64,16 @@ import {
   isWidth,
   mayDraw,
   mayShareBoard,
+  ownParts,
+  parseOwnPart,
   parseSnapshotPart,
   parseStrokePart,
   parseStrokeRemoval,
   parseSyncRequest,
   parseWhiteboardClear,
   snapshotParts,
+  type OwnStroke,
+  type SnapshotStroke,
 } from '../../../packages/protocol/whiteboard.ts';
 import { Board, strokeKey, type BoardChange, type Stroke } from './whiteboard.ts';
 import { LocalMedia, type LocalStream } from './media/local.ts';
@@ -119,6 +123,14 @@ const MAX_OUTBOX = 600;
 const HOST_PREFERENCE_MS = 2500;
 const BOARD_REQUEST_MS = 6000;
 const BOARD_GIVE_UP_MS = 20_000;
+// A snapshot that lacks a clear applied here is asked for again after a moment, twice.
+const BOARD_RETRY_MS = 1000;
+const BOARD_RETRIES = 2;
+// Clears signed this long before this device was admitted are older than anything it
+// holds; tokens stay valid for 45 seconds and could otherwise be replayed against it.
+const CLOCK_MARGIN_MS = 5000;
+// An own-stroke list must include every clear applied here this recently.
+const RECENT_CLEAR_MS = 60_000;
 const boardPoint = (x: number, y: number) => [
   Math.round(Math.min(WHITEBOARD_SCALE, Math.max(0, Number(x) || 0))),
   Math.round(Math.min(WHITEBOARD_SCALE, Math.max(0, Number(y) || 0))),
@@ -275,8 +287,9 @@ export class Conference {
   );
   private syncLimit = new RateLimit(WHITEBOARD_SYNC_RATE.messages, WHITEBOARD_SYNC_RATE.windowMs);
   private clearLimit = new RateLimit(30, 10_000);
-  // IDs of host-signed clears applied here; each clear applies once.
-  private clears = new Set<string>();
+  // IDs of host-signed clears known here: when this device applied them (0 if it only
+  // learned them from a snapshot). Each clear applies once.
+  private clears = new Map<string, number>();
   private drawing?: {
     stroke: Stroke;
     part: number;
@@ -285,9 +298,14 @@ export class Conference {
   };
   private outbox: object[] = [];
   private outboxTimer?: ReturnType<typeof setTimeout>;
-  // Whether this device has the current board and may hand it to others.
-  private boardSynced = true;
+  // Whether this device has the whole board and may hand it to others: it was first in
+  // the room, received a complete snapshot, or applied a clear. Giving up is not enough.
+  private boardComplete = true;
+  // Whether this device still asks others for a snapshot.
+  private boardWanted = false;
+  // When this device was admitted and when its first data channel opened.
   private boardSince = 0;
+  private boardOpenedAt = 0;
   private boardRequest?: {
     peer: string;
     id: string;
@@ -295,8 +313,14 @@ export class Conference {
     timer: ReturnType<typeof setTimeout>;
   };
   private boardAsked = new Set<string>();
+  private boardRetries = new Map<string, number>();
+  // Clears applied while waiting for a snapshot: a snapshot must already include them.
+  private syncClears = new Set<string>();
   private boardRetry?: ReturnType<typeof setTimeout>;
   private boardGiveUp?: ReturnType<typeof setTimeout>;
+  // Own-stroke lists in transfer, and participants whose list is complete.
+  private ownLists = new Map<string, { part: number; ids: Set<string> }>();
+  private ownListed = new Set<string>();
   private announceToggle = false;
 
   constructor() {
@@ -643,11 +667,7 @@ export class Conference {
             this.notify('Eine ungültige Gastgebernachricht wurde abgewiesen.'),
           );
         };
-        this.mesh.onControlReady = (id) => {
-          if (this.lastAdmin && Date.now() - this.lastAdmin.timestamp < 40_000)
-            this.mesh?.sendControl(this.lastAdmin.token, this.lastAdmin.secret, id);
-          this.requestBoard();
-        };
+        this.mesh.onControlReady = (id) => this.controlReady(id);
         this.mesh.onChat = (sender, message) => this.receiveChat(sender, message);
         this.mesh.onChatDelete = (token, from) => {
           void this.receiveChatDeletion(token, from);
@@ -753,6 +773,14 @@ export class Conference {
         if (!this.state.authenticated) this.state.error = message.message;
       }
     }
+  }
+  // A data channel to `id` has opened, for the first time or after a dropped connection.
+  private controlReady(id: string) {
+    if (this.lastAdmin && Date.now() - this.lastAdmin.timestamp < 40_000)
+      this.mesh?.sendControl(this.lastAdmin.token, this.lastAdmin.secret, id);
+    // The participant gets this device's own strokes, and a newcomer asks for the board.
+    this.sendOwnStrokes(id);
+    this.requestBoard();
   }
   private async requestAdmission() {
     if (!this.invite || !this.identity || this.state.host) return;
@@ -1207,8 +1235,13 @@ export class Conference {
   // enforces the host-signed whiteboard mode, its per-sender limit and the board caps.
   private resetWhiteboard() {
     this.stopDrawing();
-    this.endBoardSync();
+    this.stopBoardSync();
+    this.boardComplete = true;
     this.boardAsked.clear();
+    this.boardRetries.clear();
+    this.syncClears.clear();
+    this.ownLists.clear();
+    this.ownListed.clear();
     this.board.reset();
     this.clears.clear();
     this.boardLimit.clear();
@@ -1359,22 +1392,43 @@ export class Conference {
   }
   private async applyWhiteboardClear(token: string, from?: string) {
     if (!this.invite) return;
-    const { id } = await verifyWhiteboardClear(token, this.invite.hostPublic, this.invite.roomId);
+    const { id, issuedAt } = await verifyWhiteboardClear(
+      token,
+      this.invite.hostPublic,
+      this.invite.roomId,
+    );
     if (this.stopped || this.clears.has(id)) return;
-    this.rememberClear(id);
+    // Signed before this device was admitted: everything it holds is newer. A replay of
+    // such a token changes nothing here and is not passed on.
+    if (issuedAt < this.boardSince - CLOCK_MARGIN_MS) return;
+    this.rememberClear(id, true);
     this.stopDrawing();
-    // After a clear the board is empty everywhere. A snapshot still on its way, perhaps
-    // taken before the clear, must not bring old strokes back.
-    this.endBoardSync();
     this.board.clear();
+    // After a clear the board is known everywhere: empty, plus what is drawn from now on.
+    this.boardComplete = true;
+    if (this.boardWanted) {
+      // A snapshot on its way may predate the clear. Ask again with a new request; from
+      // now on a snapshot must include this clear.
+      this.syncClears.add(id);
+      const asked = this.boardRequest?.peer;
+      this.cancelBoardRequest();
+      if (asked) this.boardAsked.delete(asked);
+      this.requestBoard();
+    }
     this.announceWhiteboard(WHITEBOARD_CLEARED);
     if (!this.state.host) this.notify(WHITEBOARD_CLEARED);
     // Pass it on once, for participants without a direct connection to the host.
     this.mesh?.broadcast({ type: 'wb-clear', token }, from);
   }
-  private rememberClear(id: string) {
-    this.clears.add(id);
-    if (this.clears.size > 4 * MAX_CLEARED) this.clears.delete(this.clears.values().next().value!);
+  // `applied` is false for clears only learned from a snapshot.
+  private rememberClear(id: string, applied: boolean) {
+    if (applied || !this.clears.has(id)) this.clears.set(id, applied ? Date.now() : 0);
+    if (this.clears.size > 4 * MAX_CLEARED) this.clears.delete(this.clears.keys().next().value!);
+  }
+  // Clears this device applied itself within the last minute.
+  private recentClears(): string[] {
+    const now = Date.now();
+    return [...this.clears].filter(([, at]) => at && now - at < RECENT_CLEAR_MS).map(([id]) => id);
   }
   private receiveWhiteboard(sender: ChatSender, value: Record<string, unknown>) {
     if (this.stopped || this.roomState.revoked.includes(sender.peer)) return;
@@ -1390,38 +1444,111 @@ export class Conference {
         const removal = parseStrokeRemoval(value);
         if (removal) this.board.remove(strokeKey(sender.peer, removal.id));
       }
-    } else if (value.type === 'wb-clear') {
+    } else if (value.type === 'wb-own') this.receiveOwnStrokes(sender, value);
+    else if (value.type === 'wb-clear') {
       const clear = parseWhiteboardClear(value);
       if (clear) void this.receiveWhiteboardClear(clear.token, sender.peer);
     } else if (value.type === 'wb-sync') this.answerBoard(sender, value);
     else if (value.type === 'wb-snapshot') this.receiveBoard(sender, value);
   }
-  private beginBoardSync(needed: boolean) {
-    this.endBoardSync();
-    this.boardAsked.clear();
-    this.boardSynced = !needed;
-    this.boardSince = Date.now();
-    this.state.whiteboardLoading = needed;
-    if (needed) this.boardGiveUp = setTimeout(() => this.endBoardSync(), BOARD_GIVE_UP_MS);
+  // Hands this device's own strokes to a participant whose channel just opened. Of a
+  // stroke still being drawn only the points already sent go; the rest follow live.
+  private sendOwnStrokes(peer: string) {
+    if (!this.identity || !this.mesh || !this.mayDrawNow()) return;
+    const drawing = this.drawing;
+    const strokes: OwnStroke[] = [];
+    for (const s of this.board.strokes.values()) {
+      if (s.author !== this.identity.id) continue;
+      const live = drawing && drawing.stroke === s ? drawing : undefined;
+      const points = live ? s.points.slice(0, s.points.length - live.pending.length) : s.points;
+      if (points.length)
+        strokes.push({
+          id: s.id,
+          color: s.color,
+          width: s.width,
+          points: [...points],
+          next: live && live.part < MAX_STROKE_POINTS ? live.part : 0,
+        });
+    }
+    for (const part of ownParts(strokes, [...this.clears.keys()]))
+      if (!this.mesh.sendTo(peer, part)) return;
   }
-  private endBoardSync() {
+  // Another participant's own strokes; the channel is the author. Like drawing, this
+  // obeys the mode and the sender's limit. Once complete, the list replaces whatever this
+  // device holds of that author, for example after a dropped connection.
+  private receiveOwnStrokes(sender: ChatSender, value: unknown) {
+    if (!mayDraw(whiteboardMode(this.roomState), sender.role)) return;
+    if (!this.boardLimit.allow(sender.peer)) return;
+    const part = parseOwnPart(value);
+    if (!part) return;
+    let list = this.ownLists.get(sender.peer);
+    if (part.part === 0) {
+      this.ownLists.delete(sender.peer);
+      // Made before a clear applied here: ignored; newer strokes arrive live.
+      if (this.recentClears().some((id) => !part.cleared.includes(id))) return;
+      list = { part: 0, ids: new Set() };
+      this.ownLists.set(sender.peer, list);
+      this.ownListed.delete(sender.peer);
+    } else if (!list || list.part !== part.part) return;
+    list.part++;
+    let added = 0;
+    for (const stroke of part.strokes) {
+      list.ids.add(stroke.id);
+      if (this.board.adopt(sender.peer, stroke)) added++;
+    }
+    if (added) this.state.whiteboardActivity++;
+    if (part.done || list.part >= MAX_SNAPSHOT_PARTS) {
+      this.ownLists.delete(sender.peer);
+      this.board.prune(sender.peer, list.ids);
+      this.ownListed.add(sender.peer);
+    }
+  }
+  private beginBoardSync(needed: boolean) {
+    this.stopBoardSync();
+    this.boardAsked.clear();
+    this.boardRetries.clear();
+    this.syncClears.clear();
+    this.boardComplete = !needed;
+    this.boardWanted = needed;
+    this.boardSince = Date.now();
+    this.boardOpenedAt = 0;
+    this.state.whiteboardLoading = needed;
+    // After a while the hint goes. The board stays incomplete and is not handed out.
+    if (needed)
+      this.boardGiveUp = setTimeout(() => {
+        this.state.whiteboardLoading = false;
+      }, BOARD_GIVE_UP_MS);
+  }
+  private cancelBoardRequest() {
     if (this.boardRequest) clearTimeout(this.boardRequest.timer);
     this.boardRequest = undefined;
     clearTimeout(this.boardRetry);
+  }
+  // Stops asking, for example when leaving; whether the board is complete stays as it is.
+  private stopBoardSync() {
+    this.cancelBoardRequest();
     clearTimeout(this.boardGiveUp);
-    this.boardSynced = true;
+    this.boardWanted = false;
     this.state.whiteboardLoading = false;
+  }
+  private finishBoardSync() {
+    this.stopBoardSync();
+    this.boardComplete = true;
   }
   // Asks one directly connected participant for the current board, the host first.
   private requestBoard(): void {
-    if (this.boardSynced || this.boardRequest || !this.mesh || this.stopped) return;
+    if (!this.boardWanted || this.boardRequest || !this.mesh || this.stopped) return;
+    const channels = this.mesh.openPeers();
+    if (!channels.length) return;
+    // The host's head start counts from the first open channel, not from admission.
+    this.boardOpenedAt ||= Date.now();
     const mode = whiteboardMode(this.roomState);
-    const open = this.mesh
-      .openPeers()
-      .filter((p) => !this.boardAsked.has(p.peer) && mayShareBoard(mode, p.role));
+    const open = channels.filter(
+      (p) => !this.boardAsked.has(p.peer) && mayShareBoard(mode, p.role),
+    );
     let target = open.find((p) => p.role === 'host');
     if (!target && open.length) {
-      const wait = this.boardSince + HOST_PREFERENCE_MS - Date.now();
+      const wait = this.boardOpenedAt + HOST_PREFERENCE_MS - Date.now();
       if (wait > 0) {
         clearTimeout(this.boardRetry);
         this.boardRetry = setTimeout(() => this.requestBoard(), wait);
@@ -1442,14 +1569,24 @@ export class Conference {
       this.requestBoard();
     }, BOARD_REQUEST_MS);
   }
-  // Only a participant that has the board answers, and only if receivers would accept
+  // The snapshot lacks a clear applied here; its sender probably has not received the
+  // clear yet. Ask it again shortly, a limited number of times, then ask someone else.
+  private retryBoard(peer: string) {
+    this.cancelBoardRequest();
+    const tries = (this.boardRetries.get(peer) ?? 0) + 1;
+    this.boardRetries.set(peer, tries);
+    if (tries > BOARD_RETRIES) return this.requestBoard();
+    this.boardAsked.delete(peer);
+    this.boardRetry = setTimeout(() => this.requestBoard(), BOARD_RETRY_MS);
+  }
+  // Only a participant with the whole board answers, and only if receivers would accept
   // its snapshot under the current mode.
   private answerBoard(sender: ChatSender, value: unknown) {
     const request = parseSyncRequest(value);
     if (!request || !this.syncLimit.allow(sender.peer)) return;
     const role = this.state.host ? 'host' : 'guest';
-    if (!this.boardSynced || !mayShareBoard(whiteboardMode(this.roomState), role)) return;
-    for (const part of snapshotParts(this.board.snapshot(), [...this.clears], request.id))
+    if (!this.boardComplete || !mayShareBoard(whiteboardMode(this.roomState), role)) return;
+    for (const part of snapshotParts(this.board.snapshot(), [...this.clears.keys()], request.id))
       if (!this.mesh?.sendTo(sender.peer, part)) return;
   }
   // Accepts only the snapshot this device asked for, from that participant, in order,
@@ -1464,16 +1601,31 @@ export class Conference {
       return;
     const part = parseSnapshotPart(value);
     if (!part || part.request !== request.id || part.part !== request.part) return;
+    // Taken before a clear applied here, it could bring cleared strokes back.
+    if (part.part === 0 && [...this.syncClears].some((id) => !part.cleared.includes(id)))
+      return this.retryBoard(sender.peer);
     request.part++;
-    for (const id of part.cleared) this.rememberClear(id);
-    const revoked = new Set(this.roomState.revoked);
-    // This device knows its own strokes; nobody else speaks for them.
-    if (this.identity) revoked.add(this.identity.id);
-    if (this.board.merge(part.strokes.filter((s) => !revoked.has(s.author))))
-      this.state.whiteboardActivity++;
+    for (const id of part.cleared) this.rememberClear(id, false);
+    if (this.board.merge(this.vouched(sender, part.strokes))) this.state.whiteboardActivity++;
     clearTimeout(request.timer);
-    if (part.done || request.part >= MAX_SNAPSHOT_PARTS) this.endBoardSync();
+    if (part.done || request.part >= MAX_SNAPSHOT_PARTS) this.finishBoardSync();
     else request.timer = this.boardTimeout();
+  }
+  // The snapshot strokes this device takes on the sender's word.
+  private vouched(sender: ChatSender, strokes: SnapshotStroke[]): SnapshotStroke[] {
+    const open = new Set(this.mesh?.openPeers().map((p) => p.peer));
+    const known = new Set(this.state.peers.map((p) => p.id));
+    const revoked = new Set(this.roomState.revoked);
+    return strokes.filter(
+      (s) =>
+        !revoked.has(s.author) &&
+        // This device knows its own strokes; nobody else speaks for them.
+        s.author !== this.identity?.id &&
+        // Directly connected authors have handed over their strokes themselves.
+        !(this.ownListed.has(s.author) && open.has(s.author)) &&
+        // A guest vouches only for participants this device knows as admitted.
+        (sender.role === 'host' || known.has(s.author)),
+    );
   }
   private updateInviteLink() {
     if (!this.invite) return;
@@ -1525,7 +1677,7 @@ export class Conference {
     }
     this.mesh = undefined;
     this.stopDrawing();
-    this.endBoardSync();
+    this.stopBoardSync();
     this.certificate = undefined;
     this.pendingPeers.clear();
     this.waitingRequests.clear();
