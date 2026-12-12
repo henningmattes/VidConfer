@@ -94,10 +94,14 @@ pub fn list_sources() -> Vec<ShareSource> {
     all
 }
 
-/// The first window whose title contains `needle` (case-insensitive).
+/// The window titled `needle`, else the first (frontmost) whose title contains it; both
+/// case-insensitive.
 pub fn find_window(needle: &str) -> Option<ShareSource> {
     let needle = needle.to_lowercase();
-    list_windows().into_iter().find(|s| s.label.to_lowercase().contains(&needle))
+    let windows = list_windows();
+    let exact = windows.iter().position(|s| s.label.to_lowercase() == needle);
+    let index = exact.or_else(|| windows.iter().position(|s| s.label.to_lowercase().contains(&needle)))?;
+    windows.into_iter().nth(index)
 }
 
 /// Whether Windows Graphics Capture is available (Windows 10 1903 and later).
@@ -358,7 +362,7 @@ mod imp {
     use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, RECT};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
     use windows::Win32::Graphics::Direct3D11::*;
-    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Dxgi::IDXGIDevice;
     use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx, CoUninitialize};
@@ -448,8 +452,17 @@ mod imp {
             let ex = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
             let mut pid = 0u32;
             GetWindowThreadProcessId(window, Some(&mut pid));
+            // The visible frame, without the invisible resize borders.
             let mut rect = RECT::default();
-            let _ = GetWindowRect(window, &mut rect);
+            let visible = DwmGetWindowAttribute(
+                window,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut rect as *mut RECT as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            );
+            if visible.is_err() {
+                let _ = GetWindowRect(window, &mut rect);
+            }
             WindowFacts {
                 title: text(window),
                 class: class(window),

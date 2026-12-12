@@ -224,6 +224,8 @@ impl Engine {
         let engine = self.clone();
         self.runtime.spawn(async move {
             let outcome = session.run().await;
+            // Shares belong to the call (the browser drops them when it leaves).
+            engine.media.stop_all_shares();
             engine.call.lock().unwrap().take();
             engine.shared.update(|v| match outcome.rejected {
                 Some(error) => {
