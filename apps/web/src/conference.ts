@@ -394,7 +394,14 @@ export class Conference {
       );
     return body;
   }
-  async create(title: string, password: string, durationMinutes: number, waitingRoom = false) {
+  // `csrf` only with ORGANIZER_AUTH=app: the token of the organiser's session.
+  async create(
+    title: string,
+    password: string,
+    durationMinutes: number,
+    waitingRoom = false,
+    csrf?: string,
+  ) {
     if (this.state.busy) return;
     this.state.busy = true;
     this.state.error = '';
@@ -405,7 +412,10 @@ export class Conference {
       const result = await this.json(
         await fetch('/api/rooms', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
+          },
           body: JSON.stringify({
             title,
             password,

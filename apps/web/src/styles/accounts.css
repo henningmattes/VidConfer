@@ -1,0 +1,151 @@
+/* Organiser management (ORGANIZER_AUTH=app): login, setup link and admin page. */
+.account-page {
+  flex: 1;
+  width: 90%;
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 20px 0 60px;
+}
+.account-card {
+  max-width: 440px;
+  margin: 20px auto;
+  padding: 32px;
+  background: #fbfcf8;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+}
+.account-card h1 {
+  font-size: 30px;
+  font-weight: 520;
+  letter-spacing: -1px;
+  margin: 12px 0 8px;
+}
+.account-card > p {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.7;
+}
+.account-card > .button,
+.account-card form > .button {
+  margin-top: 20px;
+}
+.account-links {
+  display: grid;
+  gap: 10px;
+  margin-top: 20px;
+}
+.account-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #2e4d41;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.account-bar {
+  gap: 12px;
+}
+a.brand {
+  text-decoration: none;
+}
+.account-create-row {
+  display: flex;
+  gap: 10px;
+}
+.account-create-row input {
+  flex: 1;
+  min-width: 0;
+}
+.account-create-row .button {
+  flex-shrink: 0;
+}
+.account-link {
+  border: 1px solid #c6e68f;
+  background: #f3f9e8;
+  border-radius: 14px;
+  padding: 18px 20px;
+  margin: 20px 0;
+}
+.account-link h2 {
+  font-size: 15px;
+  margin: 0 0 6px;
+}
+.account-link p {
+  font-size: 12px;
+  color: #55684f;
+  line-height: 1.6;
+  margin: 0 0 12px;
+}
+.account-table-wrap {
+  position: relative;
+  overflow-x: auto;
+  margin-top: 24px;
+}
+.account-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.account-table th,
+.account-table td {
+  text-align: left;
+  padding: 12px 10px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.account-table th {
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 650;
+}
+.account-name {
+  font-weight: 600;
+}
+.account-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+.account-status {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 650;
+  background: #e4edd9;
+  color: #48653a;
+}
+.account-status.is-invited {
+  background: #e6eef5;
+  color: #3d5d73;
+}
+.account-status.is-expired {
+  background: #fbf3df;
+  color: #6f5520;
+}
+.account-status.is-disabled {
+  background: #f1e6e2;
+  color: #8b4a3d;
+}
+.account-empty {
+  color: var(--muted);
+  font-size: 13px;
+  margin-top: 24px;
+}
+@media (max-width: 700px) {
+  .account-card {
+    padding: 24px 20px;
+  }
+  .account-chip,
+  .with-account .install-label {
+    display: none;
+  }
+  .with-account {
+    gap: 8px;
+  }
+}

@@ -289,9 +289,49 @@ const audioDevices = computed(() => state.devices.filter((d) => d.kind === 'audi
 function focus(id: string) {
   focusPeer.value = focusPeer.value === id ? '' : id;
 }
+// Only with ORGANIZER_AUTH=app: room creation needs a signed-in organiser. Otherwise the
+// app does not ask and the reverse proxy decides, as before.
+const organizerAuth = ref(false);
+const organizer = ref<{ name: string; role: 'admin' | 'organizer'; csrf: string } | null>(null);
+let organizerChecked = false;
+async function loadOrganizer(force = false) {
+  if (organizerChecked && !force) return;
+  organizerChecked = true;
+  try {
+    if (!force)
+      organizerAuth.value = (await (await fetch('/api/config')).json()).organizerAuth === true;
+    if (!organizerAuth.value) return;
+    const session = await (await fetch('/api/auth/session', { cache: 'no-store' })).json();
+    organizer.value = session.account ? { ...session.account, csrf: session.csrf } : null;
+  } catch {
+    /* Without an answer the server decides when the room is created. */
+  }
+}
+function startConference() {
+  if (organizerAuth.value && !organizer.value) location.assign('/anmelden');
+  else modal.value = 'create';
+}
+async function logout() {
+  try {
+    await fetch('/api/auth/logout', {
+      method: 'POST',
+      headers: organizer.value ? { 'X-CSRF-Token': organizer.value.csrf } : {},
+    });
+  } finally {
+    organizer.value = null;
+  }
+}
 async function create() {
-  await conference.create(title.value, roomPassword.value, duration.value, waitingRoom.value);
+  await conference.create(
+    title.value,
+    roomPassword.value,
+    duration.value,
+    waitingRoom.value,
+    organizer.value?.csrf,
+  );
   if (state.stage === 'preview') modal.value = '';
+  // For example a session that ended meanwhile: show the current login state.
+  else if (organizerAuth.value) await loadOrganizer(true);
 }
 function selectBackground(event: Event) {
   const file = (event.target as HTMLInputElement).files?.[0];
@@ -344,7 +384,15 @@ function beforeUnload(event: BeforeUnloadEvent) {
     event.returnValue = '';
   }
 }
+watch(
+  () => state.stage,
+  (stage) => {
+    if (stage === 'home') void loadOrganizer();
+  },
+);
 onMounted(async () => {
+  // Guests opening an invitation never need this check.
+  if (!location.pathname.startsWith('/room/')) void loadOrganizer();
   await conference.init();
   timer = setInterval(() => {
     now.value = Date.now();
@@ -394,10 +442,27 @@ onBeforeUnmount(() => {
           <span class="brand-icon"><Icon name="video" :size="25" /></span
           ><span>Vid<span class="brand-light">Confer</span></span>
         </button>
-        <div class="header-right">
+        <div class="header-right" :class="{ 'with-account': organizerAuth }">
           <span class="private-note"><span class="status-dot" /> Privat. Direkt. Ohne Konto.</span
-          ><button class="button button-small button-quiet" @click="install">
-            <Icon name="download" :size="16" /><span>Als App nutzen</span>
+          ><template v-if="organizerAuth && organizer"
+            ><span class="account-chip"><Icon name="users" :size="15" />{{ organizer.name }}</span
+            ><a
+              v-if="organizer.role === 'admin'"
+              class="button button-small button-quiet"
+              href="/verwaltung"
+              aria-label="Verwaltung"
+              ><Icon name="settings" :size="16" /><span class="install-label">Verwaltung</span></a
+            ><button class="button button-small button-quiet" @click="logout">
+              Abmelden
+            </button></template
+          ><a v-else-if="organizerAuth" class="button button-small button-quiet" href="/anmelden"
+            >Anmelden</a
+          ><button
+            class="button button-small button-quiet"
+            aria-label="Als App nutzen"
+            @click="install"
+          >
+            <Icon name="download" :size="16" /><span class="install-label">Als App nutzen</span>
           </button>
         </div>
       </header>
@@ -412,7 +477,7 @@ onBeforeUnmount(() => {
           einem Link.
         </p>
         <div class="hero-actions">
-          <button class="button button-primary button-large" @click="modal = 'create'">
+          <button class="button button-primary button-large" @click="startConference">
             <Icon name="plus" />Konferenz starten<Icon name="arrow" /></button
           ><a class="text-link" href="#teilnehmen"
             >Ich habe eine Einladung<Icon name="chevron" :size="16"

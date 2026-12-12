@@ -36,6 +36,7 @@ import {
   matchesToken,
   type StoredRoom,
 } from './store.ts';
+import { PAGES, registerOrganizerAuth, type OrganizerAuthOptions } from './organizers.ts';
 
 export interface ServerOptions {
   database?: string;
@@ -48,6 +49,9 @@ export interface ServerOptions {
   // Optional coturn relay (`use-auth-secret`). Only authenticated room members receive
   // time-limited credentials derived from this secret, never the secret itself.
   turn?: { secret: string; urls: string[] };
+  // ORGANIZER_AUTH=app: only signed-in organisers may create rooms. Without it the app
+  // does not check organisers and relies on the reverse proxy, as before.
+  organizerAuth?: OrganizerAuthOptions;
 }
 // TURN REST credentials (draft-uberti-behave-turn-rest, coturn `use-auth-secret`):
 // username `<expiry-unix>:<peer>`, credential base64(HMAC-SHA1(secret, username)).
@@ -91,6 +95,15 @@ export async function buildServer(options: ServerOptions = {}) {
   const origins = options.origins || ['http://localhost:4310'];
   if (!origins.length || origins.some((x) => new URL(x).origin !== x))
     throw new Error('ALLOWED_ORIGIN muss exakte Ursprünge ohne Pfad enthalten.');
+  if (
+    options.organizerAuth &&
+    origins.some(
+      (x) =>
+        !x.startsWith('https://') &&
+        !['localhost', '127.0.0.1', '[::1]'].includes(new URL(x).hostname),
+    )
+  )
+    throw new Error('ORGANIZER_AUTH=app verlangt HTTPS-Ursprünge (außer localhost).');
   const iceServers = options.iceServers || [];
   if (
     iceServers.some(
@@ -206,16 +219,21 @@ export async function buildServer(options: ServerOptions = {}) {
       // The rate limit's own text tells people to wait instead of reporting a failure.
       .send({ error: status === 429 ? tooMany : 'Die Anfrage konnte nicht verarbeitet werden.' });
   });
+  const organizers = options.organizerAuth
+    ? registerOrganizerAuth(app, { ...options.organizerAuth, origins })
+    : undefined;
   app.get('/api/health', async () => ({ status: 'ok', version: '0.1.0' }));
   app.get('/api/config', async () => ({
     maxParticipants: MAX_PARTICIPANTS,
     iceServers,
     version: '0.1.0',
+    ...(organizers ? { organizerAuth: true } : {}),
   }));
   app.post(
     '/api/rooms',
     { config: { rateLimit: { max: 6, timeWindow: '1 minute' } } },
     async (request, reply) => {
+      if (organizers && !organizers.mayCreateRoom(request, reply)) return reply;
       const body = request.body as {
         title?: unknown;
         password?: unknown;
@@ -656,6 +674,9 @@ export async function buildServer(options: ServerOptions = {}) {
         ? reply.type('text/html').sendFile('index.html')
         : reply.code(404).send({ error: 'Nicht gefunden.' }),
     );
+    if (organizers)
+      for (const page of PAGES)
+        app.get(page, async (_request, reply) => reply.type('text/html').sendFile('index.html'));
     app.setNotFoundHandler(async (request, reply) => {
       if (
         request.method === 'GET' &&
@@ -682,12 +703,14 @@ export async function buildServer(options: ServerOptions = {}) {
     }
     for (const [ip, a] of authAttempts) if (a.until < Date.now()) authAttempts.delete(ip);
     store.cleanup();
+    organizers?.cleanup();
   }, 30_000);
   heartbeat.unref();
   app.addHook('onClose', async () => {
     clearInterval(heartbeat);
     for (const peers of rooms.values()) for (const c of peers.values()) c.socket.terminate();
     store.close();
+    organizers?.close();
   });
   return app;
 }

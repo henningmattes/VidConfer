@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
 import { loadEnvFile } from 'node:process';
 import { buildServer } from './app.ts';
+import { organizerAuthMode } from './mode.ts';
 
 if (existsSync('.env')) loadEnvFile('.env');
 
@@ -28,6 +29,8 @@ const turnUrls = (process.env.TURN_URLS || '')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
+// Off unless ORGANIZER_AUTH=app is set; any other value stops the start.
+const organizerAuth = organizerAuthMode(process.env.ORGANIZER_AUTH) === 'app';
 const app = await buildServer({
   database: resolve(process.env.DATA_DIR || 'data', 'rooms.sqlite'),
   origins,
@@ -35,6 +38,9 @@ const app = await buildServer({
   maxRooms: Number(process.env.MAX_ROOMS || 100),
   trustProxy: process.env.TRUST_PROXY === 'true',
   turn: turnSecret ? { secret: turnSecret, urls: turnUrls } : undefined,
+  ...(organizerAuth
+    ? { organizerAuth: { database: resolve(process.env.DATA_DIR || 'data', 'accounts.sqlite') } }
+    : {}),
 });
 await app.listen({ port, host });
 console.log(
@@ -44,6 +50,7 @@ if (turnUrls.length && !turnSecret)
   console.warn('VidConfer: TURN_URLS ohne TURN_SECRET wird ignoriert; nur STUN aktiv.');
 if (turnSecret)
   console.log(`VidConfer: TURN-Relay als Rückfallebene aktiv (${turnUrls.length} URLs).`);
+if (organizerAuth) console.log('Veranstalterverwaltung eingeschaltet (ORGANIZER_AUTH=app).');
 for (const signal of ['SIGINT', 'SIGTERM'])
   process.on(signal, () => {
     void app.close().then(() => process.exit());
