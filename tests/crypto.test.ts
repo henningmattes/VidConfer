@@ -18,6 +18,8 @@ import {
   verifyAdmin,
   signRenewal,
   verifyRenewal,
+  signPossession,
+  verifyPossession,
 } from '../packages/protocol/crypto.ts';
 import type { Invite, RoomState, Signal } from '../packages/protocol/index.ts';
 
@@ -149,6 +151,32 @@ test('token purpose separation and host-only administrative commands', async () 
   );
   await verifyRenewal(await signRenewal(f.alice, f.invite.roomId), f.admission);
   await assert.rejects(verifyRenewal(await signRenewal(f.bob, f.invite.roomId), f.admission));
+});
+test('session-key possession is bound to the connection challenge, IDs, room and purpose', async () => {
+  const f = await fixture();
+  const challenge = randomSecret();
+  const expected = { room: f.invite.roomId, peer: f.alice.id, session: f.alice.session, challenge };
+  const proof = await signPossession(f.alice, f.invite.roomId, challenge);
+  const key = await verifyPossession(proof, expected);
+  assert.deepEqual(key, {
+    kty: 'EC',
+    crv: 'P-256',
+    x: f.alice.publicKey.x,
+    y: f.alice.publicKey.y,
+  });
+  await assert.rejects(verifyPossession(proof, { ...expected, challenge: randomSecret() }));
+  await assert.rejects(verifyPossession(proof, { ...expected, room: crypto.randomUUID() }));
+  await assert.rejects(verifyPossession(proof, { ...expected, session: crypto.randomUUID() }));
+  // Naming somebody else's public key needs that key's signature.
+  const claimed = { ...f.bob, publicKey: f.alice.publicKey };
+  await assert.rejects(
+    verifyPossession(await signPossession(claimed, f.invite.roomId, challenge), {
+      ...expected,
+      peer: f.bob.id,
+      session: f.bob.session,
+    }),
+  );
+  await assert.rejects(verifyPossession(await signRenewal(f.alice, f.invite.roomId), expected));
 });
 test('expired admission is rejected and display names are inert bounded text', async () => {
   const f = await fixture();

@@ -10,11 +10,13 @@ import { buildServer } from '../apps/server/app.ts';
 import {
   createHostKeys,
   createIdentity,
+  invitationProof,
   issueAdmission,
   randomSecret,
   secretHash,
   signAdmin,
   signMute,
+  signPossession,
   signRenewal,
   signRoomState,
   verifyRoomState,
@@ -59,6 +61,8 @@ function client(address: string, room: string, headers = { origin }) {
   const messages: Record<string, unknown>[] = [];
   const raw: string[] = [];
   let reason = '';
+  let challenge = '';
+  let proven = false;
   const closed = new Promise<number>((resolve) =>
     socket.once('close', (code, why) => {
       reason = why.toString();
@@ -74,6 +78,7 @@ function client(address: string, room: string, headers = { origin }) {
   socket.on('message', (data) => {
     raw.push(data.toString());
     const m = JSON.parse(data.toString());
+    if (m.type === 'hello') challenge = m.challenge;
     const i = waiting.findIndex((w) => w.type === m.type);
     if (i >= 0) {
       const w = waiting.splice(i, 1)[0];
@@ -82,16 +87,29 @@ function client(address: string, room: string, headers = { origin }) {
     } else messages.push(m);
   });
   socket.on('error', () => {});
+  const send = (m: object) => socket.send(JSON.stringify(m));
+  // Like the web client after `hello`: sign this connection's challenge with the session key.
+  const prove = async (identity: PeerIdentity) => {
+    if (proven) return;
+    proven = true;
+    send({ type: 'possession', proof: await signPossession(identity, room, challenge) });
+  };
   return {
     socket,
     raw,
     closed,
     reason: () => reason,
+    challenge: () => challenge,
     open: new Promise<void>((resolve, reject) => {
       socket.once('open', resolve);
       socket.once('error', reject);
     }),
-    send: (m: object) => socket.send(JSON.stringify(m)),
+    send,
+    prove,
+    ready: async (identity: PeerIdentity, certificate: string) => {
+      await prove(identity);
+      send({ type: 'ready', certificate });
+    },
     wait: (type: string) => {
       const i = messages.findIndex((m) => m.type === type);
       if (i >= 0) return Promise.resolve(messages.splice(i, 1)[0] as any);
@@ -219,14 +237,14 @@ test('guest cannot replay a host certificate or invoke administrator commands', 
       initial,
       f.room.expiresAt,
     );
-    h.send({ type: 'ready', certificate: cert });
+    await h.ready(host, cert);
     const guest = await createIdentity('Guest');
     const g = client(f.address, f.invite.roomId);
     sockets.push(g);
     await g.open;
     g.send(auth(f.invite, guest));
     await g.wait('hello');
-    g.send({ type: 'ready', certificate: cert });
+    await g.ready(guest, cert);
     assert.equal((await g.wait('error')).code, 'auth');
     const info = await f.app.inject({
       url: `/api/rooms/${f.invite.roomId}`,
@@ -248,16 +266,16 @@ test('signed lock denies new admissions but allows proof-of-possession reconnect
     await h.open;
     h.send(auth(f.invite, host, '', true));
     await h.wait('hello');
-    h.send({
-      type: 'ready',
-      certificate: await issueAdmission(
+    await h.ready(
+      host,
+      await issueAdmission(
         f.invite,
         { peer: host.id, session: host.session, name: host.name, key: host.publicKey },
         'host',
         initial,
         f.room.expiresAt,
       ),
-    });
+    );
     const guest = await createIdentity('Returning guest');
     const certificate = await issueAdmission(
       f.invite,
@@ -322,9 +340,9 @@ test('ended and expired rooms cannot be retrieved; STUN-only configuration rejec
     await h.open;
     h.send(auth(f.invite, identity, '', true));
     await h.wait('hello');
-    h.send({
-      type: 'ready',
-      certificate: await issueAdmission(
+    await h.ready(
+      identity,
+      await issueAdmission(
         f.invite,
         {
           peer: identity.id,
@@ -336,7 +354,7 @@ test('ended and expired rooms cannot be retrieved; STUN-only configuration rejec
         initial,
         f.room.expiresAt,
       ),
-    });
+    );
     h.send({
       type: 'admin',
       token: await signAdmin(f.invite, {
@@ -372,9 +390,9 @@ test('invitation rotation rejects stale host recovery credentials and returns fu
     await h.open;
     h.send(auth(f.invite, identity, '', true));
     await h.wait('hello');
-    h.send({
-      type: 'ready',
-      certificate: await issueAdmission(
+    await h.ready(
+      identity,
+      await issueAdmission(
         f.invite,
         {
           peer: identity.id,
@@ -386,7 +404,7 @@ test('invitation rotation rejects stale host recovery credentials and returns fu
         initial,
         f.room.expiresAt,
       ),
-    });
+    );
     const newAccess = randomSecret();
     const removed = crypto.randomUUID();
     h.send({
@@ -460,12 +478,12 @@ test('a proven reconnect replaces a half-open socket; unproven duplicates are as
     const hostCertificate = await admission(f, host, 'host');
     const h1 = await connect(f, sockets, host, {}, true);
     await h1.wait('hello');
-    h1.send({ type: 'ready', certificate: hostCertificate });
+    await h1.ready(host, hostCertificate);
     const guest = await createIdentity('Guest');
     const guestCertificate = await admission(f, guest, 'guest');
     const g1 = await connect(f, sockets, guest);
     await g1.wait('hello');
-    g1.send({ type: 'ready', certificate: guestCertificate });
+    await g1.ready(guest, guestCertificate);
     await h1.wait('peer');
     // g1 stays open on the server, as after a network drop the heartbeat has not noticed yet.
     const unproven = await connect(f, sockets, guest);
@@ -477,7 +495,7 @@ test('a proven reconnect replaces a half-open socket; unproven duplicates are as
     });
     await proven.wait('hello');
     await g1.closed;
-    proven.send({ type: 'ready', certificate: guestCertificate });
+    await proven.ready(guest, guestCertificate);
     await h1.wait('peer');
     assert.ok(!types(h1).includes('left'));
     // The host link in a second window waits; a proven host reconnect takes over.
@@ -508,21 +526,25 @@ test('a removal reaches only admitted participants; other sockets must authentic
     const host = await createIdentity('Host');
     const h = await connect(f, sockets, host, {}, true);
     await h.wait('hello');
-    h.send({ type: 'ready', certificate: await admission(f, host, 'host') });
+    await h.ready(host, await admission(f, host, 'host'));
     const stays = await createIdentity('Stays');
     const s = await connect(f, sockets, stays, password);
     await s.wait('hello');
-    s.send({ type: 'ready', certificate: await admission(f, stays, 'guest') });
+    await s.ready(stays, await admission(f, stays, 'guest'));
     await h.wait('peer');
     const removed = await createIdentity('Removed');
     const r = await connect(f, sockets, removed, password);
     await r.wait('hello');
-    r.send({ type: 'ready', certificate: await admission(f, removed, 'guest') });
+    await r.ready(removed, await admission(f, removed, 'guest'));
     await h.wait('peer');
     // Admitted by the host a moment ago; its `ready` has not arrived yet.
     const admitted = await createIdentity('Just admitted');
     const a = await connect(f, sockets, admitted, password);
     await a.wait('hello');
+    // Like the web client, it proves its session key before asking for admission.
+    await a.prove(admitted);
+    a.send({ type: 'admit', proof: await invitationProof(f.invite, admitted) });
+    await h.wait('admit');
     h.send({
       type: 'certificate',
       to: admitted.id,
@@ -577,6 +599,108 @@ test('a removal reaches only admitted participants; other sockets must authentic
     await f.app.close();
   }
 });
+test('a copied certificate admits no connection that cannot sign its challenge with the session key', async () => {
+  const f = await fixture();
+  const sockets: ReturnType<typeof client>[] = [];
+  try {
+    const host = await createIdentity('Host');
+    const h = await connect(f, sockets, host, {}, true);
+    await h.wait('hello');
+    await h.ready(host, await admission(f, host, 'host'));
+    const stays = await createIdentity('Stays');
+    const s = await connect(f, sockets, stays);
+    await s.wait('hello');
+    await s.ready(stays, await admission(f, stays, 'guest'));
+    await h.wait('peer');
+    // An admitted guest; its certificate reaches everybody in the room.
+    const victim = await createIdentity('Victim');
+    const victimCertificate = await admission(f, victim, 'guest');
+    const v = await connect(f, sockets, victim);
+    await v.wait('hello');
+    await v.ready(victim, victimCertificate);
+    await h.wait('peer');
+    const copied = (await s.wait('peer')).certificate;
+    assert.equal(copied, victimCertificate);
+    const victimProof = await signPossession(victim, f.invite.roomId, v.challenge());
+    // Its connection drops. Someone else with the link takes over its IDs.
+    v.socket.terminate();
+    await h.wait('left');
+    const rejected = async (c: ReturnType<typeof client>, code: string) => {
+      assert.equal((await c.wait('error')).code, code);
+      assert.equal(await c.closed, 1008);
+      await h.wait('left');
+    };
+    // Without any proof, as from a page that predates the check: asked to reload.
+    const old = await connect(f, sockets, victim);
+    await old.wait('hello');
+    old.send({ type: 'ready', certificate: copied });
+    await rejected(old, 'outdated');
+    // The victim's proof for its former connection does not fit a new connection.
+    const replay = await connect(f, sockets, victim);
+    await replay.wait('hello');
+    assert.notEqual(replay.challenge(), v.challenge());
+    replay.send({ type: 'possession', proof: victimProof });
+    await rejected(replay, 'auth');
+    // A valid proof with another key under the victim's IDs does not fit the certificate.
+    const attacker = await createIdentity('Attacker');
+    const impostor = { ...attacker, id: victim.id, session: victim.session };
+    const i = await connect(f, sockets, impostor);
+    await i.wait('hello');
+    await i.ready(impostor, copied);
+    await rejected(i, 'auth');
+    // An admission request that copies the victim's key: the host recognises session and
+    // key and certifies them again, as for a returning guest. The server still does not
+    // count this connection as admitted, so it never sees the rotated access token.
+    const j = await connect(f, sockets, impostor);
+    await j.wait('hello');
+    await j.prove(impostor);
+    j.send({ type: 'admit', proof: await invitationProof(f.invite, victim) });
+    assert.equal((await h.wait('admit')).from, victim.id);
+    h.send({
+      type: 'certificate',
+      to: victim.id,
+      certificate: await admission(f, victim, 'guest'),
+    });
+    await j.wait('certificate');
+    const newAccess = randomSecret();
+    const target = crypto.randomUUID();
+    h.send({
+      type: 'admin',
+      token: await signAdmin(f.invite, {
+        ...initial,
+        room: f.invite.roomId,
+        version: 1,
+        action: 'remove',
+        target,
+        revoked: [target],
+        accessToken: newAccess,
+        secretHash: await secretHash(randomSecret()),
+      }),
+    });
+    await h.wait('admin');
+    await s.wait('admin');
+    const closed = await Promise.race([
+      j.closed,
+      new Promise<number>((resolve) => setTimeout(() => resolve(-1), 4000)),
+    ]);
+    assert.equal(closed, 1013);
+    await h.wait('left');
+    assert.ok(!types(j).includes('admin'));
+    assert.equal(types(h).filter((t) => t === 'peer').length, 2);
+    // The real victim returns with the current link and its session key and is admitted.
+    const back = await connect(f, sockets, victim, {
+      accessToken: newAccess,
+      certificate: victimCertificate,
+      resume: await signRenewal(victim, f.invite.roomId),
+    });
+    await back.wait('hello');
+    await back.ready(victim, victimCertificate);
+    assert.equal((await h.wait('peer')).id, victim.id);
+  } finally {
+    sockets.forEach((s) => s.socket.terminate());
+    await f.app.close();
+  }
+});
 const hostInfo = async (f: Fixture, accessToken = f.invite.accessToken, host = true) =>
   (
     await f.app.inject({
@@ -599,7 +723,7 @@ test('the server keeps only the host-signed room state and gives it only to the 
     const host = await createIdentity('Host');
     const h = await connect(f, sockets, host, {}, true);
     await h.wait('hello');
-    h.send({ type: 'ready', certificate: await admission(f, host, 'host') });
+    await h.ready(host, await admission(f, host, 'host'));
     const room = f.invite.roomId;
     const waiting: AdminCommand = {
       ...initial,
@@ -703,11 +827,11 @@ test('waiting-room notices and denials pass only from the host socket to guests 
     const host = await createIdentity('Host');
     const h = await connect(f, sockets, host, {}, true);
     await h.wait('hello');
-    h.send({ type: 'ready', certificate: await admission(f, host, 'host') });
+    await h.ready(host, await admission(f, host, 'host'));
     const admitted = await createIdentity('Admitted');
     const g = await connect(f, sockets, admitted);
     await g.wait('hello');
-    g.send({ type: 'ready', certificate: await admission(f, admitted, 'guest') });
+    await g.ready(admitted, await admission(f, admitted, 'guest'));
     await h.wait('peer');
     const knocking = await createIdentity('Waiting');
     const w = await connect(f, sockets, knocking);
@@ -749,11 +873,11 @@ test('the server keeps the host-signed whiteboard mode and relays no whiteboard 
     const host = await createIdentity('Host');
     const h = await connect(f, sockets, host, {}, true);
     await h.wait('hello');
-    h.send({ type: 'ready', certificate: await admission(f, host, 'host') });
+    await h.ready(host, await admission(f, host, 'host'));
     const guest = await createIdentity('Guest');
     const g = await connect(f, sockets, guest);
     await g.wait('hello');
-    g.send({ type: 'ready', certificate: await admission(f, guest, 'guest') });
+    await g.ready(guest, await admission(f, guest, 'guest'));
     await h.wait('peer');
     const room = f.invite.roomId;
     const command: AdminCommand = {
@@ -805,11 +929,11 @@ test('the server relays no mute requests, neither from the host nor from guests'
     const host = await createIdentity('Host');
     const h = await connect(f, sockets, host, {}, true);
     await h.wait('hello');
-    h.send({ type: 'ready', certificate: await admission(f, host, 'host') });
+    await h.ready(host, await admission(f, host, 'host'));
     const guest = await createIdentity('Guest');
     const g = await connect(f, sockets, guest);
     await g.wait('hello');
-    g.send({ type: 'ready', certificate: await admission(f, guest, 'guest') });
+    await g.ready(guest, await admission(f, guest, 'guest'));
     await h.wait('peer');
     const token = await signMute(f.invite, { peer: guest.id, session: guest.session });
     h.send({ type: 'mute', to: guest.id, token });

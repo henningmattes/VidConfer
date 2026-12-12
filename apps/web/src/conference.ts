@@ -11,6 +11,7 @@ import {
   signAdmin,
   signChatDeletion,
   signMute,
+  signPossession,
   signRenewal,
   signRoomState,
   signWhiteboardClear,
@@ -270,6 +271,8 @@ export class Conference {
   private media?: LocalMedia;
   private mesh?: Mesh;
   private socket?: WebSocket;
+  // The connection on which this device has proven its session key; `ready` waits for it.
+  private provenSocket?: WebSocket;
   private certificate?: string;
   private stopped = true;
   private joined = false;
@@ -678,7 +681,7 @@ export class Conference {
       this.messageQueue = this.messageQueue
         .then(async () => {
           const message = JSON.parse(event.data) as ServerMessage;
-          await this.handle(message);
+          await this.handle(message, socket);
         })
         .catch(() => this.notify('Eine ungültige Verbindungsnachricht wurde verworfen.'));
     };
@@ -716,9 +719,16 @@ export class Conference {
   private send(message: object) {
     if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(message));
   }
-  private async handle(message: ServerMessage) {
+  private async handle(message: ServerMessage, socket?: WebSocket) {
     if (!this.invite || !this.identity || this.stopped) return;
     if (message.type === 'hello') {
+      // First prove the session key on this connection; the server accepts `ready` and
+      // passes on what only admitted participants may receive only after this proof.
+      const proof = await signPossession(this.identity, this.invite.roomId, message.challenge);
+      if (socket && socket === this.socket) {
+        this.send({ type: 'possession', proof });
+        this.provenSocket = socket;
+      }
       this.state.signalOnline = true;
       this.reconnectAttempts = 0;
       this.state.hostOnline = this.state.host || !!message.hostPeer;
@@ -850,6 +860,8 @@ export class Conference {
       // The removed device does not receive the signed removal with the new access token.
       else if (message.code === 'removed') this.leave('Der Gastgeber hat deine Teilnahme beendet.');
       else if (message.code === 'denied') this.leave(DENIED_TEXT);
+      // The server speaks a newer protocol than this page; only a reload helps.
+      else if (message.code === 'outdated') this.leave(message.message);
       else {
         this.notify(message.message);
         if (!this.state.authenticated) this.state.error = message.message;
@@ -911,7 +923,8 @@ export class Conference {
       () => this.leave('Die Konferenz ist abgelaufen.'),
       Math.max(0, this.state.room.expiresAt - Date.now()),
     );
-    this.send({ type: 'ready', certificate });
+    // A connection still waiting for its `hello` reports `ready` after its proof.
+    if (this.provenSocket === this.socket) this.send({ type: 'ready', certificate });
     await this.addPendingPeers();
   }
   private async addPendingPeers() {

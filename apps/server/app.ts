@@ -27,6 +27,7 @@ import {
   verifyAdmin,
   verifyRenewal,
   verifyRoomState,
+  verifyPossession,
 } from '../../packages/protocol/crypto.ts';
 import {
   RoomStore,
@@ -70,6 +71,9 @@ interface Client {
   room: string;
   certificate?: string;
   admission?: Admission;
+  // Random value sent in `hello`, and the session key this connection has signed it with.
+  challenge: string;
+  key?: { x?: string; y?: string };
   ready: boolean;
   lastSeen: number;
   messages: number;
@@ -87,7 +91,11 @@ const ERROR_TEXT: Record<string, string> = {
     'Der Gastgeberlink ist bereits in einem anderen Fenster verbunden. Ein neuer Versuch folgt automatisch.',
   removed: 'Der Gastgeber hat deine Teilnahme beendet.',
   denied: 'Der Gastgeber hat deine Teilnahme abgelehnt.',
+  outdated: 'Diese Seite ist nicht mehr aktuell. Bitte lade sie neu, um wieder teilzunehmen.',
 };
+// Both keys are validated P-256 public keys.
+const sameKey = (a: { x?: string; y?: string } | undefined, b: { x?: string; y?: string }) =>
+  !!a && a.x === b.x && a.y === b.y;
 // Close code for rejections the client should retry (RFC 6455: Try Again Later).
 const RETRY_LATER = 1013;
 
@@ -480,6 +488,7 @@ export async function buildServer(options: ServerOptions = {}) {
                 windowStart: Date.now(),
                 admission: resumeAdmission,
                 certificate: resumeAdmission ? (m.certificate as string) : undefined,
+                challenge: randomSecret(),
               };
               peers.set(client.id, client);
               send(socket, {
@@ -490,6 +499,7 @@ export async function buildServer(options: ServerOptions = {}) {
                   .map((p) => ({ id: p.id, certificate: p.certificate! })),
                 iceServers: relayFor(client.id, current.expiresAt),
                 expiresAt: current.expiresAt,
+                challenge: client.challenge,
               });
               return;
             }
@@ -502,7 +512,21 @@ export async function buildServer(options: ServerOptions = {}) {
               return;
             }
             const peers = live(room.id);
-            if (m.type === 'ready' && typeof m.certificate === 'string') {
+            if (m.type === 'possession' && typeof m.proof === 'string' && !client.key) {
+              // Participant and session IDs are chosen by the connection itself, and
+              // certificates are public. Only this signature of the connection's own
+              // challenge shows which session key it actually holds.
+              try {
+                client.key = await verifyPossession(m.proof, {
+                  room: room.id,
+                  peer: client.id,
+                  session: client.session,
+                  challenge: client.challenge,
+                });
+              } catch {
+                fail(socket, 'auth');
+              }
+            } else if (m.type === 'ready' && typeof m.certificate === 'string') {
               const admission = await verifyAdmission(m.certificate, room.hostPublic, room.id);
               if (
                 admission.peer !== client.id ||
@@ -511,6 +535,12 @@ export async function buildServer(options: ServerOptions = {}) {
                 room.state.revoked.includes(admission.peer)
               ) {
                 fail(socket, 'auth');
+                return;
+              }
+              // A copied certificate is worthless without its session key. Pages from
+              // before this check never prove the key and are asked to reload.
+              if (!sameKey(client.key, admission.key)) {
+                fail(socket, client.key ? 'auth' : 'outdated');
                 return;
               }
               client.certificate = m.certificate;
@@ -556,13 +586,16 @@ export async function buildServer(options: ServerOptions = {}) {
               const target = peers.get(m.to);
               if (target) {
                 // Remember the host's admission at once, so a removal that follows before
-                // the guest reports `ready` still reaches this guest.
+                // the guest reports `ready` still reaches this guest. Only if the target
+                // has proven the certificate's session key on this connection: the host
+                // also certifies a key it merely recognises from an earlier admission.
                 try {
                   const admission = await verifyAdmission(m.certificate, room.hostPublic, room.id);
                   if (
                     admission.peer === target.id &&
                     admission.session === target.session &&
                     admission.role === (target.host ? 'host' : 'guest') &&
+                    sameKey(target.key, admission.key) &&
                     !room.state.revoked.includes(admission.peer)
                   )
                     target.admission = admission;

@@ -466,6 +466,52 @@ export async function verifyRenewal(token: string, admission: Admission): Promis
   if (p.room !== admission.room || p.peer !== admission.peer || p.session !== admission.session)
     throw new Error('Erneuerung nicht authentifiziert.');
 }
+// Proof that a signaling connection holds the private session key it names. It is bound
+// to the server's random challenge for this one connection (and to room, participant,
+// session and purpose), so a copied certificate or a proof seen elsewhere cannot be
+// replayed on another connection. The key travels in the payload and signs the proof.
+export async function signPossession(
+  identity: PeerIdentity,
+  room: string,
+  challenge: string,
+): Promise<string> {
+  return jwt(
+    { room, peer: identity.id, session: identity.session, key: identity.publicKey, challenge },
+    'VC-POSSESSION',
+    MESSAGE_SECONDS,
+  ).sign(identity.privateKey);
+}
+// Returns the proven public session key.
+export async function verifyPossession(
+  token: string,
+  expected: { room: string; peer: string; session: string; challenge: string },
+): Promise<JWK> {
+  const error = 'Besitz des Sitzungsschlüssels nicht nachgewiesen.';
+  let untrusted: JWTPayload;
+  try {
+    untrusted = decodeJwt(token);
+  } catch {
+    throw new Error(error);
+  }
+  if (!isPublicKey(untrusted.key)) throw new Error(error);
+  const p = await verify(
+    token,
+    (await importJWK(untrusted.key, 'ES256')) as CryptoKey,
+    'VC-POSSESSION',
+    MESSAGE_SECONDS,
+  );
+  if (
+    p.room !== expected.room ||
+    p.peer !== expected.peer ||
+    p.session !== expected.session ||
+    typeof p.challenge !== 'string' ||
+    !TOKEN.test(p.challenge) ||
+    p.challenge !== expected.challenge ||
+    !isPublicKey(p.key)
+  )
+    throw new Error(error);
+  return { kty: 'EC', crv: 'P-256', x: p.key.x, y: p.key.y };
+}
 export function inviteUrl(invite: Invite, origin: string, host = false): string {
   const url = new URL(`/room/${invite.roomId}`, origin);
   const params = new URLSearchParams({

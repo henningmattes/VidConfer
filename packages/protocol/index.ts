@@ -109,6 +109,8 @@ export type ServerMessage =
       peers: { id: string; certificate: string }[];
       expiresAt: number;
       iceServers: RTCIceServer[];
+      // Random value for this one connection; the client signs it with its session key.
+      challenge: string;
     }
   | { type: 'admit'; from: string; proof: string }
   | { type: 'renew'; from: string; token: string; certificate: string }
