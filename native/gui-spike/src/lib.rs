@@ -41,10 +41,12 @@ pub fn native_options(cfg: &Config) -> eframe::NativeOptions {
     };
     options.wgpu_options.surface.present_mode =
         if cfg.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
-    if let Some(backend) = &cfg.backend
-        && let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup
-    {
-        create.instance_descriptor.backends = match backend.as_str() {
+    // Default on Windows: Direct3D 12. eframe/wgpu would pick Vulkan on the NVIDIA test machine,
+    // where `Queue::write_texture` was ~7x slower (see measurements.md). "auto" keeps
+    // eframe's choice (env var WGPU_BACKEND still applies).
+    let backend = cfg.backend.as_deref().unwrap_or(if cfg!(windows) { "dx12" } else { "auto" });
+    if let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
+        create.instance_descriptor.backends = match backend {
             "dx12" => wgpu::Backends::DX12,
             "vulkan" => wgpu::Backends::VULKAN,
             "gl" => wgpu::Backends::GL,

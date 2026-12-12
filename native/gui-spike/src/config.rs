@@ -81,6 +81,8 @@ pub struct Config {
     pub participants_open: bool,
     /// Path A with `TextureHandle::set` (reallocates every frame) for comparison.
     pub naive_cpu_upload: bool,
+    /// Path B with one `queue.write_texture` per plane instead of the batched upload.
+    pub per_plane_upload: bool,
     pub vsync: bool,
     /// Optional cap of the UI repaint rate (otherwise: repaint on every new frame, vsync-limited).
     pub max_ui_fps: Option<f32>,
@@ -112,6 +114,7 @@ impl Default for Config {
             borderless: false,
             participants_open: false,
             naive_cpu_upload: false,
+            per_plane_upload: false,
             vsync: true,
             max_ui_fps: None,
             backend: None,
@@ -136,9 +139,10 @@ vidconfer-gui-spike [Optionen]
   --borderless            Randloses Fenster bei (0,0), immer im Vordergrund
   --panel                 Teilnehmerliste beim Start öffnen
   --naive-upload          Pfad A mit TextureHandle::set (Neuallokation je Bild)
+  --per-plane-upload      Pfad B mit queue.write_texture je Ebene statt gebündeltem Upload
   --no-vsync              Präsentation ohne VSync
   --max-ui-fps F          UI-Neuzeichnen begrenzen (Standard: bei jedem neuen Bild, VSync)
-  --backend dx12|vulkan|gl
+  --backend dx12|vulkan|gl|auto   wgpu-Backend (Standard unter Windows: dx12; auto = Wahl von eframe)
   --accesskit             AccessKit-Baum immer erzeugen (sonst erst, wenn ein Screenreader fragt)
   --bench SEK             Messfenster in Sekunden, danach Bericht schreiben und beenden
   --warmup SEK            Wartezeit vor dem Messfenster (Standard: 8)
@@ -179,6 +183,7 @@ impl Config {
                 "--borderless" => cfg.borderless = true,
                 "--panel" => cfg.participants_open = true,
                 "--naive-upload" => cfg.naive_cpu_upload = true,
+                "--per-plane-upload" => cfg.per_plane_upload = true,
                 "--no-vsync" => cfg.vsync = false,
                 "--max-ui-fps" => cfg.max_ui_fps = Some(num(&value("--max-ui-fps")?)?),
                 "--backend" => cfg.backend = Some(value("--backend")?),

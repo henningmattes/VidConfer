@@ -171,6 +171,7 @@ pub struct ReportMeta {
     pub label: String,
     pub path: String,
     pub naive_upload: bool,
+    pub gpu_upload: String,
     pub tiles: usize,
     pub shares: usize,
     pub fps: f64,
@@ -206,6 +207,7 @@ pub fn report_json(meta: &ReportMeta, stats: &FrameStats) -> String {
     let _ = writeln!(s, "  \"label\": \"{}\",", esc(&meta.label));
     let _ = writeln!(s, "  \"path\": \"{}\",", meta.path);
     let _ = writeln!(s, "  \"naive_upload\": {},", meta.naive_upload);
+    let _ = writeln!(s, "  \"gpu_upload\": \"{}\",", meta.gpu_upload);
     let _ = writeln!(s, "  \"tiles\": {},", meta.tiles);
     let _ = writeln!(s, "  \"shares\": {},", meta.shares);
     let _ = writeln!(s, "  \"source_fps\": {},", meta.fps);

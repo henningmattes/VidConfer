@@ -11,7 +11,8 @@
 #
 # Usage (Windows PowerShell 5.1, from native/gui-spike):
 #   powershell -ExecutionPolicy Bypass -File scripts\measure.ps1
-#   powershell -ExecutionPolicy Bypass -File scripts\measure.ps1 -Only gpu-100,cpu-100
+#   powershell -ExecutionPolicy Bypass -File scripts\measure.ps1 -Only "gpu-batch-100-dx12,cpu-100-dx12"
+# All Vulkan runs pass --backend vulkan explicitly (the prototype defaults to DX12 on Windows).
 
 param(
     [int]$Seconds = 60,
@@ -27,18 +28,35 @@ Set-Location $root
 New-Item -ItemType Directory -Force $OutDir, "$OutDir\raw" | Out-Null
 
 $runs = @(
-    @{ label = "gpu-100";        args = "--path gpu" },
-    @{ label = "cpu-100";        args = "--path cpu" },
-    @{ label = "gpu-150";        args = "--path gpu --scale 1.5" },
-    @{ label = "cpu-150";        args = "--path cpu --scale 1.5" },
-    @{ label = "off-100";        args = "--path off" },
-    @{ label = "gpu-100-dx12";   args = "--path gpu --backend dx12" },
-    @{ label = "cpu-100-naive";  args = "--path cpu --naive-upload" },
-    @{ label = "gpu-100-a11y";   args = "--path gpu --accesskit" },
-    @{ label = "gpu-100-rep";    args = "--path gpu" },
-    @{ label = "cpu-100-rep";    args = "--path cpu" }
+    # Series 1: path A vs. path B with one queue.write_texture per plane.
+    @{ label = "gpu-plane-100";       args = "--path gpu --per-plane-upload --backend vulkan" },
+    @{ label = "cpu-100";             args = "--path cpu --backend vulkan" },
+    @{ label = "gpu-plane-150";       args = "--path gpu --per-plane-upload --scale 1.5 --backend vulkan" },
+    @{ label = "cpu-150";             args = "--path cpu --scale 1.5 --backend vulkan" },
+    @{ label = "off-100";             args = "--path off --backend vulkan" },
+    @{ label = "gpu-plane-100-dx12";  args = "--path gpu --per-plane-upload --backend dx12" },
+    @{ label = "cpu-100-naive";       args = "--path cpu --naive-upload --backend vulkan" },
+    @{ label = "gpu-plane-100-a11y";  args = "--path gpu --per-plane-upload --accesskit --backend vulkan" },
+    @{ label = "gpu-plane-100-rep";   args = "--path gpu --per-plane-upload --backend vulkan" },
+    @{ label = "cpu-100-rep";         args = "--path cpu --backend vulkan" },
+    # Series 2: path B with the batched upload (default of the prototype), and both paths
+    # on Direct3D 12.
+    @{ label = "gpu-batch-100";       args = "--path gpu --backend vulkan" },
+    @{ label = "gpu-batch-150";       args = "--path gpu --scale 1.5 --backend vulkan" },
+    @{ label = "gpu-batch-100-dx12";  args = "--path gpu --backend dx12" },
+    @{ label = "gpu-batch-150-dx12";  args = "--path gpu --backend dx12 --scale 1.5" },
+    @{ label = "cpu-100-dx12";        args = "--path cpu --backend dx12" },
+    @{ label = "cpu-150-dx12";        args = "--path cpu --backend dx12 --scale 1.5" },
+    @{ label = "gpu-batch-100-dx12-30hz";    args = "--path gpu --backend dx12 --max-ui-fps 30" },
+    @{ label = "gpu-batch-100-dx12-2shares"; args = "--path gpu --backend dx12 --shares 2" },
+    @{ label = "gpu-plane-150-dx12";         args = "--path gpu --backend dx12 --per-plane-upload --scale 1.5" },
+    @{ label = "gpu-batch-100-dx12-rep";     args = "--path gpu --backend dx12" },
+    @{ label = "cpu-100-dx12-rep";           args = "--path cpu --backend dx12" }
 )
+# `powershell -File` passes "-Only a,b" as one string: split it.
+$Only = @($Only | ForEach-Object { $_ -split "," } | Where-Object { $_ })
 if ($Only.Count -gt 0) { $runs = $runs | Where-Object { $Only -contains $_.label } }
+if (@($runs).Count -eq 0) { throw "no runs selected" }
 
 function Measure-Counters([int]$ProcessId, [int]$Samples) {
     $own = "\GPU Engine(pid_$($ProcessId)_*)\Utilization Percentage"

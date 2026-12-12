@@ -1,0 +1,113 @@
+﻿{
+    "app":  {
+                "label":  "gpu-batch-100-dx12",
+                "path":  "gpu",
+                "naive_upload":  false,
+                "gpu_upload":  "gebÃ¼ndelt",
+                "tiles":  30,
+                "shares":  1,
+                "source_fps":  15,
+                "zoom":  1,
+                "pixels_per_point":  1,
+                "window_px":  [
+                                  1920,
+                                  1080
+                              ],
+                "adapter":  "NVIDIA GeForce RTX 3090 Ti",
+                "backend":  "Dx12",
+                "driver":  "32.0.16.1088",
+                "target_format":  "Bgra8Unorm",
+                "present":  "AutoVsync",
+                "logical_cpus":  24,
+                "accesskit_forced":  false,
+                "duration_s":  60.015,
+                "process_cpu_time_s":  8.062,
+                "process_cpu_pct_of_one_core":  13.4,
+                "process_cpu_pct_of_machine":  0.56,
+                "system_cpu_pct_all_processes":  9.1,
+                "working_set_mb":  {
+                                       "n":  59,
+                                       "mean":  196.592,
+                                       "p50":  196.604,
+                                       "p95":  196.608,
+                                       "p99":  196.608,
+                                       "max":  196.616
+                                   },
+                "private_mb":  {
+                                   "n":  59,
+                                   "mean":  367.163,
+                                   "p50":  367.170,
+                                   "p95":  367.211,
+                                   "p99":  367.211,
+                                   "max":  367.211
+                               },
+                "peak_working_set_mb":  196.6,
+                "ui_frames":  3601,
+                "ui_fps":  60.00,
+                "frame_cpu_ms":  {
+                                     "n":  3601,
+                                     "mean":  0.872,
+                                     "p50":  0.842,
+                                     "p95":  1.025,
+                                     "p99":  1.105,
+                                     "max":  1.608
+                                 },
+                "frame_interval_ms":  {
+                                          "n":  3601,
+                                          "mean":  16.666,
+                                          "p50":  16.663,
+                                          "p95":  16.770,
+                                          "p99":  16.832,
+                                          "max":  16.969
+                                      },
+                "ui_pass_ms":  {
+                                   "n":  3601,
+                                   "mean":  0.456,
+                                   "p50":  0.420,
+                                   "p95":  0.594,
+                                   "p99":  0.645,
+                                   "max":  1.191
+                               },
+                "upload_ms":  {
+                                  "n":  3601,
+                                  "mean":  0.330,
+                                  "p50":  0.296,
+                                  "p95":  0.460,
+                                  "p99":  0.494,
+                                  "max":  1.064
+                              },
+                "video_frames_displayed":  27907,
+                "video_frames_displayed_per_s":  465.0,
+                "upload_mb_per_s":  202.2,
+                "video_frames_produced":  27907,
+                "video_frames_overwritten":  0,
+                "video_frames_late":  0,
+                "synth_generate_ms_per_frame":  0.130,
+                "cpu_convert_ms_per_frame":  0.000,
+                "gpu_texture_allocations":  0
+            },
+    "counters":  {
+                     "samples":  57,
+                     "gpu_3d_process_pct":  {
+                                                "max":  29.63,
+                                                "mean":  29.04,
+                                                "p95":  29.23
+                                            },
+                     "gpu_copy_process_pct":  {
+                                                  "max":  0,
+                                                  "mean":  0,
+                                                  "p95":  0
+                                              },
+                     "gpu_3d_all_processes_pct":  {
+                                                      "max":  29.63,
+                                                      "mean":  29.04,
+                                                      "p95":  29.23
+                                                  },
+                     "gpu_dedicated_mem_process_mb":  {
+                                                          "max":  194.4,
+                                                          "mean":  194.4,
+                                                          "p95":  194.4
+                                                      },
+                     "process_cpu_pct_one_core_by_script":  13.4
+                 }
+}

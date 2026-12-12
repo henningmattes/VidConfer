@@ -145,7 +145,8 @@ impl SpikeApp {
         }
 
         let gpu = cc.wgpu_render_state.as_ref().map(|rs| {
-            let video = GpuVideo::new(&rs.device, rs.target_format);
+            let mut video = GpuVideo::new(&rs.device, rs.target_format);
+            video.batched = !cfg.per_plane_upload;
             rs.renderer.write().callback_resources.insert(video);
             let info = rs.adapter.get_info();
             GpuInfo {
@@ -335,6 +336,7 @@ impl SpikeApp {
                                 self.gpu_ready[i] = true;
                             }
                         }
+                        video.flush(&rs.device, &rs.queue);
                     }
                 }
             }
@@ -960,10 +962,9 @@ impl SpikeApp {
     }
 
     /// Gives keyboard focus back to the opener at the end of the *next* frame. Doing it
-    /// immediately does not stick: a second pass of the same frame replays the Escape key
-    /// (which clears focus in `Memory::begin_pass`), and in the next frame egui still uses the
-    /// modal layer of the previous frame, so `Context::create_widget` calls `ignore_focus` for
-    /// every widget behind it.
+    /// immediately does not stick: in the frame after the modal closed, egui still uses the
+    /// modal layer of the previous frame, so `Context::create_widget` calls `ignore_focus`
+    /// for every widget behind it and drops the requested focus.
     fn restore_focus(&mut self, ctx: &egui::Context) {
         if let Some(id) = self.return_focus.take() {
             self.focus_next_frame = Some((id, self.frame_no));
@@ -1220,6 +1221,7 @@ impl SpikeApp {
             label: b.cfg.label.clone(),
             path: self.path.key().to_owned(),
             naive_upload: self.cfg.naive_cpu_upload,
+            gpu_upload: if self.cfg.per_plane_upload { "write_texture je Ebene".into() } else { "gebündelt".into() },
             tiles: self.people.len(),
             shares: self.shares.iter().filter(|s| s.active).count(),
             fps: self.cfg.fps,

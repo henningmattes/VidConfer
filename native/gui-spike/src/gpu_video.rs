@@ -5,6 +5,7 @@
 //! into egui's render pass, including the rounded tile corners.
 
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use eframe::egui_wgpu::{CallbackResources, CallbackTrait};
 use eframe::egui_wgpu::wgpu;
@@ -105,6 +106,39 @@ pub struct GpuVideo {
     srgb_target: bool,
     /// Number of texture (re)allocations, to prove that steady state allocates nothing.
     pub texture_allocations: u64,
+    /// Batched upload: all planes of a UI frame go through one staging allocation.
+    pub batched: bool,
+    pending: Vec<(usize, Arc<YuvFrame>)>,
+    upload_buffer: Option<wgpu::Buffer>,
+}
+
+/// Where one plane lives in the batched upload buffer.
+struct Region {
+    stream: usize,
+    plane: usize,
+    offset: u64,
+    stride: u32,
+    row_bytes: u32,
+    texels: [u32; 2],
+}
+
+/// (bytes per row, rows, texels per row) of plane `p` of `f` (0 = Y, 1 = U or UV, 2 = V).
+fn plane_shape(f: &YuvFrame, p: usize) -> Option<(u32, u32, u32)> {
+    let (w, h) = (f.width, f.height);
+    match (f.format, p) {
+        (_, 0) => Some((w, h, w)),
+        (PixelFormat::I420, 1 | 2) => Some((w / 2, h / 2, w / 2)),
+        (PixelFormat::Nv12, 1) => Some((w, h / 2, w / 2)),
+        _ => None,
+    }
+}
+
+fn plane_data(f: &YuvFrame, p: usize) -> &[u8] {
+    match p {
+        0 => &f.y,
+        1 => &f.u,
+        _ => &f.v,
+    }
 }
 
 /// Per-draw parameters (one uniform slot each).
@@ -224,6 +258,9 @@ impl GpuVideo {
             streams: Vec::new(),
             srgb_target: target_format.is_srgb(),
             texture_allocations: 0,
+            batched: true,
+            pending: Vec::new(),
+            upload_buffer: None,
         }
     }
 
@@ -234,17 +271,28 @@ impl GpuVideo {
     /// Releases all per-stream textures (when switching to another rendering path).
     pub fn clear(&mut self) {
         self.streams.clear();
+        self.pending.clear();
     }
 
-    /// Uploads the planes of `frame` into the persistent textures of stream `index`.
-    /// Returns the number of bytes written.
+    /// Uploads the planes of `frame` into the persistent textures of stream `index`
+    /// (batched: queued until [`Self::flush`]). Returns the number of bytes.
     pub fn upload(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         index: usize,
-        frame: &YuvFrame,
+        frame: &Arc<YuvFrame>,
     ) -> usize {
+        if self.batched {
+            self.ensure_stream(device, index, frame);
+            self.pending.push((index, frame.clone()));
+            frame.byte_len()
+        } else {
+            self.upload_planes(device, queue, index, frame)
+        }
+    }
+
+    fn ensure_stream(&mut self, device: &wgpu::Device, index: usize, frame: &YuvFrame) {
         if self.streams.len() <= index {
             self.streams.resize_with(index + 1, || None);
         }
@@ -255,6 +303,89 @@ impl GpuVideo {
             self.streams[index] = Some(self.create_stream(device, frame));
             self.texture_allocations += 1;
         }
+    }
+
+    /// Batched upload of all queued frames: one `write_buffer_with` staging allocation
+    /// (rows padded to the 256-byte copy alignment), then one `copy_buffer_to_texture` per
+    /// plane in a single command buffer. `Queue::write_texture` instead allocates and maps a
+    /// staging buffer for every plane.
+    pub fn flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let mut regions = Vec::with_capacity(self.pending.len() * 3);
+        let mut total = 0u64;
+        for (k, (stream, f)) in self.pending.iter().enumerate() {
+            for p in 0..3 {
+                if let Some((row_bytes, rows, texels)) = plane_shape(f, p) {
+                    let stride = row_bytes.div_ceil(align) * align;
+                    regions.push((k, Region { stream: *stream, plane: p, offset: total, stride, row_bytes, texels: [texels, rows] }));
+                    total += u64::from(stride) * u64::from(rows);
+                }
+            }
+        }
+        let needs_new = self.upload_buffer.as_ref().is_none_or(|b| b.size() < total);
+        if needs_new {
+            self.upload_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("video_upload"),
+                size: total.next_power_of_two(),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+        }
+        let buffer = self.upload_buffer.as_ref().expect("upload buffer");
+        {
+            let Some(size) = NonZeroU64::new(total) else { return };
+            let Some(mut view) = queue.write_buffer_with(buffer, 0, size) else { return };
+            for (k, r) in &regions {
+                let data = plane_data(&self.pending[*k].1, r.plane);
+                let row = r.row_bytes as usize;
+                for (y, src) in data.chunks_exact(row).take(r.texels[1] as usize).enumerate() {
+                    let dst = r.offset as usize + y * r.stride as usize;
+                    view.slice(dst..dst + row).copy_from_slice(src);
+                }
+            }
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("video_upload") });
+        for (_, r) in &regions {
+            let Some(Some(s)) = self.streams.get(r.stream) else { continue };
+            let texture = match r.plane {
+                0 => &s.y,
+                1 => &s.u,
+                _ => s.v.as_ref().unwrap_or(&s.u),
+            };
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: r.offset,
+                        bytes_per_row: Some(r.stride),
+                        rows_per_image: Some(r.texels[1]),
+                    },
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d { width: r.texels[0], height: r.texels[1], depth_or_array_layers: 1 },
+            );
+        }
+        queue.submit([encoder.finish()]);
+        self.pending.clear();
+    }
+
+    /// Unbatched upload: one `queue.write_texture` per plane.
+    fn upload_planes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        index: usize,
+        frame: &YuvFrame,
+    ) -> usize {
+        self.ensure_stream(device, index, frame);
         let s = self.streams[index].as_ref().expect("stream textures");
         let (w, h) = (frame.width, frame.height);
         write_plane(queue, &s.y, &frame.y, w, h, 1);
