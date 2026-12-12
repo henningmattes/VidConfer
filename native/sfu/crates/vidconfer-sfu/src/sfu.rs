@@ -97,10 +97,21 @@ pub fn run(socket: UdpSocket, public: SocketAddr, rx: Receiver<Command>, shared:
             }
         }
 
-        let mut timeout = Instant::now() + Duration::from_millis(50);
+        // Drive only clients that need it: a due timer, or new input/output since the last
+        // poll ("dirty"). Polling every client after every datagram made the loop grow with
+        // clients x packets.
+        let now = Instant::now();
+        let mut timeout = now + Duration::from_millis(50);
         for client in clients.iter_mut() {
-            let t = poll_until_timeout(client, &mut queue, &socket, &shared, &mut counters);
-            timeout = timeout.min(t);
+            if now >= client.next_timeout {
+                client.handle_input(Input::Timeout(now));
+            }
+            if client.dirty {
+                client.dirty = false;
+                client.next_timeout =
+                    poll_until_timeout(client, &mut queue, &socket, &shared, &mut counters);
+            }
+            timeout = timeout.min(client.next_timeout);
         }
 
         if !queue.is_empty() {
@@ -130,10 +141,6 @@ pub fn run(socket: UdpSocket, public: SocketAddr, rx: Receiver<Command>, shared:
         }
 
         let now = Instant::now();
-        for client in clients.iter_mut() {
-            client.handle_input(Input::Timeout(now));
-        }
-
         if now >= next_stats {
             next_stats = now + Duration::from_secs(1);
             publish_stats(&clients, &counters, &shared);
@@ -253,6 +260,7 @@ fn handle_command(cmd: Command, clients: &mut Vec<Client>, counters: &mut Counte
         Command::Leave { id } => {
             if let Some(c) = clients.iter_mut().find(|c| c.id == id) {
                 c.rtc.disconnect();
+                c.dirty = true;
             }
         }
     }
@@ -434,6 +442,10 @@ struct Client {
     tracks_out: Vec<TrackOut>,
     /// Requested simulcast layer per publisher.
     layer_pref: HashMap<ClientId, Rid>,
+    /// Deadline str0m reported at the last poll.
+    next_timeout: Instant,
+    /// Input was handled or media written since the last poll: poll before sleeping.
+    dirty: bool,
 }
 
 /// Events propagated between clients.
@@ -462,6 +474,8 @@ impl Client {
             tracks_in: vec![],
             tracks_out: vec![],
             layer_pref: HashMap::new(),
+            next_timeout: Instant::now(),
+            dirty: true,
         }
     }
 
@@ -469,6 +483,7 @@ impl Client {
         if !self.rtc.is_alive() {
             return;
         }
+        self.dirty = true;
         if let Err(e) = self.rtc.handle_input(input) {
             warn!("client {} disconnected: {e:?}", self.id);
             self.rtc.disconnect();
@@ -602,6 +617,7 @@ impl Client {
             return false;
         }
         entry.last_keyframe_request.insert(rid, now);
+        self.dirty = true;
         true
     }
 
@@ -643,6 +659,7 @@ impl Client {
     }
 
     fn handle_track_open(&mut self, track_in: Weak<TrackIn>) {
+        self.dirty = true;
         let wanted = track_in.upgrade().and_then(|t| self.default_layer(&t));
         self.tracks_out.push(TrackOut {
             track_in,
@@ -720,6 +737,7 @@ impl Client {
 
         let writer = self.rtc.writer(mid)?;
         let pt = writer.match_params(data.params)?;
+        self.dirty = true;
         if let Err(e) = writer.write(pt, data.network_time, time, data.data.clone()) {
             warn!("client {} write failed: {e:?}", self.id);
             self.rtc.disconnect();
@@ -784,6 +802,7 @@ impl Client {
     }
 
     fn handle_answer(&mut self, answer: SdpAnswer) {
+        self.dirty = true;
         let Some(pending) = self.pending.take() else {
             warn!("client {} sent an unexpected answer", self.id);
             return;

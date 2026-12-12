@@ -96,7 +96,7 @@ export function parseHeader(buf, offset = 0) {
 
 /**
  * Imports the base key (the epoch key that the host will later wrap per participant with HPKE).
- * @param {Uint8Array} raw
+ * @param {Uint8Array<ArrayBuffer>} raw
  */
 export function importBaseKey(raw) {
   return subtle.importKey('raw', raw, 'HKDF', false, ['deriveBits']);
@@ -144,7 +144,7 @@ function nonce(salt, ctr) {
   return c;
 }
 
-/** @param {Uint8Array} a @param {Uint8Array} b */
+/** @param {Uint8Array<ArrayBuffer>} a @param {Uint8Array<ArrayBuffer>} b */
 function concat(a, b) {
   const out = new Uint8Array(a.length + b.length);
   out.set(a, 0);
@@ -156,7 +156,7 @@ function concat(a, b) {
  * Encrypts one frame. Returns metadata || header || ciphertext || tag.
  * (KID, CTR) must never repeat for the same base key.
  * @param {{ kid: bigint, key: CryptoKey, salt: Uint8Array }} ks
- * @param {bigint} ctr @param {Uint8Array} metadata @param {Uint8Array} plaintext
+ * @param {bigint} ctr @param {Uint8Array<ArrayBuffer>} metadata @param {Uint8Array<ArrayBuffer>} plaintext
  */
 export async function encrypt(ks, ctr, metadata, plaintext) {
   const header = encodeHeader(ks.kid, ctr);
@@ -178,7 +178,7 @@ export async function encrypt(ks, ctr, metadata, plaintext) {
  * Decrypts one frame whose first `metaLen` bytes are cleartext metadata.
  * Returns metadata || plaintext. Throws if the tag does not verify.
  * @param {(kid: bigint) => Promise<{ kid: bigint, key: CryptoKey, salt: Uint8Array }>} keyFor
- * @param {Uint8Array} frame @param {number} metaLen
+ * @param {Uint8Array<ArrayBuffer>} frame @param {number} metaLen
  * @returns {Promise<{ data: Uint8Array, kid: bigint, ctr: bigint }>}
  */
 export async function decrypt(keyFor, frame, metaLen) {

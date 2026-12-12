@@ -11,9 +11,11 @@
 const qs = new URLSearchParams(location.search);
 const frag = new URLSearchParams(location.hash.slice(1));
 const room = qs.get('room') || 'demo';
-const name = qs.get('name') || 'gast';
+const displayName = qs.get('name') || 'gast';
 const mode = qs.get('e2ee') === '0' ? 'plain' : 'sframe';
 const debug = qs.get('debug') === '1';
+/** mic=0: publish camera only (participant with microphone off sends no audio stream). */
+const withMic = qs.get('mic') !== '0';
 const keyHex = frag.get('key') || '';
 const kid = BigInt(qs.get('kid') || String(8 + (crypto.getRandomValues(new Uint32Array(1))[0] >>> 8)));
 
@@ -29,7 +31,7 @@ const state = {
   status: 'init',
   /** @type {number | null} */ id: null,
   room,
-  name,
+  name: displayName,
   mode,
   kid: kid.toString(),
   /** @type {string[]} */ errors: [],
@@ -71,7 +73,7 @@ worker.postMessage({ type: 'init', keyHex: mode === 'sframe' ? keyHex : '', kid:
 let rpcId = 0;
 /** @type {Map<number, (v: any) => void>} */
 const pending = new Map();
-worker.onmessage = (e) => {
+worker.onmessage = (/** @type {MessageEvent} */ e) => {
   const resolve = pending.get(e.data.id);
   if (resolve) {
     pending.delete(e.data.id);
@@ -163,7 +165,7 @@ function requestLayer(publisher, rid) {
 
 const pc = new RTCPeerConnection({ bundlePolicy: 'max-bundle', rtcpMuxPolicy: 'require' });
 
-pc.ontrack = (ev) => {
+pc.ontrack = (/** @type {RTCTrackEvent} */ ev) => {
   const stream = ev.streams[0];
   const publisher = stream ? stream.id.replace(/^p/, '') : 'unknown';
   if (ev.transceiver.mid) state.midToPublisher.set(ev.transceiver.mid, publisher);
@@ -199,16 +201,19 @@ async function onSignal(msg) {
     case 'offer': {
       state.renegotiations++;
       await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
-      // Remote transceivers whose m-line was stopped by the SFU (publisher left).
-      for (const t of pc.getTransceivers()) {
-        if (t.currentDirection === 'inactive' || t.stopped) {
-          const p = t.mid ? state.midToPublisher.get(t.mid) : undefined;
-          if (p) removeRemote(p);
-        }
-      }
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       send({ type: 'answer', sdp: answer.sdp });
+      // The SFU deactivates the m-lines of a publisher who left: drop that tile.
+      /** @type {Map<string, boolean>} publisher -> any m-line still receiving */
+      const active = new Map();
+      for (const t of pc.getTransceivers()) {
+        const p = t.mid ? state.midToPublisher.get(t.mid) : undefined;
+        if (!p) continue;
+        const receiving = t.currentDirection === 'recvonly' || t.currentDirection === 'sendrecv';
+        active.set(p, (active.get(p) ?? false) || receiving);
+      }
+      for (const [p, receiving] of active) if (!receiving) removeRemote(p);
       break;
     }
     case 'layer': {
@@ -228,7 +233,7 @@ async function onSignal(msg) {
 async function start() {
   setStatus('media');
   const local = await navigator.mediaDevices.getUserMedia({
-    audio: true,
+    audio: withMic,
     video: { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 30 } },
   });
   const [audioTrack] = local.getAudioTracks();
@@ -242,11 +247,11 @@ async function start() {
   pv.srcObject = new MediaStream([videoTrack]);
   const pl = document.createElement('div');
   pl.className = 'meta';
-  pl.textContent = `Ich (${name})`;
+  pl.textContent = `Ich (${displayName})`;
   preview.append(pv, pl);
   $('grid').append(preview);
 
-  const audioTx = pc.addTransceiver(audioTrack, { direction: 'sendonly', streams: [local] });
+  const audioTx = audioTrack ? pc.addTransceiver(audioTrack, { direction: 'sendonly', streams: [local] }) : null;
   const videoTx = pc.addTransceiver(videoTrack, {
     direction: 'sendonly',
     streams: [local],
@@ -262,10 +267,10 @@ async function start() {
     videoTx.setCodecPreferences(vp8);
   }
   if (mode === 'sframe') {
-    setTransform(audioTx.sender, { op: 'encrypt', kind: 'audio' });
+    if (audioTx) setTransform(audioTx.sender, { op: 'encrypt', kind: 'audio' });
     setTransform(videoTx.sender, { op: 'encrypt', kind: 'video' });
   } else if (debug) {
-    setTransform(audioTx.sender, { op: 'plain-send', kind: 'audio' });
+    if (audioTx) setTransform(audioTx.sender, { op: 'plain-send', kind: 'audio' });
     setTransform(videoTx.sender, { op: 'plain-send', kind: 'video' });
   }
 
@@ -284,7 +289,7 @@ async function start() {
   });
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
-  send({ type: 'join', room, name, offer: { type: 'offer', sdp: offer.sdp } });
+  send({ type: 'join', room, name: displayName, offer: { type: 'offer', sdp: offer.sdp } });
   setStatus('connecting');
 }
 

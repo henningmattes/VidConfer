@@ -26,6 +26,7 @@ export interface JoinOptions {
   key?: string;
   e2ee?: boolean;
   debug?: boolean;
+  mic?: boolean;
 }
 
 export async function join(browser: Browser, opts: JoinOptions): Promise<Participant> {
@@ -38,6 +39,7 @@ export async function join(browser: Browser, opts: JoinOptions): Promise<Partici
   const q = new URLSearchParams({ room: opts.room, name: opts.name });
   if (opts.e2ee === false) q.set('e2ee', '0');
   if (opts.debug !== false) q.set('debug', '1');
+  if (opts.mic === false) q.set('mic', '0');
   // The key goes into the fragment: browsers never send it to the server.
   await page.goto(`/?${q}#key=${opts.key ?? TEST_KEY}`);
   await expect

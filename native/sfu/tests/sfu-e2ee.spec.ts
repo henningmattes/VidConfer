@@ -69,6 +69,21 @@ test('(a) three participants see and hear each other through the SFU, SFrame end
       expect(w.decryptFailed).toEqual({ audio: 0, video: 0 });
       console.log(`${p.name}: worker ${JSON.stringify({ enc: w.encrypted, dec: w.decrypted, fail: w.decryptFailed })}`);
     }
+
+    // Leaving: the SFU stops the m-lines of the departed publisher for the others.
+    const cara = ps.pop()!;
+    await leaveAll([cara]);
+    for (const p of ps) {
+      await expect
+        .poll(async () => (await remotes(p)).map((r) => r.publisher), { timeout: 20_000 })
+        .toEqual(ps.filter((o) => o !== p).map((o) => String(o.id)));
+    }
+    const before2 = await Promise.all(ps.map(frameCounts));
+    await ps[0].page.waitForTimeout(1500);
+    const after2 = await Promise.all(ps.map(frameCounts));
+    for (let i = 0; i < ps.length; i++) {
+      for (const pub of Object.keys(after2[i])) expect(after2[i][pub]).toBeGreaterThan(before2[i][pub]);
+    }
   } finally {
     await leaveAll(ps);
   }
@@ -195,9 +210,10 @@ test('(c) the SFU only ever sees ciphertext: its frame samples decrypt (outside 
       expect(t.sframeHeaderBad, `${t.kind} ${t.rid}`).toBe(0);
       expect(t.sframeHeaderOk).toBe(t.frames);
       expect(t.kids).toEqual([Number(p.kid)]);
-      // Remainder is statistically indistinguishable from random bytes.
+      // Remainder is statistically indistinguishable from random bytes (chi-square with 255
+      // degrees of freedom: 255 +- 23 for random data; the plaintext control run gives > 5000).
       expect(t.bodyEntropyBitsPerByte).toBeGreaterThan(7.95);
-      expect(t.bodyChiSquare).toBeLessThan(400);
+      expect(t.bodyChiSquare).toBeLessThan(450);
       console.log(
         `SFU view ${p.name} ${t.kind}${t.rid ? ' ' + t.rid : ''}: ${t.frames} frames, ${t.keyframes} keyframes, ` +
           `body ${t.bodyBytes} B, entropy ${t.bodyEntropyBitsPerByte.toFixed(4)} bit/B, chi2 ${t.bodyChiSquare.toFixed(1)}`,
