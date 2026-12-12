@@ -80,6 +80,19 @@ Vite erstellt statische App-Dateien und den Worker. Modell und WASM liegen im Re
 
 Der Node-Dienst hält aktive Sockets im Speicher und speichert Raumdaten in SQLite. Ein Serverneustart erfordert neue Signalisierung, aber keine zentrale Medienwiederherstellung. Der Gastgeber muss zur erneuten Autorisierung verfügbar sein. Caddy terminiert HTTPS; coturn läuft standardmäßig ausschließlich als STUN-Helfer. Optional (`TURN_SECRET`/`TURN_URLS`) gibt der Server authentifizierten Raummitgliedern in `hello` zeitlich begrenzte TURN-REST-Zugangsdaten für einen eigenen coturn-Relay; andere TURN-Angaben werden in Server und Browser abgewiesen.
 
+## Nativer Windows-Client
+
+`native/client` ist ein eigener Cargo-Workspace (Rust) und tritt Räumen als Gast bei, mit demselben Protokoll wie der Browser; Server und Browser bleiben unverändert. Einzelheiten, Bauen und Grenzen: [`native/client/README.md`](../native/client/README.md).
+
+| Ort                               | Verantwortung                                                                                                                                                   |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/vidconfer-protocol`       | Rust-Portierung von `packages/protocol` (Einladungen, JOSE-Nachweise, Zulassungen, signierte Signale, Besitznachweis, Chat-Regeln, Löschungen, Stummschaltbitten) |
+| `crates/vidconfer-core`           | Gastseite von `conference.ts`/`mesh.ts` auf libwebrtc (LiveKit-Bindings), Kamera über Media Foundation, Mikrofon/Lautsprecher über libwebrtcs Audio-Geräte-Modul  |
+| `crates/vidconfer-app`            | egui-Oberfläche `vidconfer.exe`, Videodarstellung über wgpu/Direct3D 12 (YUV im Shader), Einstellungen                                                           |
+| `interop/`                        | Gegenprüfung TypeScript ⇄ Rust, Interop-Läufe mit dem Browser als Gastgeber, Oberflächenprüfung mit Bildschirmfotos                                             |
+
+Ein Task besitzt den gesamten Sitzungszustand; WebRTC-Rückrufe reichen nur Ereignisse weiter, sodass Signale wie in den Warteschlangen von `mesh.ts` in Eingangsreihenfolge geprüft werden. Die Oberfläche liest einen gemeinsamen Anzeigezustand und je Videostrom ein Ein-Platz-Postfach („neuestes Bild gewinnt“). Medien sind wie im Browser-P2P-Modus Ende-zu-Ende per DTLS-SRTP geschützt; die Fingerprints stehen in signierter SDP. SFrame wird im P2P-Modus nicht verwendet. Die Kamerakette hat eine Bearbeitungsstufe vor WebRTC und Vorschau, in die eine spätere Hintergrundersetzung eingesetzt wird; in diesem Stand sendet sie das Kamerabild unbearbeitet und sagt das in der Oberfläche.
+
 ## Wer Räume anlegen darf
 
 `ORGANIZER_AUTH` steuert, ob die App selbst prüft, wer `POST /api/rooms` aufrufen darf. In der Voreinstellung (`off`) tut sie das nicht: Sie registriert keine Konto-Routen, öffnet keine Kontodatenbank, und `/api/config` bleibt unverändert; ein vorgeschalteter Proxy entscheidet (nginx-Variante: Basic Auth über `vidconfer-zugang`). Mit `app` registriert `buildServer` die Routen aus `organizers.ts`, liefert `/anmelden`, `/einrichten` und `/verwaltung` als App-Seiten aus und meldet `organizerAuth: true` in `/api/config`. Die Startseite fragt dann den Anmeldestatus ab und schickt `X-CSRF-Token` beim Anlegen mit; Einladungslinks unter `/room/…` fragen nichts davon ab.

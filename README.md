@@ -90,6 +90,10 @@ Beim Entfernen wird die Einladung erneuert. **Danach ist nur der aktuelle Gastge
 - PWA-Manifest, Icons, Service Worker und versionierter lokaler Cache; kein automatischer Clientwechsel während einer laufenden Konferenz.
 - SQLite-Raumablage, selbst gehostetes STUN, Docker-Compose-/HTTPS-Konfiguration, Lizenzinventar, automatisierte Prüfungen und Release-Paketierung.
 
+## Windows-App (Vorabversion)
+
+Unter `native/client` liegt **VidConfer für Windows**: ein nativer Client in Rust (egui, libwebrtc) mit Installationsprogramm, der Konferenzen über den Teilnehmerlink als Gast beitritt, Kamera und Mikrofon sendet, alle Teilnehmer zeigt und hört und den Chat beherrscht. Warteraum, Zertifikatserneuerung, Wiederverbindung, TURN aus `hello`, Stummschaltbitten und Linkerneuerung folgen dem Browser. **In dieser Version ersetzt die App den Hintergrund noch nicht**; Whiteboard, Bildschirmfreigabe und Gastgeberfunktionen fehlen. Bauen, Installer und Grenzen: [`native/client/README.md`](native/client/README.md).
+
 ## Auf dem eigenen Server betreiben
 
 Die vorbereitete Compose-Konfiguration umfasst Anwendung, Caddy für HTTPS und coturn ausschließlich als STUN-Helfer. Die Container-Images sind mit Digest fixiert. Der Server führt keine Personenfreistellung aus und verteilt keine Audio-, Video- oder Bildschirmdaten.
