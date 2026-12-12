@@ -122,7 +122,7 @@ pub struct Outcome {
     pub peers: Vec<Value>,
     pub stats: Value,
     pub errors: Vec<String>,
-    pub call_started: Option<Instant>,
+    pub call_started: Option<crate::metrics::Sample>,
 }
 
 pub struct Session {
@@ -292,7 +292,7 @@ impl Session {
         let deadline = tokio::time::sleep(self.cfg.timeout);
         tokio::pin!(deadline);
         let mut call_deadline: Option<Instant> = None;
-        let mut call_started: Option<Instant> = None;
+        let mut call_started: Option<crate::metrics::Sample> = None;
         let mut admission_timer = tokio::time::interval(Duration::from_secs(5));
         let mut renewal_timer = tokio::time::interval(Duration::from_secs(90));
         let mut progress_timer = tokio::time::interval(Duration::from_secs(2));
@@ -360,7 +360,7 @@ impl Session {
                     self.progress().await;
                     if call_deadline.is_none() && self.timeline.first_remote_video_ms.is_some() {
                         let start = Instant::now();
-                        call_started = Some(start);
+                        call_started = Some(crate::metrics::sample());
                         call_deadline = Some(start + self.cfg.duration);
                         log!(self, "remote video is flowing; staying {}s in the call", self.cfg.duration.as_secs());
                     }
@@ -565,7 +565,7 @@ impl Session {
             || !admission.key.same_key(&me.public_key)
             || admission.role != Role::Guest
         {
-            return Err("Der Zugangsschlüssel passt nicht zu diesem Gerät.".into());
+            return Err("Der ZugangsschlÃ¼ssel passt nicht zu diesem GerÃ¤t.".into());
         }
         self.apply_state(&admission.state)?;
         if self.stop.is_some() {
@@ -605,7 +605,7 @@ impl Session {
                     || state.locked != current.locked
                     || state.ended != current.ended))
         {
-            return Err("Widersprüchlicher Konferenzzustand.".into());
+            return Err("WidersprÃ¼chlicher Konferenzzustand.".into());
         }
         Ok(true)
     }

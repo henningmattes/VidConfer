@@ -9,6 +9,7 @@
 //! (`--invite-stdin`), in a file (`--invite-file`) or, for quick manual tests only, as the
 //! last argument. It is never logged.
 
+mod compat_tests;
 mod media;
 mod metrics;
 mod session;
@@ -183,9 +184,12 @@ async fn main() -> ExitCode {
         .filter(|r| r.kind != "audio")
         .map(|r| r.frames.load(Ordering::Relaxed))
         .sum();
+    // From the first decoded remote video frame (checked every 2 s) until the end.
     let call_cpu = outcome.call_started.map(|start| {
-        let wall = end.at.duration_since(start).as_secs_f64();
-        json!({ "seconds": wall })
+        json!({
+            "seconds": end.at.duration_since(start.at).as_secs_f64(),
+            "cpuPercentOfOneCore": metrics::percent_of_core(start, end),
+        })
     });
     let report = json!({
         "ok": video_frames >= args.min_frames,
