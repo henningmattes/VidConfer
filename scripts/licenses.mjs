@@ -24,7 +24,8 @@ for (const [path, item] of Object.entries(lock.packages)) {
       licenseFiles.push({
         name: basename(name),
         sha256: createHash('sha256').update(bytes).digest('hex'),
-        text: bytes.toString('utf8'),
+        // Some packages ship CRLF license files; normalise so the generated files are LF only.
+        text: bytes.toString('utf8').replace(/\r\n?/g, '\n'),
       });
     } catch {
       /* Ignore directories, never execute package code. */
