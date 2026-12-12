@@ -1,0 +1,16 @@
+# The prebuilt libwebrtc for Windows is compiled with the static CRT (/MT), so every
+# crate in this workspace (and the C++ glue built by webrtc-sys) must use it as well.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+# Prebuilt libwebrtc fetched and SHA-256-verified by scripts/fetch-libwebrtc.mjs.
+# webrtc-sys would otherwise download it itself without any checksum.
+LK_CUSTOM_WEBRTC = { value = "target/webrtc/win-x64-release", relative = true }
+# webrtc.ninja passes -DNTDDI_VERSION=NTDDI_WIN11_GE, a constant that only Windows SDK
+# 10.0.26100+ defines. With the installed SDK 10.0.22621 the macro is undefined, NTDDI_VERSION
+# becomes 0 and winbase.h fails (FILE_INFO_BY_HANDLE_CLASS). Map it to the newest value SDK
+# 22621 knows (NTDDI_WIN10_NI). With SDK 26100 the header's own definition takes precedence.
+# /permissive: MSVC 14.39 (VS 17.9) rejects the cxx-generated candidate.rs.cc in strict mode
+# ("C2039: 'value' is not a member of 'global namespace'" at rust::is_destructible<T>::value).
+CXXFLAGS_x86_64_pc_windows_msvc = "/DNTDDI_WIN11_GE=0x0A00000C /permissive"

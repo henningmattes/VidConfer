@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/vidconfer-protocol", "crates/vidconfer-p2p-probe"]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+debug = "line-tables-only"

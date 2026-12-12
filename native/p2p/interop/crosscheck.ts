@@ -1,0 +1,330 @@
+// Cross-checks the Rust port (crates/vidconfer-protocol) against packages/protocol.
+//
+// Run from the repository root (needs the root node_modules for jose and tsx):
+//   node --import tsx native/p2p/interop/crosscheck.ts
+//
+// 1. TypeScript creates a room invitation, identities and valid as well as manipulated
+//    tokens; the Rust example `crosscheck` must accept exactly the valid ones.
+// 2. Rust creates an identity, an invitation proof, a host-issued admission, signals, a
+//    renewal proof and admin commands; TypeScript must accept all of them.
+import { spawnSync } from 'node:child_process';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import assert from 'node:assert/strict';
+import { SignJWT, importJWK, base64url } from 'jose';
+import {
+  cleanName,
+  type Invite,
+  type RoomState,
+  type Signal,
+  type AdminCommand,
+} from '../../../packages/protocol/index.ts';
+import {
+  createHostKeys,
+  createIdentity,
+  invitationProof,
+  inviteUrl,
+  issueAdmission,
+  parseInvite,
+  randomSecret,
+  secretHash,
+  signAdmin,
+  signRenewal,
+  signSignal,
+  verifyAdmin,
+  verifyAdmission,
+  verifyInvitationProof,
+  verifyRenewal,
+  verifySignal,
+} from '../../../packages/protocol/crypto.ts';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const workspace = resolve(here, '..');
+const origin = 'http://localhost:4411';
+// P-256 group order; ECDSA signatures with s > n/2 are "high-S" (WebCrypto does not normalize).
+const ORDER = BigInt('0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551');
+
+function highS(token: string): boolean {
+  const signature = base64url.decode(token.split('.')[2]);
+  const s = BigInt('0x' + Buffer.from(signature.slice(32)).toString('hex'));
+  return s > ORDER / 2n;
+}
+
+function rust(request: object): any {
+  const result = spawnSync(
+    'cargo',
+    ['run', '-q', '-p', 'vidconfer-protocol', '--example', 'crosscheck'],
+    { cwd: workspace, input: JSON.stringify(request), encoding: 'utf8', shell: false },
+  );
+  if (result.status !== 0) throw new Error(`Rust crosscheck failed: ${result.stderr}`);
+  return JSON.parse(result.stdout);
+}
+
+const state: RoomState = { version: 0, locked: false, ended: false, revoked: [] };
+const host = await createHostKeys();
+const invite: Invite = {
+  roomId: crypto.randomUUID(),
+  secret: randomSecret(),
+  accessToken: randomSecret(),
+  hostPublic: host.publicKey,
+  hostPrivate: host.privateKey,
+  hostToken: randomSecret(),
+};
+const hostLink = inviteUrl(invite, origin, true);
+const guestLink = inviteUrl(invite, origin);
+const alice = await createIdentity('Alice');
+const bob = await createIdentity('Bob');
+const aliceRequest = await verifyInvitationProof(await invitationProof(invite, alice), invite);
+const certificate = await issueAdmission(invite, aliceRequest, 'guest', state, Date.now() + 60_000);
+const admission = await verifyAdmission(certificate, invite.hostPublic, invite.roomId);
+const time = Math.floor(Date.now() / 1000);
+const hostKey = await importJWK(invite.hostPrivate!, 'ES256');
+const expired = await new SignJWT({ ...admission })
+  .setProtectedHeader({ alg: 'ES256', typ: 'VC-ADMISSION' })
+  .setIssuedAt(time - 200)
+  .setNotBefore(time - 200)
+  .setExpirationTime(time - 100)
+  .sign(hostKey);
+const future = await new SignJWT({ ...admission })
+  .setProtectedHeader({ alg: 'ES256', typ: 'VC-ADMISSION' })
+  .setIssuedAt(time + 120)
+  .setNotBefore(time + 120)
+  .setExpirationTime(time + 240)
+  .sign(hostKey);
+const forged = await new SignJWT({ ...admission, role: 'host' })
+  .setProtectedHeader({ alg: 'HS256', typ: 'VC-ADMISSION' })
+  .sign(base64url.decode(invite.secret));
+const otherHost = await createHostKeys();
+const fromOtherHost = await issueAdmission(
+  { ...invite, hostPublic: otherHost.publicKey, hostPrivate: otherHost.privateKey },
+  aliceRequest,
+  'guest',
+  state,
+  Date.now() + 60_000,
+);
+const unicodeName = await issueAdmission(
+  invite,
+  { ...aliceRequest, name: cleanName('  Zoë 😀 Müller-Lüdenscheidt\u0007 ') },
+  'guest',
+  state,
+  Date.now() + 60_000,
+);
+const scriptName = await issueAdmission(
+  invite,
+  { ...aliceRequest, name: '<script>alert(1)</script>' },
+  'guest',
+  state,
+  Date.now() + 60_000,
+);
+const tamper = (token: string, edit: (payload: any) => void) => {
+  const parts = token.split('.');
+  const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
+  edit(payload);
+  parts[1] = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  return parts.join('.');
+};
+
+const base = {
+  room: invite.roomId,
+  from: alice.id,
+  to: bob.id,
+  fromSession: alice.session,
+  toSession: bob.session,
+};
+const goodSignals: Signal[] = [];
+for (let sequence = 1; sequence <= 32; sequence++) {
+  if (sequence % 3 === 1) goodSignals.push({ ...base, sequence, hello: true });
+  else if (sequence % 3 === 2)
+    goodSignals.push({
+      ...base,
+      sequence,
+      description: {
+        type: sequence % 2 ? 'offer' : 'answer',
+        sdp: 'v=0\r\no=- 46 2 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 AB:CD:EF:01\r\n',
+      },
+      streams: [{ id: 'cam-1', kind: 'camera', label: 'Kamera', muted: sequence % 4 === 0 }],
+    });
+  else
+    goodSignals.push({
+      ...base,
+      sequence,
+      candidate: {
+        candidate: 'candidate:842163049 1 udp 1677729535 192.0.2.7 46154 typ srflx ufrag Xy1z',
+        sdpMid: '0',
+        sdpMLineIndex: 0,
+        usernameFragment: 'Xy1z',
+      },
+    });
+}
+const goodTokens = await Promise.all(goodSignals.map((s) => signSignal(alice, s)));
+const recipient = { id: bob.id, session: bob.session };
+const signalCase = (name: string, token: string, expect: boolean) => ({
+  name,
+  kind: 'signal',
+  token,
+  certificate,
+  recipient,
+  expect,
+});
+const lock: AdminCommand = { ...state, version: 1, room: invite.roomId, action: 'lock', locked: true };
+const remove: AdminCommand = {
+  ...state,
+  version: 2,
+  revoked: [bob.id],
+  room: invite.roomId,
+  action: 'remove',
+  target: bob.id,
+  accessToken: randomSecret(),
+  secretHash: await secretHash(randomSecret()),
+};
+const cases = [
+  { name: 'proof ok', kind: 'invitationProof', token: await invitationProof(invite, alice), expect: true },
+  {
+    name: 'proof rotated secret',
+    kind: 'invitationProof',
+    token: await invitationProof({ ...invite, secret: randomSecret() }, alice),
+    expect: false,
+  },
+  {
+    name: 'proof other room',
+    kind: 'invitationProof',
+    token: await invitationProof({ ...invite, roomId: crypto.randomUUID() }, alice),
+    expect: false,
+  },
+  { name: 'admission ok', kind: 'admission', token: certificate, expect: true },
+  { name: 'admission unicode name', kind: 'admission', token: unicodeName, expect: true },
+  { name: 'admission script name', kind: 'admission', token: scriptName, expect: true },
+  { name: 'admission other host', kind: 'admission', token: fromOtherHost, expect: false },
+  { name: 'admission HS256 forgery', kind: 'admission', token: forged, expect: false },
+  { name: 'admission expired', kind: 'admission', token: expired, expect: false },
+  { name: 'admission expired is renewable', kind: 'renewableAdmission', token: expired, expect: true },
+  { name: 'admission not yet valid', kind: 'admission', token: future, expect: false },
+  {
+    name: 'admission bad signature',
+    kind: 'admission',
+    token: certificate.slice(0, -2) + (certificate.endsWith('AA') ? 'BB' : 'AA'),
+    expect: false,
+  },
+  {
+    name: 'admission payload changed',
+    kind: 'admission',
+    token: tamper(certificate, (p) => (p.role = 'host')),
+    expect: false,
+  },
+  ...goodTokens.map((t, i) => signalCase(`signal ${i + 1}`, t, true)),
+  signalCase('signal signed by bob', await signSignal(bob, goodSignals[1]), false),
+  signalCase('signal wrong recipient', await signSignal(alice, { ...goodSignals[1], to: crypto.randomUUID() }), false),
+  signalCase('signal wrong session', await signSignal(alice, { ...goodSignals[1], fromSession: crypto.randomUUID() }), false),
+  signalCase('signal wrong room', await signSignal(alice, { ...goodSignals[1], room: crypto.randomUUID() }), false),
+  signalCase(
+    'signal sdp changed',
+    tamper(goodTokens[1], (p) => (p.description.sdp = p.description.sdp.replace('AB:CD', '12:34'))),
+    false,
+  ),
+  signalCase(
+    'signal without fingerprint',
+    await signSignal(alice, { ...goodSignals[1], description: { type: 'offer', sdp: 'v=0\r\n' } }),
+    false,
+  ),
+  signalCase('signal hello and description', await signSignal(alice, { ...goodSignals[1], hello: true }), false),
+  signalCase('signal sequence 0', await signSignal(alice, { ...goodSignals[0], sequence: 0 }), false),
+  signalCase(
+    'signal seven streams',
+    await signSignal(alice, {
+      ...goodSignals[1],
+      streams: Array.from({ length: 7 }, (_, i) => ({ id: `s${i}`, kind: 'camera' as const, label: 'x', muted: false })),
+    }),
+    false,
+  ),
+  signalCase(
+    'signal candidate changed',
+    tamper(goodTokens[2], (p) => (p.candidate.candidate += ' tampered')),
+    false,
+  ),
+  { name: 'renewal ok (expired certificate)', kind: 'renewal', token: await signRenewal(alice, invite.roomId), certificate: expired, expect: true },
+  { name: 'renewal by bob', kind: 'renewal', token: await signRenewal(bob, invite.roomId), certificate: expired, expect: false },
+  { name: 'admin lock', kind: 'admin', token: await signAdmin(invite, lock), expect: true },
+  { name: 'admin remove', kind: 'admin', token: await signAdmin(invite, remove), expect: true },
+  { name: 'admin other room', kind: 'admin', token: await signAdmin(invite, { ...lock, room: crypto.randomUUID() }), expect: false },
+  { name: 'certificate is no admin command', kind: 'admin', token: certificate, expect: false },
+];
+const names = ['  Anna ', '\u0000', 'Zoë 😀', 'x'.repeat(80), '﻿BOM　', 'a\u0085'];
+
+// Direction 1: TypeScript tokens, verified by Rust.
+const verified = rust({ command: 'verify', hostLink, guestLink, cases, names });
+let checked = 0;
+for (const [i, c] of cases.entries()) {
+  const r = verified.results[i];
+  assert.equal(r.name, c.name);
+  assert.equal(r.ok, c.expect, `${c.name}: Rust ${r.ok ? 'accepted' : `rejected (${r.error})`}`);
+  checked++;
+}
+for (const [i, s] of goodSignals.entries()) {
+  const r = verified.results[cases.findIndex((c) => c.name === `signal ${i + 1}`)];
+  assert.deepEqual(r.value.signal, JSON.parse(JSON.stringify(s)), `signal ${i + 1} content`);
+}
+const unicode = verified.results[cases.findIndex((c) => c.name === 'admission unicode name')];
+assert.equal(unicode.value.name, cleanName('  Zoë 😀 Müller-Lüdenscheidt\u0007 '));
+assert.deepEqual(verified.hostInvite, JSON.parse(JSON.stringify(parseInvite(hostLink))));
+assert.deepEqual(
+  verified.guestInvite,
+  JSON.parse(JSON.stringify({ ...parseInvite(guestLink), hostToken: null, hostPrivate: null })),
+);
+assert.deepEqual(verified.cleanNames, names.map((n) => cleanName(n)));
+const tsHighS = goodTokens.filter(highS).length;
+
+// Direction 2: Rust tokens, verified by TypeScript.
+const produced = rust({
+  command: 'produce',
+  hostLink,
+  origin,
+  name: '  Rust Probe\u0007 ',
+  recipient: { id: alice.id, session: alice.session },
+  roomExpiresAt: Date.now() + 120_000,
+  signals: 32,
+});
+const request = await verifyInvitationProof(produced.proof, invite);
+assert.equal(request.peer, produced.identity.id);
+assert.equal(request.session, produced.identity.session);
+assert.equal(request.name, cleanName('  Rust Probe\u0007 '));
+assert.deepEqual(request.key, produced.identity.publicKey);
+const rustAdmission = await verifyAdmission(produced.certificate, invite.hostPublic, invite.roomId);
+assert.equal(rustAdmission.peer, produced.identity.id);
+assert.ok(rustAdmission.exp - rustAdmission.iat <= 120);
+// TypeScript also issues a certificate from the Rust proof; both must authenticate signals.
+const tsIssued = await verifyAdmission(
+  await issueAdmission(invite, request, 'guest', state, Date.now() + 60_000),
+  invite.hostPublic,
+  invite.roomId,
+);
+for (const { signal, token } of produced.signals) {
+  for (const sender of [rustAdmission, tsIssued]) {
+    const result = await verifySignal(token, sender, alice, invite.roomId);
+    const { iss, aud, iat, nbf, exp, jti, ...content } = result as any;
+    void [iss, aud, iat, nbf, exp, jti];
+    assert.deepEqual(content, signal);
+  }
+  await assert.rejects(verifySignal(token, rustAdmission, bob, invite.roomId));
+  checked++;
+}
+await verifyRenewal(produced.renewal, rustAdmission);
+for (const { command, token } of produced.admin) {
+  const result = await verifyAdmin(token, invite.hostPublic, invite.roomId);
+  for (const key of Object.keys(command)) assert.deepEqual((result as any)[key], command[key], key);
+  checked++;
+}
+assert.equal(await secretHash(produced.secretHash.input), produced.secretHash.hash);
+assert.equal(produced.hostLink, hostLink, 'Rust inviteUrl(host) is byte-identical');
+assert.equal(produced.guestLink, guestLink, 'Rust inviteUrl(guest) is byte-identical');
+const rustHighS = produced.signals.filter((s: { token: string }) => highS(s.token)).length;
+assert.ok(tsHighS > 0 && rustHighS > 0, 'both directions include high-S ECDSA signatures');
+
+console.log(
+  JSON.stringify({
+    ok: true,
+    tsTokensCheckedByRust: cases.length,
+    rustTokensCheckedByTs: produced.signals.length + produced.admin.length + 3,
+    assertions: checked,
+    highS: { typescript: tsHighS, rust: rustHighS, of: 32 },
+  }),
+);
