@@ -7,50 +7,75 @@
   padding: 20px 0 60px;
 }
 .account-card {
-  max-width: 440px;
-  margin: 20px auto;
-  padding: 32px;
-  background: #fbfcf8;
-  border: 1px solid var(--line);
-  border-radius: 20px;
+  max-width: 460px;
+  margin: 24px auto;
+  padding: 34px;
+  border-radius: var(--radius-xl);
 }
 .account-card h1 {
-  font-size: 30px;
-  font-weight: 520;
-  letter-spacing: -1px;
+  font-size: 32px;
+  font-weight: 650;
+  letter-spacing: -0.035em;
   margin: 12px 0 8px;
 }
 .account-card > p {
   color: var(--muted);
-  font-size: 13px;
-  line-height: 1.7;
+  font-size: 15px;
+  line-height: 1.65;
+}
+.account-card > p strong {
+  color: var(--text);
 }
 .account-card > .button,
 .account-card form > .button {
-  margin-top: 20px;
+  margin-top: 22px;
 }
 .account-links {
   display: grid;
   gap: 10px;
-  margin-top: 20px;
+  margin-top: 22px;
 }
 .account-chip {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
-  color: #2e4d41;
-  max-width: 180px;
+  color: var(--text);
+  max-width: 200px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  padding: 7px 13px 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.04);
+}
+.account-chip svg {
+  flex-shrink: 0;
+  color: var(--accent-text);
 }
 .account-bar {
   gap: 12px;
 }
 a.brand {
   text-decoration: none;
+}
+.account-admin .page-intro {
+  margin-bottom: 26px;
+}
+.account-create {
+  padding: 22px 24px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-lg);
+  background: var(--glass);
+  box-shadow: var(--glass-highlight);
+}
+.account-create > label {
+  margin-top: 0;
+}
+.account-create .form-hint {
+  margin-bottom: 0;
 }
 .account-create-row {
   display: flex;
@@ -64,19 +89,20 @@ a.brand {
   flex-shrink: 0;
 }
 .account-link {
-  border: 1px solid #c6e68f;
-  background: #f3f9e8;
-  border-radius: 14px;
-  padding: 18px 20px;
+  border-color: rgba(154, 168, 255, 0.4);
+  background: rgba(124, 140, 255, 0.1);
+  border-radius: var(--radius-lg);
+  padding: 20px 22px;
   margin: 20px 0;
 }
 .account-link h2 {
-  font-size: 15px;
+  font-size: 16px;
+  font-weight: 650;
   margin: 0 0 6px;
 }
 .account-link p {
-  font-size: 12px;
-  color: #55684f;
+  font-size: 13px;
+  color: var(--text-muted);
   line-height: 1.6;
   margin: 0 0 12px;
 }
@@ -84,27 +110,44 @@ a.brand {
   position: relative;
   overflow-x: auto;
   margin-top: 24px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-lg);
+  background: var(--glass);
+  box-shadow: var(--glass-highlight);
 }
 .account-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: 14px;
 }
 .account-table th,
 .account-table td {
   text-align: left;
-  padding: 12px 10px;
+  padding: 13px 16px;
   border-bottom: 1px solid var(--line);
   vertical-align: middle;
   white-space: nowrap;
 }
+.account-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+.account-table tbody tr:hover td {
+  background: rgba(255, 255, 255, 0.03);
+}
 .account-table th {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--muted);
-  font-weight: 650;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+}
+.account-table td {
+  color: #d6dbea;
 }
 .account-name {
   font-weight: 600;
+}
+.account-table td.account-name {
+  color: var(--text);
 }
 .account-actions {
   display: flex;
@@ -113,33 +156,40 @@ a.brand {
 }
 .account-status {
   display: inline-block;
-  padding: 3px 9px;
-  border-radius: 99px;
-  font-size: 11px;
-  font-weight: 650;
-  background: #e4edd9;
-  color: #48653a;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--success);
+  background: var(--success-soft);
+  border: 1px solid rgba(74, 222, 128, 0.28);
 }
 .account-status.is-invited {
-  background: #e6eef5;
-  color: #3d5d73;
+  color: #8fe3f3;
+  background: rgba(34, 211, 238, 0.12);
+  border-color: rgba(34, 211, 238, 0.3);
 }
 .account-status.is-expired {
-  background: #fbf3df;
-  color: #6f5520;
+  color: var(--warning-text);
+  background: var(--warning-soft);
+  border-color: rgba(251, 191, 36, 0.3);
 }
 .account-status.is-disabled {
-  background: #f1e6e2;
-  color: #8b4a3d;
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  border-color: rgba(255, 107, 138, 0.3);
 }
 .account-empty {
   color: var(--muted);
-  font-size: 13px;
+  font-size: 14px;
   margin-top: 24px;
 }
 @media (max-width: 700px) {
   .account-card {
-    padding: 24px 20px;
+    padding: 26px 20px;
+  }
+  .account-create {
+    padding: 18px 16px;
   }
   .account-chip,
   .with-account .install-label {
