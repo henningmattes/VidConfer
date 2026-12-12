@@ -13,6 +13,7 @@ import {
   ADMIN_ACTIONS,
   CERTIFICATE_SECONDS,
   CHAT_MODES,
+  MEDIA_MODES,
   MESSAGE_SECONDS,
   MUTE_SECONDS,
   TOKEN,
@@ -58,7 +59,8 @@ export async function createIdentity(name: string): Promise<PeerIdentity> {
     privateKey: keys.privateKey,
   };
 }
-function jwt(payload: JWTPayload, typ: string, seconds: number) {
+// Shared with e2ee.ts: every token of the protocol has this form.
+export function jwt(payload: JWTPayload, typ: string, seconds: number) {
   return new SignJWT(payload)
     .setProtectedHeader({ alg: typ === 'VC-INVITE' ? 'HS256' : 'ES256', typ })
     .setIssuer(AUD)
@@ -68,7 +70,7 @@ function jwt(payload: JWTPayload, typ: string, seconds: number) {
     .setExpirationTime(now() + seconds)
     .setJti(crypto.randomUUID());
 }
-async function verify(
+export async function verify(
   token: string,
   key: CryptoKey | Uint8Array,
   typ: string,
@@ -304,7 +306,8 @@ export async function verifyAdmin(
         !TOKEN.test(String(p.secretHash)))) ||
     (p.action === 'waiting-room' && typeof p.waitingRoom !== 'boolean') ||
     (p.action === 'chat' && !CHAT_MODES.includes(p.chat as never)) ||
-    (p.action === 'whiteboard' && !WHITEBOARD_MODES.includes(p.whiteboard as never))
+    (p.action === 'whiteboard' && !WHITEBOARD_MODES.includes(p.whiteboard as never)) ||
+    (p.action === 'media' && !MEDIA_MODES.includes(p.media as never))
   )
     throw new Error('Gastgebernachricht nicht authentifiziert.');
   return p as unknown as AdminCommand;

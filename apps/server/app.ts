@@ -14,9 +14,12 @@ import {
   initialState,
   isPublicKey,
   isUuid,
+  mediaMode,
   roomState,
   sameState,
   type Admission,
+  type MediaMode,
+  SFU_CLOSE_REASONS,
   type AdminCommand,
   type RoomInfo,
   type RoomState,
@@ -40,6 +43,8 @@ import {
   type StoredRoom,
 } from './store.ts';
 import { PAGES, registerOrganizerAuth, type OrganizerAuthOptions } from './organizers.ts';
+import { MAX_RELAY, verifyE2eeKey } from '../../packages/protocol/e2ee.ts';
+import { SfuControl, type SfuEvent } from './sfu.ts';
 
 export interface ServerOptions {
   database?: string;
@@ -55,7 +60,17 @@ export interface ServerOptions {
   // ORGANIZER_AUTH=app: only signed-in organisers may create rooms. Without it the app
   // does not check organisers and relies on the reverse proxy, as before.
   organizerAuth?: OrganizerAuthOptions;
+  // MEDIA_MODES: which media modes rooms may use. Default: P2P only, exactly as before.
+  mediaModes?: MediaMode[];
+  // The SFU of the server mode, required when `mediaModes` contains `sfu`.
+  sfu?: { url: string; secret: string; roomLimit?: number; maxKbps?: number };
 }
+// Participants per room in the server mode and the camera budget clients use there.
+const SFU_ROOM_LIMIT = MAX_PARTICIPANTS;
+const SFU_MAX_KBPS = 1500;
+const SFU_LAYERS = ['l', 'h'];
+// SDP of one browser offer or answer towards the SFU; the SFU's own offers are larger.
+const MAX_SFU_SDP = 60_000;
 // TURN REST credentials (draft-uberti-behave-turn-rest, coturn `use-auth-secret`):
 // username `<expiry-unix>:<peer>`, credential base64(HMAC-SHA1(secret, username)).
 export function turnCredentials(secret: string, peer: string, expiresAt: number) {
@@ -77,6 +92,10 @@ interface Client {
   challenge: string;
   key?: { x?: string; y?: string };
   ready: boolean;
+  // Server mode: the participant's signed key for receiving media keys (VC-E2EE-KEY),
+  // and the ID of its current SFU session.
+  e2ee?: string;
+  sfu?: string;
   lastSeen: number;
   messages: number;
   windowStart: number;
@@ -163,6 +182,23 @@ export async function buildServer(options: ServerOptions = {}) {
           },
         ]
       : iceServers;
+  const mediaModes: MediaMode[] = options.mediaModes?.length ? [...options.mediaModes] : ['p2p'];
+  const offersSfu = mediaModes.includes('sfu');
+  if (offersSfu && !options.sfu)
+    throw new Error('MEDIA_MODES mit sfu braucht die SFU-Steuerverbindung und ihr Geheimnis.');
+  const sfuLimits = {
+    roomLimit: Math.min(
+      MAX_PARTICIPANTS,
+      Math.max(2, Math.floor(options.sfu?.roomLimit ?? SFU_ROOM_LIMIT)),
+    ),
+    maxKbps: Math.min(10_000, Math.max(150, Math.floor(options.sfu?.maxKbps ?? SFU_MAX_KBPS))),
+  };
+  if (offersSfu && Object.values(sfuLimits).some((v) => !Number.isFinite(v)))
+    throw new Error('SFU_ROOM_LIMIT und SFU_MAX_KBPS müssen Zahlen sein.');
+  const sfu = offersSfu ? new SfuControl(options.sfu!.url, options.sfu!.secret) : undefined;
+  // SFU session ID -> the signaling connection it belongs to. A session lives only as long
+  // as its authorized signaling connection.
+  const sfuSessions = new Map<string, Client>();
   const app = Fastify({
     logger: false,
     trustProxy: options.trustProxy || false,
@@ -192,6 +228,142 @@ export async function buildServer(options: ServerOptions = {}) {
     rooms.get(id)?.forEach((c) => {
       if (c.id !== except) send(c.socket, message);
     });
+  // Ends a participant's SFU session. `reason` reaches the browser, unless it is gone.
+  const sfuLeave = (c: Client, reason?: (ServerMessage & { type: 'sfu-closed' })['reason']) => {
+    if (!c.sfu) return;
+    sfu?.send({ type: 'leave', session: c.sfu });
+    sfuSessions.delete(c.sfu);
+    c.sfu = undefined;
+    if (reason) send(c.socket, { type: 'sfu-closed', reason });
+  };
+  // Removal and the end of a room take effect in the SFU at once, independent of the
+  // signaling connections: every subscription of the removed participant ends.
+  const sfuKick = (room: string, peer: string) => {
+    sfu?.send({ type: 'kick', room, peer });
+    for (const [id, c] of sfuSessions)
+      if (c.room === room && c.id === peer) {
+        sfuSessions.delete(id);
+        c.sfu = undefined;
+      }
+  };
+  const sfuCloseRoom = (room: string) => {
+    sfu?.send({ type: 'close-room', room });
+    for (const [id, c] of sfuSessions)
+      if (c.room === room) {
+        sfuSessions.delete(id);
+        c.sfu = undefined;
+        send(c.socket, { type: 'sfu-closed', reason: 'room-closed' });
+      }
+  };
+  // Server-mode messages of an authenticated connection. Only admitted participants with
+  // proven session key (`ready`) of a room in the server mode take part; whatever they
+  // send to each other is end-to-end encrypted and opaque here.
+  const handleSfu = (c: Client, room: StoredRoom, m: Record<string, unknown>) => {
+    const member =
+      offersSfu &&
+      mediaMode(room.state) === 'sfu' &&
+      c.ready &&
+      !!c.admission &&
+      !room.state.revoked.includes(c.id);
+    if (!member) {
+      if (m.type === 'sfu-join')
+        send(c.socket, { type: 'sfu-closed', reason: offersSfu ? 'rejected' : 'not-allowed' });
+      else fail(c.socket, 'protocol', false);
+      return;
+    }
+    const peers = live(room.id);
+    if (m.type === 'sfu-join' && typeof m.sdp === 'string' && m.sdp.length <= MAX_SFU_SDP) {
+      sfuLeave(c);
+      if (!sfu?.connected) {
+        send(c.socket, { type: 'sfu-closed', reason: 'unavailable' });
+        return;
+      }
+      const inRoom = [...sfuSessions.values()].filter((p) => p.room === room.id).length;
+      if (inRoom >= sfuLimits.roomLimit) {
+        send(c.socket, { type: 'sfu-closed', reason: 'room-full' });
+        return;
+      }
+      const session = randomSecret();
+      c.sfu = session;
+      sfuSessions.set(session, c);
+      sfu.send({
+        type: 'join',
+        session,
+        room: room.id,
+        peer: c.id,
+        sdp: m.sdp,
+        maxRoomSize: sfuLimits.roomLimit,
+      });
+    } else if (
+      m.type === 'sfu-answer' &&
+      typeof m.sdp === 'string' &&
+      m.sdp.length <= MAX_SFU_SDP
+    ) {
+      if (c.sfu) sfu?.send({ type: 'answer', session: c.sfu, sdp: m.sdp });
+    } else if (
+      m.type === 'sfu-layer' &&
+      isUuid(m.publisher) &&
+      SFU_LAYERS.includes(String(m.rid))
+    ) {
+      if (c.sfu)
+        sfu?.send({
+          type: 'layer',
+          session: c.sfu,
+          publisher: m.publisher.toLowerCase(),
+          rid: m.rid as 'l' | 'h',
+        });
+    } else if (m.type === 'sfu-leave') sfuLeave(c);
+    else if (
+      m.type === 'relay' &&
+      typeof m.data === 'string' &&
+      m.data.length <= MAX_RELAY &&
+      (m.to === undefined || isUuid(m.to))
+    ) {
+      const message: ServerMessage = { type: 'relay', from: c.id, data: m.data };
+      for (const p of m.to === undefined ? peers.values() : [peers.get(m.to)])
+        if (p && p !== c && p.ready && p.admission && !room.state.revoked.includes(p.id))
+          send(p.socket, message);
+    } else if (
+      m.type === 'e2ee-epoch' &&
+      c.host &&
+      isUuid(m.to) &&
+      typeof m.token === 'string' &&
+      m.token.length <= 8000
+    ) {
+      // Only the host hands out media keys, and only to admitted participants.
+      const target = peers.get(m.to);
+      if (target?.admission && !target.host && !room.state.revoked.includes(target.id))
+        send(target.socket, { type: 'e2ee-epoch', token: m.token });
+    } else fail(c.socket, 'protocol', false);
+  };
+  if (sfu) {
+    sfu.onEvent = (event: SfuEvent) => {
+      const c = sfuSessions.get(event.session);
+      if (!c || c.sfu !== event.session) return;
+      if (event.type === 'answer' && event.sdp)
+        send(c.socket, { type: 'sfu-answer', sdp: event.sdp });
+      else if (event.type === 'offer' && event.sdp)
+        send(c.socket, { type: 'sfu-offer', sdp: event.sdp });
+      else if (event.type === 'layer' && isUuid(event.publisher) && SFU_LAYERS.includes(event.rid!))
+        send(c.socket, { type: 'sfu-layer', publisher: event.publisher, rid: event.rid! });
+      else if (event.type === 'connected') send(c.socket, { type: 'sfu-connected' });
+      else if (event.type === 'closed') {
+        sfuSessions.delete(event.session);
+        c.sfu = undefined;
+        const reason = SFU_CLOSE_REASONS.find((r) => r === event.reason) ?? 'failed';
+        send(c.socket, { type: 'sfu-closed', reason });
+      }
+    };
+    // The SFU has dropped every session; the browsers join again once it is back.
+    sfu.onDown = () => {
+      for (const c of sfuSessions.values()) {
+        c.sfu = undefined;
+        send(c.socket, { type: 'sfu-closed', reason: 'unavailable' });
+      }
+      sfuSessions.clear();
+    };
+    sfu.start();
+  }
   const roomInfo = (r: StoredRoom): RoomInfo => ({
     id: r.id,
     title: r.title,
@@ -200,6 +372,7 @@ export async function buildServer(options: ServerOptions = {}) {
     locked: r.state.locked,
     version: r.state.version,
     participants: rooms.get(r.id)?.size ?? 0,
+    ...(r.state.media ? { media: r.state.media } : {}),
   });
   // Current hosts also sign the bare state of each admin command, which the server may
   // keep: unlike the command it never contains a readable access token. Older hosts send
@@ -231,9 +404,12 @@ export async function buildServer(options: ServerOptions = {}) {
       room.state.ended ||
       command.version !== room.state.version + 1 ||
       command.target === self ||
-      room.state.revoked.some((peer) => !command.revoked.includes(peer))
+      room.state.revoked.some((peer) => !command.revoked.includes(peer)) ||
+      // A room switches only to a media mode this server offers.
+      (mediaMode(command) !== mediaMode(room.state) && !mediaModes.includes(mediaMode(command)))
     )
       return false;
+    const leftSfu = mediaMode(room.state) === 'sfu' && mediaMode(command) !== 'sfu';
     room.state = roomState(command);
     room.stateToken = stateToken;
     // A removal and a renewal without removal (`rotate`) both renew the access token.
@@ -250,9 +426,11 @@ export async function buildServer(options: ServerOptions = {}) {
       if (!rotated || c.host || (c.admission && !room.state.revoked.includes(c.id)))
         send(c.socket, { type: 'admin', token });
     if (command.action === 'remove' && command.target) {
+      sfuKick(id, command.target);
       const target = peers.get(command.target);
       if (target) fail(target.socket, 'removed');
     }
+    if (command.ended || leftSfu) sfuCloseRoom(id);
     // Sockets without an admission authenticated with the old access token.
     // They must authenticate again with the current one.
     if (rotated)
@@ -316,6 +494,8 @@ export async function buildServer(options: ServerOptions = {}) {
     iceServers,
     version: '0.1.0',
     ...(organizers ? { organizerAuth: true } : {}),
+    // Only when the operator offers the server mode; absent means P2P only.
+    ...(offersSfu ? { mediaModes } : {}),
   }));
   app.post(
     '/api/rooms',
@@ -357,6 +537,7 @@ export async function buildServer(options: ServerOptions = {}) {
             waitingRoom: state.waitingRoom,
             chat: state.chat,
             whiteboard: state.whiteboard,
+            media: state.media,
           })
         )
           return reply.code(400).send({ error: 'Ungültige Raumdaten.' });
@@ -365,6 +546,13 @@ export async function buildServer(options: ServerOptions = {}) {
         id = body.roomId;
         stateToken = body.state;
       }
+      if (!mediaModes.includes(mediaMode(state)))
+        return reply.code(400).send({
+          error:
+            mediaMode(state) === 'sfu'
+              ? 'Dieser Server bietet keinen Servermodus an.'
+              : 'Dieser Server erlaubt nur Konferenzen über den Server. Bitte die Seite neu laden.',
+        });
       if (store.count() >= (options.maxRooms || 100))
         return reply
           .code(503)
@@ -618,12 +806,17 @@ export async function buildServer(options: ServerOptions = {}) {
                 hostPeer: [...peers.values()].find((p) => p.host && p.ready)?.id || null,
                 peers: [...peers.values()]
                   .filter((p) => p.ready && p.certificate)
-                  .map((p) => ({ id: p.id, certificate: p.certificate! })),
+                  .map((p) => ({
+                    id: p.id,
+                    certificate: p.certificate!,
+                    ...(p.e2ee ? { e2ee: p.e2ee } : {}),
+                  })),
                 iceServers: relayFor(client.id, current.expiresAt),
                 expiresAt: current.expiresAt,
                 challenge: client.challenge,
                 // Tells a returning host which of its commands the server still lacks.
                 version: current.state.version,
+                ...(offersSfu ? { sfu: sfuLimits } : {}),
               });
               return;
             }
@@ -671,12 +864,32 @@ export async function buildServer(options: ServerOptions = {}) {
                 fail(socket, 'full');
                 return;
               }
+              // Server mode: the participant's key for receiving media keys, signed with
+              // the session key of this very admission. Others verify it again.
+              let e2ee: string | undefined;
+              if (offersSfu && typeof m.e2ee === 'string')
+                try {
+                  await verifyE2eeKey(m.e2ee, admission);
+                  e2ee = m.e2ee;
+                } catch {
+                  /* Without a valid key this participant receives no media keys. */
+                }
+              if (store.get(room.id)?.state.revoked.includes(admission.peer)) {
+                fail(socket, 'auth');
+                return;
+              }
               client.certificate = m.certificate;
               client.admission = admission;
               client.ready = true;
+              client.e2ee = e2ee;
               broadcast(
                 room.id,
-                { type: 'peer', id: client.id, certificate: m.certificate },
+                {
+                  type: 'peer',
+                  id: client.id,
+                  certificate: m.certificate,
+                  ...(e2ee ? { e2ee } : {}),
+                },
                 client.id,
               );
               if (client.host)
@@ -743,6 +956,11 @@ export async function buildServer(options: ServerOptions = {}) {
                 }
                 send(target.socket, { type: 'certificate', certificate: m.certificate });
               }
+            } else if (m.type === 'signal' && mediaMode(room.state) === 'sfu') {
+              // Server mode: no direct connections, so no addresses between participants.
+              // Late signals from the time before a switch are dropped silently.
+            } else if (m.type.startsWith('sfu-') || m.type === 'relay' || m.type === 'e2ee-epoch') {
+              handleSfu(client, room, m);
             } else if (
               m.type === 'signal' &&
               client.ready &&
@@ -783,6 +1001,7 @@ export async function buildServer(options: ServerOptions = {}) {
       socket.on('close', () => {
         clearTimeout(authTimeout);
         if (!client) return;
+        sfuLeave(client);
         const peers = rooms.get(client.room);
         if (peers?.get(client.id) === client) {
           peers.delete(client.id);
@@ -839,6 +1058,7 @@ export async function buildServer(options: ServerOptions = {}) {
   heartbeat.unref();
   app.addHook('onClose', async () => {
     clearInterval(heartbeat);
+    sfu?.close();
     for (const peers of rooms.values()) for (const c of peers.values()) c.socket.terminate();
     store.close();
     organizers?.close();

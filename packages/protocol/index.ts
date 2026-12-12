@@ -32,6 +32,11 @@ export type ChatMode = (typeof CHAT_MODES)[number];
 // Who may draw on the shared whiteboard: everybody, only the host, or nobody.
 export const WHITEBOARD_MODES = ['all', 'host', 'off'] as const;
 export type WhiteboardMode = (typeof WHITEBOARD_MODES)[number];
+// How media travel: directly between devices (P2P mesh) or through the operator's SFU,
+// end-to-end encrypted with SFrame. Which modes a server offers is its operator's choice
+// (MEDIA_MODES); which one a room uses is part of the host-signed room state.
+export const MEDIA_MODES = ['p2p', 'sfu'] as const;
+export type MediaMode = (typeof MEDIA_MODES)[number];
 export interface RoomState {
   version: number;
   locked: boolean;
@@ -42,6 +47,8 @@ export interface RoomState {
   waitingRoom?: boolean;
   chat?: ChatMode;
   whiteboard?: WhiteboardMode;
+  // Added with the server mode. Absent means P2P, as before.
+  media?: MediaMode;
 }
 export interface Admission {
   room: string;
@@ -86,6 +93,8 @@ export const ADMIN_ACTIONS = [
   'whiteboard',
   // Renews access token and invitation secret like `remove`, without removing anybody.
   'rotate',
+  // Switches the room between P2P and the server mode (SFU).
+  'media',
 ] as const;
 export interface AdminCommand extends RoomState {
   room: string;
@@ -105,30 +114,67 @@ export interface RoomInfo {
   state?: RoomState;
   // Host-signed copy of `state` (VC-STATE); only sent together with the host token.
   stateToken?: string;
+  // The room's media mode as the server holds it, only for hints before joining. Clients
+  // follow the host-signed state in their admission, never this field.
+  media?: MediaMode;
 }
+// Server-mode limits a server announces in `hello` when it offers the SFU.
+export interface SfuOffer {
+  // Participants per room in the server mode.
+  roomLimit: number;
+  // Camera upload budget per participant in kbit/s.
+  maxKbps: number;
+}
+export const SFU_CLOSE_REASONS = [
+  'left',
+  'kicked',
+  'room-closed',
+  'replaced',
+  'room-full',
+  'server-full',
+  'rejected',
+  'failed',
+  'ingress-limit',
+  'control-closed',
+  'unavailable',
+  'not-allowed',
+] as const;
 export type ServerMessage =
   | {
       type: 'hello';
       hostPeer: string | null;
-      peers: { id: string; certificate: string }[];
+      // `e2ee`: the participant's signed key for receiving server-mode keys (VC-E2EE-KEY).
+      peers: { id: string; certificate: string; e2ee?: string }[];
       expiresAt: number;
       iceServers: RTCIceServer[];
       // Random value for this one connection; the client signs it with its session key.
       challenge: string;
       // Version of the room state the server holds; absent from older servers.
       version?: number;
+      // Only from servers that offer the server mode (MEDIA_MODES contains `sfu`).
+      sfu?: SfuOffer;
     }
   | { type: 'admit'; from: string; proof: string }
   | { type: 'renew'; from: string; token: string; certificate: string }
   | { type: 'certificate'; certificate: string }
-  | { type: 'peer'; id: string; certificate: string }
+  | { type: 'peer'; id: string; certificate: string; e2ee?: string }
   | { type: 'left'; id: string }
   | { type: 'signal'; from: string; certificate: string; token: string }
   | { type: 'admin'; token: string }
   | { type: 'host-available'; id: string }
   | { type: 'waiting' }
   | { type: 'error'; code: string; message: string }
-  | { type: 'ended' };
+  | { type: 'ended' }
+  // Server mode. SDP between this device and the SFU; it names only the SFU's address.
+  | { type: 'sfu-answer'; sdp: string }
+  | { type: 'sfu-offer'; sdp: string }
+  | { type: 'sfu-layer'; publisher: string; rid: string }
+  | { type: 'sfu-connected' }
+  | { type: 'sfu-closed'; reason: (typeof SFU_CLOSE_REASONS)[number] }
+  // End-to-end encrypted message of another participant (chat, whiteboard, ...).
+  | { type: 'relay'; from: string; data: string }
+  // The host's media key for this device, wrapped for its key (VC-E2EE-EPOCH).
+  | { type: 'e2ee-epoch'; token: string };
 
 export function isPublicKey(value: unknown): value is JWK {
   const k = value as JWK | null;
@@ -166,7 +212,8 @@ export function isRoomState(value: unknown): value is RoomState {
     s.revoked.every(isUuid) &&
     (s.waitingRoom === undefined || typeof s.waitingRoom === 'boolean') &&
     (s.chat === undefined || CHAT_MODES.includes(s.chat)) &&
-    (s.whiteboard === undefined || WHITEBOARD_MODES.includes(s.whiteboard))
+    (s.whiteboard === undefined || WHITEBOARD_MODES.includes(s.whiteboard)) &&
+    (s.media === undefined || MEDIA_MODES.includes(s.media))
   );
 }
 export const initialState = (): RoomState => ({
@@ -186,11 +233,24 @@ export function roomState(s: RoomState): RoomState {
     ...(s.waitingRoom !== undefined ? { waitingRoom: s.waitingRoom } : {}),
     ...(s.chat !== undefined ? { chat: s.chat } : {}),
     ...(s.whiteboard !== undefined ? { whiteboard: s.whiteboard } : {}),
+    ...(s.media !== undefined ? { media: s.media } : {}),
   };
 }
 export const waitingRoomOn = (s: RoomState): boolean => s.waitingRoom === true;
 export const chatMode = (s: RoomState): ChatMode => s.chat ?? 'all';
 export const whiteboardMode = (s: RoomState): WhiteboardMode => s.whiteboard ?? 'all';
+export const mediaMode = (s: RoomState): MediaMode => s.media ?? 'p2p';
+// Operator setting MEDIA_MODES: `p2p` (default), `sfu` or `p2p,sfu`.
+export function parseMediaModes(value: string | undefined): MediaMode[] {
+  const modes = (value ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!modes.length) return ['p2p'];
+  if (modes.some((m) => !(MEDIA_MODES as readonly string[]).includes(m)))
+    throw new Error("MEDIA_MODES muss 'p2p', 'sfu' oder 'p2p,sfu' sein.");
+  return MEDIA_MODES.filter((m) => modes.includes(m));
+}
 export function sameState(a: RoomState, b: RoomState): boolean {
   return (
     a.version === b.version &&
@@ -199,6 +259,7 @@ export function sameState(a: RoomState, b: RoomState): boolean {
     waitingRoomOn(a) === waitingRoomOn(b) &&
     chatMode(a) === chatMode(b) &&
     whiteboardMode(a) === whiteboardMode(b) &&
+    mediaMode(a) === mediaMode(b) &&
     a.revoked.length === b.revoked.length &&
     a.revoked.every((id) => b.revoked.includes(id))
   );
