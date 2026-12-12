@@ -11,7 +11,8 @@ export default defineConfig({
   workers: 1,
   timeout: 90_000,
   expect: { timeout: 25_000 },
-  reporter: [['list']],
+  // In CI, failures also become check annotations, which the public API shows without login.
+  reporter: process.env.CI ? [['list'], ['github']] : [['list']],
   use: {
     baseURL: origin,
     viewport: { width: 1440, height: 1000 },
