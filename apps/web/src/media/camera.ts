@@ -1,4 +1,6 @@
 const protectedTracks = new WeakSet<MediaStreamTrack>();
+const ORIGINAL_BACKGROUND =
+  'Hintergrund wird nicht ersetzt: Andere sehen deinen echten Hintergrund.';
 export const isProtectedCameraTrack = (track: MediaStreamTrack) => protectedTracks.has(track);
 export interface CameraStatus {
   state: 'idle' | 'loading' | 'ready' | 'error';
@@ -28,6 +30,10 @@ export class ProtectedCamera {
   private notifiedAt = 0;
   private background = '#d9e4d9';
   private backgroundFile?: Blob;
+  // Replacing the background is the default. Only the user's explicit choice turns it
+  // off; errors never do.
+  private replace = true;
+  private workerOk = false;
   status: CameraStatus = {
     state: 'idle',
     message: 'Die Kamera ist ausgeschaltet.',
@@ -55,6 +61,7 @@ export class ProtectedCamera {
   private update(state: CameraStatus['state'], message: string, inferenceMs = 0) {
     const notify =
       state !== this.status.state ||
+      message !== this.status.message ||
       state !== 'ready' ||
       performance.now() - this.notifiedAt >= 1000;
     this.status = { state, message, inferenceMs, frames: this.frames };
@@ -88,6 +95,7 @@ export class ProtectedCamera {
         const m = event.data;
         if (m.type === 'ready') {
           clearTimeout(startup);
+          this.workerOk = true;
           resolve();
           void this.setBackground(this.background, this.backgroundFile);
         }
@@ -121,7 +129,10 @@ export class ProtectedCamera {
   async start(deviceId?: string): Promise<void> {
     this.pause();
     const generation = ++this.generation;
-    this.update('loading', 'Hintergrundschutz wird vorbereitet …');
+    this.update(
+      'loading',
+      this.replace ? 'Hintergrundschutz wird vorbereitet …' : 'Kamera wird gestartet …',
+    );
     try {
       if (
         !window.isSecureContext ||
@@ -132,7 +143,8 @@ export class ProtectedCamera {
         throw new Error(
           'Für die geschützte Kamera wird ein aktueller Browser über HTTPS benötigt.',
         );
-      await this.prepare();
+      // Without replacement the model is not needed; it is loaded once replacement is chosen.
+      if (this.replace) await this.prepare();
       if (generation !== this.generation) return;
       const raw = await navigator.mediaDevices.getUserMedia({
         video: {
@@ -208,6 +220,19 @@ export class ProtectedCamera {
       if (this.running) this.schedule();
       return;
     }
+    if (!this.replace) {
+      this.drawOriginal();
+      this.frames++;
+      this.update('ready', ORIGINAL_BACKGROUND);
+      this.schedule();
+      return;
+    }
+    if (!this.workerOk) {
+      // Replacement was just chosen: never show the room while the model is loading.
+      this.placeholder();
+      this.schedule();
+      return;
+    }
     this.pending = true;
     const generation = this.generation;
     try {
@@ -245,7 +270,43 @@ export class ProtectedCamera {
     this.worker?.terminate();
     this.worker = undefined;
     this.workerReady = undefined;
+    this.workerOk = false;
     this.update('error', message);
+  }
+  // Only on the user's explicit choice: the same canvas track, without segmentation.
+  private drawOriginal() {
+    const { width, height } = this.canvas;
+    const scale = Math.min(width / this.video.videoWidth, height / this.video.videoHeight);
+    const w = this.video.videoWidth * scale;
+    const h = this.video.videoHeight * scale;
+    this.context.globalCompositeOperation = 'source-over';
+    this.context.fillStyle = '#183735';
+    this.context.fillRect(0, 0, width, height);
+    this.context.drawImage(this.video, (width - w) / 2, (height - h) / 2, w, h);
+  }
+  get replacing() {
+    return this.replace;
+  }
+  /** The user's explicit choice. It is never changed automatically, for example after errors. */
+  async setReplacement(enabled: boolean) {
+    if (this.replace === enabled) return;
+    this.replace = enabled;
+    if (!this.running) return;
+    if (!enabled) {
+      clearTimeout(this.watchdog);
+      this.pending = false;
+      this.schedule();
+      return;
+    }
+    // Hide the room at once; composed frames resume as soon as the model is ready.
+    this.placeholder();
+    if (this.workerOk) return;
+    this.update('loading', 'Hintergrundschutz wird vorbereitet …');
+    try {
+      await this.prepare();
+    } catch {
+      /* prepare() has already turned the camera off and reported the error. */
+    }
   }
   private resize() {
     const width = this.outputWidth;

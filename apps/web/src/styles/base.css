@@ -985,6 +985,9 @@ label {
   outline: 2px solid #fff;
   outline-offset: -4px;
 }
+.background-colors > button.background-none {
+  background: repeating-linear-gradient(135deg, #edf2e6 0 6px, #dde6d3 6px 12px);
+}
 .background-upload {
   border: 1px dashed #9fae91;
   position: relative;

@@ -194,6 +194,7 @@ export class Conference {
   private roomState: RoomState = this.noState;
   private lastAdmin?: { token: string; secret?: string; timestamp: number };
   private toastTimer?: ReturnType<typeof setTimeout>;
+  private lastBackground = '#d9e4d9';
   private expiryTimer?: ReturnType<typeof setTimeout>;
   private adminQueue = Promise.resolve();
   private outgoingAdminQueue = Promise.resolve();
@@ -349,6 +350,9 @@ export class Conference {
     this.state.stage = 'preview';
     if (!this.media) {
       this.media = new LocalMedia();
+      // A new camera always starts with replacement; showing the real room again needs a
+      // new explicit choice.
+      if (this.state.background === 'none') this.state.background = this.lastBackground;
       this.media.onChange = () => {
         this.state.microphoneOn = this.media!.microphoneOn;
         this.state.cameraOn = this.media!.cameraOn;
@@ -391,8 +395,18 @@ export class Conference {
       this.notify('Bitte ein PNG-, JPEG- oder WebP-Bild mit höchstens 10 MB auswählen.');
       return;
     }
+    // 'none' is the explicit choice to send the real background; any colour or image
+    // turns replacement back on.
+    if (color === 'none' && !file) {
+      this.state.background = 'none';
+      await this.media?.camera.setReplacement(false);
+      return;
+    }
+    if (color === 'none') color = this.lastBackground;
     this.state.background = color;
+    this.lastBackground = color;
     try {
+      await this.media?.camera.setReplacement(true);
       await this.media?.camera.setBackground(color, file);
     } catch {
       this.notify('Das Hintergrundbild konnte nicht geladen werden.');

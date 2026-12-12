@@ -458,9 +458,16 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <p class="camera-notice" :class="{ 'is-error': state.camera.state === 'error' }">
-            <Icon :name="state.camera.state === 'loading' ? 'clock' : 'shield'" :size="16" />{{
-              state.camera.message
-            }}
+            <Icon
+              :name="
+                state.camera.state === 'loading'
+                  ? 'clock'
+                  : state.background === 'none'
+                    ? 'eye'
+                    : 'shield'
+              "
+              :size="16"
+            />{{ state.camera.message }}
           </p>
         </section>
         <section class="preview-form">
@@ -1095,9 +1102,24 @@ onBeforeUnmount(() => {
       </section>
       <section class="settings-section">
         <h3>Dein Hintergrund</h3>
-        <p>Wird auf diesem Gerät ersetzt, bevor das Bild gesendet wird.</p>
+        <p>
+          {{
+            state.background === 'none'
+              ? 'Wird nicht ersetzt: Andere sehen deinen echten Hintergrund.'
+              : 'Wird auf diesem Gerät ersetzt, bevor das Bild gesendet wird.'
+          }}
+        </p>
         <div class="background-colors">
           <button
+            class="background-none"
+            :class="{ selected: state.background === 'none' }"
+            :aria-pressed="state.background === 'none'"
+            aria-label="Hintergrund nicht ersetzen"
+            title="Nicht ersetzen"
+            @click="conference.background('none')"
+          >
+            <Icon :name="state.background === 'none' ? 'check' : 'eye'" :size="19" /></button
+          ><button
             v-for="color in colors"
             :key="color.value"
             :style="{ background: color.value }"
@@ -1117,9 +1139,13 @@ onBeforeUnmount(() => {
         </div>
         <p class="form-hint">
           Eigene Bilder bleiben auf deinem Gerät. Die automatische Freistellung kann an Konturen
-          ungenau sein.
+          ungenau sein. „Nicht ersetzen“ gilt nur, bis du die Konferenz verlässt.
         </p>
-        <p class="camera-notice"><Icon name="shield" :size="15" />{{ state.camera.message }}</p>
+        <p class="camera-notice">
+          <Icon :name="state.background === 'none' ? 'eye' : 'shield'" :size="15" />{{
+            state.camera.message
+          }}
+        </p>
       </section>
       <button class="button button-primary button-full" @click="modal = ''">Fertig</button></Dialog
     >

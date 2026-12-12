@@ -205,6 +205,64 @@ test('a custom background image replaces the room behind the person for every pa
   }
 });
 
+test('replacing the background can be switched off explicitly and on again', async ({
+  browser,
+}) => {
+  const first = await browser.newContext({ permissions: ['camera', 'microphone'] });
+  const second = await browser.newContext({ permissions: ['camera', 'microphone'] });
+  try {
+    await installMediaInstrumentation(first);
+    await installMediaInstrumentation(second);
+    const host = await first.newPage();
+    const guest = await second.newPage();
+    const link = await createRoom(host);
+    await join(host, 'Gastgeber');
+    await guest.goto(link);
+    await join(guest, 'Gast', false);
+    const remote = guest.locator('.camera-gallery .video-tile:not(.is-self) video').first();
+    const corner = () =>
+      remote.evaluate((v: HTMLVideoElement) => {
+        if (!v.videoWidth) return [0, 0, 0];
+        const canvas = document.createElement('canvas');
+        canvas.width = v.videoWidth;
+        canvas.height = v.videoHeight;
+        const c = canvas.getContext('2d')!;
+        c.drawImage(v, 0, 0);
+        return [...c.getImageData(2, 2, 1, 1).data].slice(0, 3);
+      });
+    // The corner of the real (synthetic) camera picture, for comparison.
+    const original = await host.evaluate(async () => {
+      const raw = (window as any).__rawCamera.at(-1) as MediaStreamTrack;
+      const video = document.createElement('video');
+      video.muted = true;
+      video.srcObject = new MediaStream([raw.clone()]);
+      await video.play();
+      const canvas = document.createElement('canvas');
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const c = canvas.getContext('2d')!;
+      c.drawImage(video, 0, 0);
+      return [...c.getImageData(8, 8, 1, 1).data].slice(0, 3);
+    });
+    const near = (a: number[], b: number[], tolerance: number) =>
+      a.every((value, i) => Math.abs(value - b[i]) <= tolerance);
+    await host.getByRole('button', { name: 'Einstellungen', exact: true }).click();
+    await host.getByRole('button', { name: 'Hintergrund nicht ersetzen', exact: true }).click();
+    await expect(host.locator('.settings-section .camera-notice')).toContainText('nicht ersetzt');
+    await expect.poll(async () => near(await corner(), original, 40)).toBe(true);
+    // Any colour turns replacement on again.
+    await host.getByRole('button', { name: 'Hintergrund Nacht', exact: true }).click();
+    await expect.poll(async () => near(await corner(), [38, 62, 71], 30)).toBe(true);
+    await expect(host.locator('.settings-section .camera-notice')).toContainText(
+      'auf diesem Gerät ersetzt',
+    );
+    expect(await rawWasNeverSent(host)).toBe(true);
+  } finally {
+    await first.close();
+    await second.close();
+  }
+});
+
 test('host removal rotates invitations, and remaining guests keep video after the host leaves', async ({
   browser,
 }) => {

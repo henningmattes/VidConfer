@@ -60,6 +60,7 @@ Beim Entfernen wird die Einladung erneuert. **Danach ist nur der aktuelle Gastge
 - Niedrigere Videoauflösung und Bildrate bei ausgeschaltetem Mikrofon; höhere Qualitätsbudgets bei eingeschaltetem Mikrofon. Der Browser darf die tatsächliche Qualität anpassen.
 - Lokale Hintergrundverarbeitung mit ONNX Runtime Web/WASM und einem mitgelieferten Selfie-Segmentation-Modell. Keine MediaPipe-Laufzeit.
 - Übertragung ausschließlich des zusammengesetzten Kamerabildes oder eines Platzhalters. Ausfälle geben niemals den ursprünglichen Kamerastream frei.
+- Auf ausdrücklichen Wunsch „Hintergrund nicht ersetzen“: Die anderen sehen dann den echten Hintergrund. Die App wählt das nie selbst; nach dem Verlassen gilt wieder der Ersatz.
 - Zwei parallele Desktop-Freigaben, Gerätewahl, Teilnehmerliste, Verbindungshinweise und ausschließlich lokal angezeigte Verbindungswerte.
 - Optionaler Warteraum mit „Zulassen“, „Ablehnen“ und „Alle zulassen“; die Einstellung liegt im vom Gastgeber signierten Raumzustand.
 - Text-Chat über die verschlüsselten direkten Datenkanäle mit Gastgebermarkierung, Schreibrechten „Alle“, „Nur Gastgeber“ oder „Aus“ und signiertem Löschen; ohne Server-Beteiligung und ohne Speicherung.

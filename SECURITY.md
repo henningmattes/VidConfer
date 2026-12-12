@@ -44,6 +44,8 @@ Grenzen: Ein veränderter Client kann empfangene Nachrichten behalten oder Lösc
 
 Die Kamerakette ist Kamera → lokales ONNX-Modell → Maske und Hintergrund → fertige Canvas-Videoquelle → WebRTC. Die ursprüngliche Kameraquelle wird weder an WebRTC noch an die sichtbare Vorschau gehängt. Bis zur Bereitschaft und bei Fehlern wird ein Platzhalter angezeigt beziehungsweise die Kamera ausgeschaltet. Ein Modellfehler führt nie zu einer Rückkehr zur unbearbeiteten Kamera.
 
+Auf ausdrücklichen Wunsch kann eine Person „Hintergrund nicht ersetzen“ wählen. Dann zeichnet die App das Kamerabild ohne Freistellung in dieselbe Canvas-Videoquelle, und die anderen sehen den echten Hintergrund; die ursprüngliche Kameraspur wird weiterhin nicht an WebRTC gehängt. Diese Wahl trifft die App nie selbst, auch nicht bei Fehlern. Voreinstellung ist der Ersatz, und nach dem Verlassen der Konferenz gilt er wieder. Wechselt man zurück zu einer Farbe oder einem Bild, zeigt die Vorschau sofort einen Platzhalter, bis das Modell bereit ist.
+
 Auch bei verzögerten Kamera-/Mikrofon-/Fensterberechtigungen, Gerätewechsel und Verlassen müssen veraltete asynchrone Ergebnisse geschlossen und ihre Tracks gestoppt werden. Automatische Freistellung kann Konturfehler enthalten und ist keine mathematische Garantie, dass jeder Hintergrundpixel erkannt wird.
 
 ## Server, Daten und Netzwerk
