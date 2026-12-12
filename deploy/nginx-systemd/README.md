@@ -73,7 +73,7 @@ sudo bash deploy/nginx-systemd/einrichten.sh --veranstalter-verwaltung video.exa
 sudo vidconfer-verwaltung admin setzen Henning
 ```
 
-Das Skript ergänzt `ORGANIZER_AUTH=app` in `/etc/vidconfer/vidconfer.env`, installiert `/usr/local/sbin/vidconfer-verwaltung` und ersetzt die nginx-Site durch `nginx-site-veranstalter.conf`: ohne Basic Auth für `/api/rooms` und `/anmelden`, dafür mit einer zusätzlichen Grenze von zehn Anmeldeversuchen je Minute und Adresse. Die nginx-Site wird erst umgestellt, wenn das neue Release meldet, dass es die Anmeldung selbst durchsetzt; andernfalls läuft das vorherige Release mit der bisherigen nginx-Anmeldung weiter.
+Das Skript ergänzt `ORGANIZER_AUTH=app` in `/etc/vidconfer/vidconfer.env`, installiert `/usr/local/sbin/vidconfer-verwaltung` und ersetzt die nginx-Site durch `nginx-site-veranstalter.conf`: ohne Basic Auth für `/api/rooms` und `/anmelden`, dafür mit einer zusätzlichen Grenze von zehn Anmeldeversuchen je Minute und Adresse. Die nginx-Site wird erst umgestellt, wenn das neue Release meldet, dass es die Anmeldung selbst durchsetzt; andernfalls läuft das vorherige Release mit der bisherigen nginx-Anmeldung weiter. Scheitert ein Schritt, bevor Release und nginx-Site zusammenpassen, stellt das Skript auch `/etc/vidconfer/vidconfer.env` wieder her; ein späterer Neustart oder ein erneuter Aufruf ohne Option übernimmt den nicht wirksam gewordenen Modus also nicht.
 
 Admin-Konten gibt es nur über diesen Befehl auf dem Server, nie über die Weboberfläche. Er läuft als Dienstkonto `vidconfer` und fragt das Passwort verdeckt ab:
 

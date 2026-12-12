@@ -72,6 +72,23 @@ chmod -R u=rwX,go=rX "$REL"
 
 step "Konfiguration"
 install -d -m 0755 /etc/vidconfer
+# Until the new release and its nginx site are both live, a failure puts the previous
+# settings back. Otherwise a later restart (or reboot) could run the app without its
+# organiser check behind the login-free nginx site of the organiser management, or a
+# rerun without option would take over a mode that never went live.
+ENV_BACKUP=""
+if [ -f /etc/vidconfer/vidconfer.env ]; then
+  ENV_BACKUP=$(mktemp /root/vidconfer-env.XXXXXX)
+  cp -p /etc/vidconfer/vidconfer.env "$ENV_BACKUP"
+fi
+restore_env() {
+  if [ -n "$ENV_BACKUP" ]; then
+    cp -p "$ENV_BACKUP" /etc/vidconfer/vidconfer.env
+  elif [ -f /etc/vidconfer/vidconfer.env ]; then
+    sed -i '/^ORGANIZER_AUTH=/d' /etc/vidconfer/vidconfer.env
+  fi
+}
+trap 'status=$?; [ "$status" -eq 0 ] || restore_env' EXIT
 cat >/etc/vidconfer/vidconfer.env <<EOF
 NODE_ENV=production
 HOST=127.0.0.1
@@ -160,10 +177,23 @@ for _ in $(seq 1 30); do
 done
 if [ "$healthy" -ne 1 ]; then
   journalctl -u vidconfer.service -n 30 --no-pager
+  restore_env
   if [ -n "$PREVIOUS" ] && [ "$PREVIOUS" != "$REL" ]; then
     switch_to "$PREVIOUS"
     systemctl restart vidconfer.service
     echo "Das neue Release startet nicht; das vorherige läuft wieder."
+    # A failed switch back to the nginx login: once the previous release checks
+    # organisers again, its login-free nginx site returns as well.
+    if [ "$MODE" = nginx ] && [ "$PREVIOUS_MODE" = app ] && [ -n "$BACKUP" ]; then
+      for _ in $(seq 1 30); do
+        if curl -fsS http://127.0.0.1:4310/api/config 2>/dev/null | grep -q '"organizerAuth":true'; then
+          cp -p "$BACKUP" "$SITE"
+          nginx -t && systemctl reload nginx
+          break
+        fi
+        sleep 0.5
+      done
+    fi
   fi
   exit 1
 fi
@@ -178,6 +208,8 @@ if [ ! -f "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" ]; then
     --non-interactive --agree-tos --deploy-hook "systemctl reload nginx"
 fi
 apply_site "$HERE/$SITE_TEMPLATE"
+# Release, settings and nginx site now match; the settings stay even if a later step fails.
+trap - EXIT
 
 if [ "$TURN" -eq 1 ]; then
   step "STUN und TURN-Relay als Rückfallebene (coturn)"
