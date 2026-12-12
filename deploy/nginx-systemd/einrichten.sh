@@ -4,29 +4,49 @@
 # files, nginx site, certificate and STUN helper. Every nginx change is checked with
 # `nginx -t` and rolled back on failure; a release that does not start is rolled back.
 #
-# Usage: sudo bash einrichten.sh [--turn] <domain> <vidconfer-x.y.z.tar.gz>
+# Usage: sudo bash einrichten.sh [--turn] [--veranstalter-verwaltung | --nginx-anmeldung] <domain> <vidconfer-x.y.z.tar.gz>
 #
 # --turn additionally enables coturn as TURN relay fallback for networks without a direct
 # path (symmetric NAT). Once enabled it stays enabled on later updates; without --turn an
 # installation keeps STUN only.
+#
+# Who may create rooms: by default nginx asks for a login from /etc/vidconfer/htpasswd
+# (sudo vidconfer-zugang). --veranstalter-verwaltung lets the app decide instead
+# (ORGANIZER_AUTH=app: organiser accounts on /verwaltung, admins via vidconfer-verwaltung);
+# --nginx-anmeldung switches back. Without either option the current mode stays.
 set -euo pipefail
 
 TURN=0
+MODE=""
 ARGS=()
-for a in "$@"; do
-  case "$a" in
+for arg in "$@"; do
+  case $arg in
     --turn) TURN=1 ;;
-    -*) echo "Unbekannte Option: $a"; exit 1 ;;
-    *) ARGS+=("$a") ;;
+    --veranstalter-verwaltung | --nginx-anmeldung)
+      wanted=nginx
+      [ "$arg" = --nginx-anmeldung ] || wanted=app
+      [ -z "$MODE" ] || [ "$MODE" = "$wanted" ] ||
+        { echo "Bitte nur eine der Optionen --veranstalter-verwaltung und --nginx-anmeldung angeben."; exit 1; }
+      MODE=$wanted
+      ;;
+    -*) echo "Unbekannte Option: $arg"; exit 1 ;;
+    *) ARGS+=("$arg") ;;
   esac
 done
 set -- "${ARGS[@]}"
-DOMAIN=${1:?Aufruf: sudo bash einrichten.sh [--turn] <Domain> <Release-Archiv>}
-ARCHIVE=${2:?Aufruf: sudo bash einrichten.sh [--turn] <Domain> <Release-Archiv>}
+USAGE="Aufruf: sudo bash einrichten.sh [--turn] [--veranstalter-verwaltung | --nginx-anmeldung] <Domain> <Release-Archiv>"
+DOMAIN=${1:?$USAGE}
+ARCHIVE=${2:?$USAGE}
 TURN_DROPIN=/etc/systemd/system/vidconfer.service.d/turn.conf
 [ -f "$TURN_DROPIN" ] && TURN=1
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NODE=/usr/local/bin/node
+# An existing installation keeps its mode unless an option changes it.
+PREVIOUS_MODE=nginx
+if grep -qx 'ORGANIZER_AUTH=app' /etc/vidconfer/vidconfer.env 2>/dev/null; then PREVIOUS_MODE=app; fi
+MODE=${MODE:-$PREVIOUS_MODE}
+SITE_TEMPLATE=nginx-site.conf
+[ "$MODE" = nginx ] || SITE_TEMPLATE=nginx-site-veranstalter.conf
 
 step() { printf '\n== %s\n' "$*"; }
 [ "$(id -u)" -eq 0 ] || { echo "Bitte mit sudo ausführen."; exit 1; }
@@ -76,42 +96,17 @@ if [ "$TURN" -eq 1 ]; then
   printf '[Service]\nLoadCredential=turn-secret:/etc/vidconfer/turn-secret\n' >"$TURN_DROPIN"
   chmod 0644 "$TURN_DROPIN"
 fi
+if [ "$MODE" = app ]; then
+  echo 'ORGANIZER_AUTH=app' >>/etc/vidconfer/vidconfer.env
+  install -m 0755 "$HERE/vidconfer-verwaltung" /usr/local/sbin/vidconfer-verwaltung
+fi
 chmod 0644 /etc/vidconfer/vidconfer.env
 [ -f /etc/vidconfer/htpasswd ] || install -m 0640 -o root -g www-data /dev/null /etc/vidconfer/htpasswd
 install -m 0755 "$HERE/vidconfer-zugang" /usr/local/sbin/vidconfer-zugang
 install -m 0644 "$HERE/vidconfer.service" /etc/systemd/system/vidconfer.service
 
-step "Dienst auf das neue Release umschalten"
-PREVIOUS=$(readlink -f /opt/vidconfer/current 2>/dev/null || true)
-switch_to() {
-  ln -sfn "$1" /opt/vidconfer/current.new
-  mv -T /opt/vidconfer/current.new /opt/vidconfer/current
-}
-switch_to "$REL"
-systemctl daemon-reload
-systemctl enable --quiet vidconfer.service
-systemctl restart vidconfer.service
-healthy=0
-for _ in $(seq 1 30); do
-  curl -fsS http://127.0.0.1:4310/api/health >/dev/null 2>&1 && { healthy=1; break; }
-  sleep 0.5
-done
-if [ "$healthy" -ne 1 ]; then
-  journalctl -u vidconfer.service -n 30 --no-pager
-  if [ -n "$PREVIOUS" ] && [ "$PREVIOUS" != "$REL" ]; then
-    switch_to "$PREVIOUS"
-    systemctl restart vidconfer.service
-    echo "Das neue Release startet nicht; das vorherige läuft wieder."
-  fi
-  exit 1
-fi
-# Keep the five newest releases.
-ls -1dt /opt/vidconfer/releases/*/ | tail -n +6 | xargs -r rm -rf
-
-step "nginx-Site und Zertifikat"
 SITE=/etc/nginx/sites-available/$DOMAIN
 LINK=/etc/nginx/sites-enabled/$DOMAIN
-install -d -m 0755 /var/www/vidconfer/acme
 BACKUP=""
 if [ -f "$SITE" ]; then
   BACKUP=$(mktemp /root/vidconfer-site.XXXXXX)
@@ -130,12 +125,59 @@ apply_site() {
   fi
   systemctl reload nginx
 }
+# Back from the organiser management: nginx asks for its login again before the app
+# stops checking, so room creation is never open in between.
+if [ "$MODE" = nginx ] && [ "$PREVIOUS_MODE" = app ] &&
+  [ -f "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" ]; then
+  step "nginx-Anmeldung wieder einschalten"
+  apply_site "$HERE/nginx-site.conf"
+fi
+
+step "Dienst auf das neue Release umschalten"
+PREVIOUS=$(readlink -f /opt/vidconfer/current 2>/dev/null || true)
+switch_to() {
+  ln -sfn "$1" /opt/vidconfer/current.new
+  mv -T /opt/vidconfer/current.new /opt/vidconfer/current
+}
+switch_to "$REL"
+systemctl daemon-reload
+systemctl enable --quiet vidconfer.service
+systemctl restart vidconfer.service
+healthy=0
+for _ in $(seq 1 30); do
+  if curl -fsS http://127.0.0.1:4310/api/health >/dev/null 2>&1; then
+    # The nginx site of the organiser management asks for no login and relies on the
+    # app: a release that does not enforce ORGANIZER_AUTH=app must not go live.
+    if [ "$MODE" = nginx ] ||
+      curl -fsS http://127.0.0.1:4310/api/config 2>/dev/null | grep -q '"organizerAuth":true'; then
+      healthy=1
+    else
+      echo "Dieses Release unterstützt die Veranstalterverwaltung (ORGANIZER_AUTH=app) nicht."
+    fi
+    break
+  fi
+  sleep 0.5
+done
+if [ "$healthy" -ne 1 ]; then
+  journalctl -u vidconfer.service -n 30 --no-pager
+  if [ -n "$PREVIOUS" ] && [ "$PREVIOUS" != "$REL" ]; then
+    switch_to "$PREVIOUS"
+    systemctl restart vidconfer.service
+    echo "Das neue Release startet nicht; das vorherige läuft wieder."
+  fi
+  exit 1
+fi
+# Keep the five newest releases.
+ls -1dt /opt/vidconfer/releases/*/ | tail -n +6 | xargs -r rm -rf
+
+step "nginx-Site und Zertifikat"
+install -d -m 0755 /var/www/vidconfer/acme
 if [ ! -f "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" ]; then
   apply_site "$HERE/nginx-acme.conf"
   certbot certonly --webroot -w /var/www/vidconfer/acme -d "$DOMAIN" --key-type ecdsa \
     --non-interactive --agree-tos --deploy-hook "systemctl reload nginx"
 fi
-apply_site "$HERE/nginx-site.conf"
+apply_site "$HERE/$SITE_TEMPLATE"
 
 if [ "$TURN" -eq 1 ]; then
   step "STUN und TURN-Relay als Rückfallebene (coturn)"
@@ -184,4 +226,10 @@ systemctl is-active vidconfer.service coturn.service
 curl -fsS "https://$DOMAIN/api/health"
 echo
 echo "Fertig: https://$DOMAIN"
-echo "Anmeldung zum Anlegen von Räumen setzen: sudo vidconfer-zugang setzen <Name>"
+if [ "$MODE" = app ]; then
+  echo "Die Veranstalterverwaltung ist eingeschaltet; die nginx-Anmeldung gilt nicht mehr."
+  echo "Erstes Admin-Konto anlegen: sudo vidconfer-verwaltung admin setzen <Name>"
+  echo "Dann unter https://$DOMAIN/verwaltung anmelden und Veranstalter einladen."
+else
+  echo "Anmeldung zum Anlegen von Räumen setzen: sudo vidconfer-zugang setzen <Name>"
+fi

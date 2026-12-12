@@ -70,7 +70,8 @@ Beim Entfernen wird die Einladung erneuert. **Danach ist nur der aktuelle Gastge
 ## Enthaltene Funktionen
 
 - Vue 3, TypeScript und Vite; deutsche Oberfläche für Desktop und Mobilgeräte.
-- Räume mit Ablaufzeit von 15 Minuten bis 24 Stunden; keine Benutzerkonten.
+- Räume mit Ablaufzeit von 15 Minuten bis 24 Stunden; keine Benutzerkonten für Teilnehmer.
+- Optional (`ORGANIZER_AUTH=app`, standardmäßig aus): Veranstalterkonten in der App mit Anmeldung, Verwaltungsseite `/verwaltung`, einmaligen Einrichtungslinks und Admin-Konten ausschließlich über die Kommandozeile des Servers.
 - Getrennte Teilnehmer- und Gastgeberlinks; Geheimnisse im URL-Fragment.
 - Optionales Passwort mit gesalzenem scrypt-Hash und begrenzten Versuchen.
 - Host-signierte Teilnehmerberechtigungen, signierte SDP-/ICE-Nachrichten und direkter WebRTC-DTLS-SRTP-Transport.
@@ -104,11 +105,31 @@ docker compose --env-file deploy/production.env -f deploy/compose.yaml up --buil
 
 Danach `https://DEINE-DOMAIN` öffnen. Caddy verwaltet HTTPS-Zertifikate. Voraussetzung ist eine funktionierende öffentliche Domain mit erreichbarem Server; Zertifikatsausstellung benötigt die ACME-Zertifizierungsstelle. Das ist Infrastruktur des Betreibers, keine Telemetrie der Teilnehmeranwendung.
 
-Läuft auf dem Server bereits nginx mit certbot, eignet sich die Variante ohne Docker in `deploy/nginx-systemd`: systemd-Dienst, eigene nginx-Site, Let's-Encrypt-Zertifikat, coturn nur als STUN und eine Anmeldung, die das Anlegen von Räumen auf berechtigte Personen beschränkt.
+Läuft auf dem Server bereits nginx mit certbot, eignet sich die Variante ohne Docker in `deploy/nginx-systemd`: systemd-Dienst, eigene nginx-Site, Let's-Encrypt-Zertifikat, coturn nur als STUN und eine Anmeldung, die das Anlegen von Räumen auf berechtigte Personen beschränkt (Abschnitt „Wer darf Räume anlegen?“).
 
 Für einen bestehenden Reverse Proxy kann der Node-Dienst separat laufen. `.env.example` enthält die Optionen; eine lokale `.env` wird beim Serverstart geladen. `ALLOWED_ORIGIN` muss exakt zur öffentlichen HTTPS-Adresse passen, ohne abschließenden Schrägstrich. `STUN_URLS` enthält ausschließlich eigene `stun:`-/`stuns:`-Adressen. Ein eigener TURN-Relay ist optional: `TURN_SECRET` (coturn `static-auth-secret`) und `TURN_URLS` (z. B. `turn:video.example.de:3478?transport=udp,turn:video.example.de:3478?transport=tcp`) setzen; dann erhalten Teilnehmer mit Raumzugang zeitlich begrenzte Zugangsdaten. Ohne diese Werte bleibt es bei STUN. `TRUST_PROXY` nur aktivieren, wenn ein eigener vorgeschalteter Proxy den alleinigen Zugriff auf den Backend-Port hat.
 
-Der Ordner beziehungsweise das Volume `data` enthält nur Raumzustände (auch deren vom Gastgeber signierte Kopie), Ablaufzeiten und gehashte Zugangsdaten. Chatnachrichten und Whiteboard-Inhalte gelangen nie auf den Server. Abgelaufene Räume werden gelöscht. Keine privaten Teilnehmer- oder Gastgeber-Signaturschlüssel und keine Medien werden dort gespeichert. Für Backups die SQLite-Datei konsistent sichern, beispielsweise bei gestopptem Dienst einschließlich WAL-Datei oder über ein SQLite-Backup.
+Der Ordner beziehungsweise das Volume `data` enthält nur Raumzustände (auch deren vom Gastgeber signierte Kopie), Ablaufzeiten und gehashte Zugangsdaten. Chatnachrichten und Whiteboard-Inhalte gelangen nie auf den Server. Abgelaufene Räume werden gelöscht. Keine privaten Teilnehmer- oder Gastgeber-Signaturschlüssel und keine Medien werden dort gespeichert. Mit eingeschalteter Veranstalterverwaltung kommt `accounts.sqlite` hinzu (Kontonamen, scrypt-Passworthashes sowie Hashes von Einrichtungslinks und Sitzungen); anders als die Räume bleiben diese Daten dauerhaft. Für Backups die SQLite-Dateien konsistent sichern, beispielsweise bei gestopptem Dienst einschließlich WAL-Datei oder über ein SQLite-Backup.
+
+## Wer darf Räume anlegen?
+
+Gäste brauchen in jedem Fall nur ihren Einladungslink. Für das Anlegen von Räumen gibt es zwei Betriebsarten:
+
+- **Voreinstellung (`ORGANIZER_AUTH` nicht gesetzt oder `off`):** Die App prüft nicht, wer einen Raum anlegt, und überlässt das dem vorgeschalteten Proxy. Die nginx-/systemd-Variante schützt `POST /api/rooms` und `/anmelden` mit einer nginx-Anmeldung, verwaltet mit `sudo vidconfer-zugang` auf dem Server. In der Docker-/Caddy-Variante ist das Anlegen ohne weitere Maßnahme für jeden möglich, der die Seite erreicht (begrenzt durch `MAX_ROOMS` und sechs neue Räume pro Minute und Adresse).
+- **Veranstalterverwaltung (`ORGANIZER_AUTH=app`):** Nur angemeldete Veranstalter legen Räume an. Admin-Konten entstehen ausschließlich auf dem Server über die Kommandozeile; Admins laden auf `/verwaltung` Veranstalter ein. Jede eingeladene Person legt ihr Passwort über einen eigenen Einrichtungslink fest (24 Stunden gültig, einmal verwendbar), sodass die Admins es nie erfahren. Admins können Veranstalter deaktivieren, wieder aktivieren, mit neuem Einrichtungslink zurücksetzen und entfernen. Der Modus lässt sich nicht über die Weboberfläche einschalten. Andere Werte als `off` und `app` verhindern den Start. Außer `localhost` sind nur HTTPS-Ursprünge erlaubt.
+
+Einschalten in der Docker-/Caddy-Variante: in `deploy/production.env` die Zeile `VC_ORGANIZER_AUTH=app` ergänzen, den Dienst neu starten und das erste Admin-Konto anlegen:
+
+```sh
+docker compose --env-file deploy/production.env -f deploy/compose.yaml up -d
+docker compose --env-file deploy/production.env -f deploy/compose.yaml exec app node dist/server/apps/server/admin-cli.js admin setzen <Name>
+```
+
+Danach unter `https://DEINE-DOMAIN/verwaltung` anmelden. `admin liste` und `admin entfernen <Name>` funktionieren genauso; `admin setzen` für einen bestehenden Namen ändert das Passwort und beendet dessen Sitzungen. Zurück zur Voreinstellung: die Zeile wieder entfernen (oder `VC_ORGANIZER_AUTH=off`) und den Dienst neu starten; die Konten bleiben in `accounts.sqlite` im Volume erhalten. Ohne vorgeschaltete Anmeldung ist das Anlegen von Räumen dann wieder offen.
+
+Für die nginx-/systemd-Variante schaltet `einrichten.sh --veranstalter-verwaltung` den Modus ein und `--nginx-anmeldung` zurück; ohne Option bleibt der jeweils eingestellte Modus erhalten. Die Einzelheiten stehen in `deploy/nginx-systemd/README.md`. Bei einem eigenen Proxy und lokal genügt `ORGANIZER_AUTH=app` in `.env` oder in der Umgebung; die Kommandozeile `node dist/server/apps/server/admin-cli.js admin setzen <Name>` muss dann unter dem Konto laufen, dem `DATA_DIR` gehört, und verwendet dasselbe `DATA_DIR`.
+
+Sitzungen gelten für Veranstalter bis zu 2 Stunden ohne Aktivität und höchstens 12 Stunden, für Admins 30 Minuten beziehungsweise 8 Stunden. Die Sicherheitsannahmen und offenen Risiken dieser zusätzlichen öffentlichen Anmelde- und Verwaltungsoberfläche beschreibt `SECURITY.md`.
 
 ## Prüfen
 
@@ -119,7 +140,7 @@ npx playwright install chromium
 npm run test:e2e
 ```
 
-Die Browserprüfungen starten den gebauten Dienst auf Port 4310. Läuft dort bereits ein Dienst, würde er wiederverwendet; dann mit `E2E_PORT` einen freien Port wählen, in PowerShell etwa `$env:E2E_PORT = '4430'; npm run test:e2e`. Weil der Dienst höchstens sechs neue Räume pro Minute und Adresse anlegt, wartet die Testhilfe bei Bedarf auf das nächste Zeitfenster.
+Die Browserprüfungen starten den gebauten Dienst auf Port 4310 und für die Veranstalterverwaltung einen zweiten mit `ORGANIZER_AUTH=app` auf dem nächsten Port (4311). Läuft auf 4310 bereits ein Dienst, würde er wiederverwendet; ein belegter zweiter Port bricht den Lauf ab. Dann mit `E2E_PORT` zwei freie aufeinanderfolgende Ports wählen, in PowerShell etwa `$env:E2E_PORT = '4430'; npm run test:e2e`. Weil der Dienst höchstens sechs neue Räume pro Minute und Adresse anlegt, wartet die Testhilfe bei Bedarf auf das nächste Zeitfenster.
 
 Die Browserprüfungen verwenden getrennte Browser-Kontexte, synthetische Kamera-/Fensterquellen und das echte lokale ONNX-Modell. Das NASA-Personenbild unter `tests/fixtures` ist gemeinfrei und dient ausschließlich Tests. Private Kamera-IDs werden im Test mit an WebRTC übergebenen Tracks verglichen, um eine Weitergabe der unbearbeiteten Quelle zu erkennen.
 

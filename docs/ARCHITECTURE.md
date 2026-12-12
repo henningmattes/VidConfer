@@ -16,6 +16,9 @@
 | `apps/web/src/media/mesh.ts`                   | Authentifizierte direkte Peer-Verbindungen, geordnete Signalisierung, Qualitätsbudgets, Chat, Whiteboard und Stummschalten über `vidconfer-control` |
 | `packages/protocol`                            | Nachrichtentypen, Raumzustand, Eingabegrenzen, Chat- und Whiteboard-Nachrichtenform und JOSE-Authentifizierung                                      |
 | `apps/server`                                  | HTTP, WebSocket-Vermittlung und SQLite-Raumablage; keine Medienverarbeitung, keine Chat- und keine Whiteboard-Inhalte                               |
+| `apps/server/organizers.ts`, `accounts.ts`     | Nur mit `ORGANIZER_AUTH=app`: Anmeldung, Sitzungen, CSRF, Einrichtungslinks, Admin-API und Kontoablage `accounts.sqlite`                            |
+| `apps/server/admin-cli.ts`                     | Admin-Konten ausschließlich auf dem Server anlegen, auflisten und entfernen                                                                         |
+| `apps/web/src/AccountApp.vue`                  | Seiten `/anmelden`, `/einrichten` und `/verwaltung` der optionalen Veranstalterverwaltung, getrennt nachgeladen                                     |
 | `assets/models`, `licenses`                    | Fixiertes Modell, Herkunft, Prüfsummen und Lizenznachweise                                                                                          |
 | `deploy`                                       | Eigener HTTPS-/Vermittlungs-/STUN-Betrieb                                                                                                           |
 
@@ -76,6 +79,19 @@ Beim Zeichnen sammelt der Absender Punkte (Bewegungen unter 6 Einheiten entfalle
 Vite erstellt statische App-Dateien und den Worker. Modell und WASM liegen im Release auf demselben Ursprung; Modellbytes werden gegen das ausgelieferte Manifest geprüft. Für den Betrieb werden Dateien vorkomprimiert. Der Service Worker cached ausschließlich eigene öffentliche App-/Laufzeit-/Modelldateien, keine API-Antworten oder Zugangsdaten. Neue Worker warten regulär auf das Ende der alten App-Sitzungen.
 
 Der Node-Dienst hält aktive Sockets im Speicher und speichert Raumdaten in SQLite. Ein Serverneustart erfordert neue Signalisierung, aber keine zentrale Medienwiederherstellung. Der Gastgeber muss zur erneuten Autorisierung verfügbar sein. Caddy terminiert HTTPS; coturn läuft standardmäßig ausschließlich als STUN-Helfer. Optional (`TURN_SECRET`/`TURN_URLS`) gibt der Server authentifizierten Raummitgliedern in `hello` zeitlich begrenzte TURN-REST-Zugangsdaten für einen eigenen coturn-Relay; andere TURN-Angaben werden in Server und Browser abgewiesen.
+
+## Wer Räume anlegen darf
+
+`ORGANIZER_AUTH` steuert, ob die App selbst prüft, wer `POST /api/rooms` aufrufen darf. In der Voreinstellung (`off`) tut sie das nicht: Sie registriert keine Konto-Routen, öffnet keine Kontodatenbank, und `/api/config` bleibt unverändert; ein vorgeschalteter Proxy entscheidet (nginx-Variante: Basic Auth über `vidconfer-zugang`). Mit `app` registriert `buildServer` die Routen aus `organizers.ts`, liefert `/anmelden`, `/einrichten` und `/verwaltung` als App-Seiten aus und meldet `organizerAuth: true` in `/api/config`. Die Startseite fragt dann den Anmeldestatus ab und schickt `X-CSRF-Token` beim Anlegen mit; Einladungslinks unter `/room/…` fragen nichts davon ab.
+
+`accounts.sqlite` liegt neben `rooms.sqlite` in `DATA_DIR`, damit Räume und Konten getrennt bleiben und Räume weiter ablaufen, während Konten dauerhaft sind. Tabellen:
+
+| Tabelle    | Spalten                                                                                                                                                                   |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `accounts` | `id`, `name` (eindeutig, ohne Groß-/Kleinschreibung), `role` (`admin`/`organizer`), `passwordHash`, `disabled`, `setupHash`, `setupExpiresAt`, `createdAt`, `lastLoginAt` |
+| `sessions` | `hash` (SHA-256 des Cookie-Tokens), `accountId`, `createdAt`, `lastSeen`                                                                                                  |
+
+Endpunkte: `GET /api/auth/session`, `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/auth/setup-info`, `POST /api/auth/setup`; für Admins `GET`/`POST /api/admin/organizers`, `POST /api/admin/organizers/:id/disable|enable|reset` und `DELETE /api/admin/organizers/:id`. Sitzungsprüfung und Ratenbegrenzung der Anmeldung (`LoginThrottle`, im Speicher) sitzen in `organizers.ts`; Passworthashing, Einrichtungslinks und Sitzungsablauf in `accounts.ts`. Die Kommandozeile öffnet dieselbe Datei in einem eigenen Prozess; SQLite im WAL-Modus mit `busy_timeout` ordnet die Zugriffe, und der Dienst liest Konten bei jeder Anfrage neu.
 
 ## Offene Abnahme
 

@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Manages the admin accounts of the optional organiser management (ORGANIZER_AUTH=app,
+# set up with einrichten.sh --veranstalter-verwaltung). Admins sign in on /verwaltung and
+# invite organisers there; admins themselves exist only through this command.
+# Runs the app's command line as the service account, so the account database keeps its
+# owner. Passwords are typed interactively and stored only as scrypt hashes.
+#
+#   sudo vidconfer-verwaltung admin setzen <Name>
+#   sudo vidconfer-verwaltung admin liste
+#   sudo vidconfer-verwaltung admin entfernen <Name>
+set -euo pipefail
+ENV_FILE=/etc/vidconfer/vidconfer.env
+[ "$(id -u)" -eq 0 ] || { echo "Bitte mit sudo ausführen."; exit 1; }
+[ -f "$ENV_FILE" ] || { echo "$ENV_FILE fehlt; zuerst einrichten.sh ausführen."; exit 1; }
+setting() { sed -n "s/^$1=//p" "$ENV_FILE" | head -n 1; }
+DATA_DIR=$(setting DATA_DIR)
+cd /
+exec runuser -u vidconfer -- env \
+  DATA_DIR="${DATA_DIR:-/var/lib/vidconfer}" \
+  ORGANIZER_AUTH="$(setting ORGANIZER_AUTH)" \
+  ALLOWED_ORIGIN="$(setting ALLOWED_ORIGIN)" \
+  /usr/local/bin/node /opt/vidconfer/current/dist/server/apps/server/admin-cli.js "$@"

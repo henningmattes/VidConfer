@@ -11,6 +11,10 @@ services:
       STUN_URLS: stun:${VC_DOMAIN}:3478
       TRUST_PROXY: 'true'
       MAX_ROOMS: '100'
+      # off (default): anyone who reaches the site may create rooms. app: only organisers
+      # signed in on /verwaltung may; admins via `docker compose … exec app node
+      # dist/server/apps/server/admin-cli.js admin setzen <Name>`. See README.md.
+      ORGANIZER_AUTH: ${VC_ORGANIZER_AUTH:-off}
     volumes:
       - room-data:/app/data
     expose:

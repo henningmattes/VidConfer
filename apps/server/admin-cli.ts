@@ -149,8 +149,6 @@ async function main(args: string[]) {
 
 main(process.argv.slice(2)).catch((error: unknown) => {
   reader?.close();
-  process.stderr.write(
-    `${error instanceof CliError || error instanceof Error ? error.message : 'Unbekannter Fehler.'}\n`,
-  );
+  process.stderr.write(`${error instanceof Error ? error.message : 'Unbekannter Fehler.'}\n`);
   process.exitCode = 1;
 });
