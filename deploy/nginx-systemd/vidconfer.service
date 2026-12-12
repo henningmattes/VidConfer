@@ -1,0 +1,40 @@
+[Unit]
+Description=VidConfer Vermittlungsdienst (nur Verbindungsaufbau, keine Medien)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vidconfer
+Group=vidconfer
+WorkingDirectory=/opt/vidconfer/current
+EnvironmentFile=/etc/vidconfer/vidconfer.env
+ExecStart=/usr/local/bin/node dist/server/apps/server/index.js
+Restart=on-failure
+RestartSec=3
+# Room state only; no media, keys or invitation links are stored.
+StateDirectory=vidconfer
+StateDirectoryMode=0750
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

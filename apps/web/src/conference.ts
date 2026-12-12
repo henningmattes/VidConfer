@@ -123,8 +123,15 @@ export class Conference {
       : 'Das hat nicht geklappt. Bitte erneut versuchen.';
   }
   private async json(response: Response) {
-    const body = await response.json();
-    if (!response.ok) throw new Error(body.error || 'Die Anfrage ist fehlgeschlagen.');
+    // A reverse proxy may answer with HTML, for example when room creation requires a login.
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok)
+      throw new Error(
+        body.error ||
+          (response.status === 401
+            ? 'Zum Anlegen eines Raums ist eine Anmeldung nötig. Bitte die Adresse /anmelden öffnen.'
+            : 'Die Anfrage ist fehlgeschlagen.'),
+      );
     return body;
   }
   async create(title: string, password: string, durationMinutes: number) {

@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Manages the operator logins that may create VidConfer rooms.
+# Passwords are typed interactively and stored only as SHA-512-crypt hashes.
+set -euo pipefail
+FILE=/etc/vidconfer/htpasswd
+
+usage() {
+  echo "Aufruf: sudo vidconfer-zugang setzen <Name> [<Name> ...] | liste | entfernen <Name>"
+  exit 1
+}
+[ "$(id -u)" -eq 0 ] || { echo "Bitte mit sudo ausführen."; exit 1; }
+valid_name() { [[ $1 =~ ^[A-Za-z0-9._-]{1,32}$ ]] || { echo "Ungültiger Name: $1"; exit 1; }; }
+write_without() {
+  local name=$1 tmp
+  tmp=$(mktemp "$FILE.XXXXXX")
+  grep -v "^${name}:" "$FILE" >"$tmp" || true
+  echo "$tmp"
+}
+install_file() {
+  chown root:www-data "$1"
+  chmod 0640 "$1"
+  mv "$1" "$FILE"
+}
+touch "$FILE"
+
+case "${1:-}" in
+  setzen)
+    shift
+    [ $# -ge 1 ] || usage
+    for name in "$@"; do
+      valid_name "$name"
+      read -rsp "Neues Passwort für $name: " first
+      echo
+      read -rsp "Passwort wiederholen: " second
+      echo
+      if [ "$first" != "$second" ] || [ ${#first} -lt 10 ]; then
+        echo "Die Passwörter stimmen nicht überein oder sind kürzer als 10 Zeichen."
+        exit 1
+      fi
+      hash=$(printf '%s' "$first" | openssl passwd -6 -stdin)
+      unset first second
+      tmp=$(write_without "$name")
+      echo "${name}:${hash}" >>"$tmp"
+      install_file "$tmp"
+      echo "Zugang für $name gesetzt."
+    done
+    ;;
+  liste)
+    cut -d: -f1 "$FILE"
+    ;;
+  entfernen)
+    [ $# -eq 2 ] || usage
+    valid_name "$2"
+    install_file "$(write_without "$2")"
+    echo "Zugang für $2 entfernt."
+    ;;
+  *)
+    usage
+    ;;
+esac

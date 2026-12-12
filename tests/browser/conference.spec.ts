@@ -147,6 +147,58 @@ test('wrong passwords remain outside the conference and no account is required',
   }
 });
 
+test('a custom background image replaces the room behind the person for every participant', async ({
+  browser,
+}) => {
+  const first = await browser.newContext({ permissions: ['camera', 'microphone'] });
+  const second = await browser.newContext({ permissions: ['camera', 'microphone'] });
+  try {
+    await installMediaInstrumentation(first);
+    await installMediaInstrumentation(second);
+    const host = await first.newPage();
+    const guest = await second.newPage();
+    const link = await createRoom(host);
+    await join(host, 'Gastgeber');
+    await guest.goto(link);
+    await join(guest, 'Gast', false);
+    const png = await host.evaluate(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 64;
+      canvas.height = 36;
+      const c = canvas.getContext('2d')!;
+      c.fillStyle = '#c81e1e';
+      c.fillRect(0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL('image/png').split(',')[1];
+    });
+    await host.getByRole('button', { name: 'Einstellungen', exact: true }).click();
+    await host.getByLabel('Eigenes Hintergrundbild auswählen').setInputFiles({
+      name: 'hintergrund.png',
+      mimeType: 'image/png',
+      buffer: Buffer.from(png, 'base64'),
+    });
+    // The guest receives the composed picture: the corner shows the chosen image.
+    const remote = guest.locator('.camera-gallery .video-tile:not(.is-self) video').first();
+    await expect
+      .poll(() =>
+        remote.evaluate((v: HTMLVideoElement) => {
+          if (!v.videoWidth) return false;
+          const canvas = document.createElement('canvas');
+          canvas.width = v.videoWidth;
+          canvas.height = v.videoHeight;
+          const c = canvas.getContext('2d')!;
+          c.drawImage(v, 0, 0);
+          const [r, g, b] = c.getImageData(2, 2, 1, 1).data;
+          return r > 150 && g < 100 && b < 100;
+        }),
+      )
+      .toBe(true);
+    expect(await rawWasNeverSent(host)).toBe(true);
+  } finally {
+    await first.close();
+    await second.close();
+  }
+});
+
 test('host removal rotates invitations, and remaining guests keep video after the host leaves', async ({
   browser,
 }) => {

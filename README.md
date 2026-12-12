@@ -68,6 +68,8 @@ docker compose --env-file deploy/production.env -f deploy/compose.yaml up --buil
 
 Danach `https://DEINE-DOMAIN` öffnen. Caddy verwaltet HTTPS-Zertifikate. Voraussetzung ist eine funktionierende öffentliche Domain mit erreichbarem Server; Zertifikatsausstellung benötigt die ACME-Zertifizierungsstelle. Das ist Infrastruktur des Betreibers, keine Telemetrie der Teilnehmeranwendung.
 
+Läuft auf dem Server bereits nginx mit certbot, eignet sich die Variante ohne Docker in `deploy/nginx-systemd`: systemd-Dienst, eigene nginx-Site, Let's-Encrypt-Zertifikat, coturn nur als STUN und eine Anmeldung, die das Anlegen von Räumen auf berechtigte Personen beschränkt.
+
 Für einen bestehenden Reverse Proxy kann der Node-Dienst separat laufen. `.env.example` enthält die Optionen; eine lokale `.env` wird beim Serverstart geladen. `ALLOWED_ORIGIN` muss exakt zur öffentlichen HTTPS-Adresse passen, ohne abschließenden Schrägstrich. `STUN_URLS` enthält ausschließlich eigene `stun:`-/`stuns:`-Adressen. TURN wird von der Anwendung zurückgewiesen. `TRUST_PROXY` nur aktivieren, wenn ein eigener vorgeschalteter Proxy den alleinigen Zugriff auf den Backend-Port hat.
 
 Der Ordner beziehungsweise das Volume `data` enthält nur Raumzustände, Ablaufzeiten und gehashte Zugangsdaten. Abgelaufene Räume werden gelöscht. Keine privaten Teilnehmer- oder Gastgeber-Signaturschlüssel und keine Medien werden dort gespeichert. Für Backups die SQLite-Datei konsistent sichern, beispielsweise bei gestopptem Dienst einschließlich WAL-Datei oder über ein SQLite-Backup.
