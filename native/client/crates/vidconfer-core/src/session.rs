@@ -1306,11 +1306,12 @@ impl Session {
         self.publish();
     }
 
-    /// mesh.ts `quality(peer)`: camera budget and frame rate from the profile, small audio
-    /// budget.
+    /// mesh.ts `quality(peer)`: camera budget and frame rate from the profile, screen shares
+    /// 1.2 Mbit/s at 10 frames/s, small audio budget.
     fn apply_quality(&mut self, id: &str) {
         let profile = self.media.profile();
         let camera = self.media.camera_track_id();
+        let screens = self.media.screen_track_ids();
         let Some(peer) = self.peers.get(id) else { return };
         for (track_id, sender) in &peer.senders {
             let mut parameters = sender.parameters();
@@ -1322,6 +1323,9 @@ impl Session {
                     encoding.max_bitrate = Some(profile.bitrate);
                     encoding.max_framerate = Some(profile.frame_rate as f64);
                     encoding.scale_resolution_down_by = Some(1.0);
+                } else if screens.contains(track_id) {
+                    encoding.max_bitrate = Some(crate::screen::SCREEN_BITRATE);
+                    encoding.max_framerate = Some(crate::screen::SCREEN_FPS as f64);
                 } else {
                     encoding.max_bitrate = Some(AUDIO_BITRATE);
                 }

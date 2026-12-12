@@ -28,6 +28,9 @@ use crate::quality::{self, Profile, Room};
 use crate::video::{VideoSlot, YuvFrame};
 use crate::Repaint;
 
+mod share;
+pub use share::LocalShare;
+
 pub const SAMPLE_RATE: u32 = 48_000;
 
 /// Processes every camera frame before it is sent or shown. Returning `None` drops the
@@ -173,6 +176,7 @@ pub struct LocalMedia {
     pub counters: Arc<Counters>,
     changes: watch::Sender<u64>,
     repaint: Repaint,
+    shares: share::Shares,
 }
 
 impl LocalMedia {
@@ -211,6 +215,7 @@ impl LocalMedia {
             counters: Arc::new(Counters::default()),
             changes,
             repaint,
+            shares: Default::default(),
         })
     }
 
@@ -440,6 +445,7 @@ impl LocalMedia {
                 muted: !state.microphone_on,
             });
         }
+        infos.extend(self.share_infos());
         infos
     }
 
@@ -449,6 +455,7 @@ impl LocalMedia {
         if let Some(audio) = self.audio.lock().unwrap().as_ref() {
             tracks.push((MediaStreamTrack::Audio(audio.track.clone()), audio.stream.clone()));
         }
+        tracks.extend(self.share_tracks());
         tracks
     }
 
@@ -471,6 +478,7 @@ impl LocalMedia {
 
     /// Stops camera and tone, releases devices. Called when the client closes.
     pub fn shutdown(&self) {
+        self.stop_all_shares();
         self.camera_generation.fetch_add(1, Ordering::Relaxed);
         self.capture.lock().unwrap().take();
         if let Some(task) = self.synthetic_video.lock().unwrap().take() {

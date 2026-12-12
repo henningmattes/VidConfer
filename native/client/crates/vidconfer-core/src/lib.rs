@@ -17,6 +17,7 @@ mod compat_tests;
 pub mod link;
 pub mod media;
 pub mod quality;
+pub mod screen;
 pub mod session;
 pub mod synthetic;
 pub mod video;

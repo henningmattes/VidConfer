@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use vidconfer_core::{Command, Engine, EngineOptions, MediaOptions, Stage};
+use vidconfer_core::{Command, Engine, EngineOptions, MediaOptions, Stage, screen};
 
 const USAGE: &str = "\
 usage: vidconfer-headless [options] (--invite-stdin | --invite-file PATH | INVITE_URL)
@@ -33,6 +33,15 @@ usage: vidconfer-headless [options] (--invite-stdin | --invite-file PATH | INVIT
   --min-frames N         exit with 2 unless at least N remote video frames arrived (default: 10)
   --report PATH          also write the JSON report to PATH
   --camera-test SECONDS  open the real camera (no call), report frames and size, exit
+  --share SOURCE         share a screen from the start: synthetic | monitor:N | window:TITLE
+                         (N counts from 0 = primary monitor, TITLE is a case-insensitive part)
+  --share-synthetic      the same as --share synthetic (moving 1280x720 test screen)
+  --share-monitor N      the same as --share monitor:N
+  --share-window TITLE   the same as --share window:TITLE
+                         --script also knows share=SOURCE and share-stop (stops all shares)
+  --screen-test SECONDS  capture --screen-target (default monitor:0) with Windows Graphics
+                         Capture without any call, report frames and size, send nothing, exit
+  --list-sources         print the monitors and windows that could be shared, exit
 ";
 
 struct Args {
@@ -50,6 +59,10 @@ struct Args {
     min_frames: u64,
     report: Option<String>,
     camera_test: Option<u64>,
+    share: Option<String>,
+    screen_test: Option<u64>,
+    screen_target: String,
+    list_sources: bool,
 }
 
 fn on_off(value: &str) -> Result<bool, String> {
@@ -76,6 +89,10 @@ fn parse_args() -> Result<Args, String> {
         min_frames: 10,
         report: None,
         camera_test: None,
+        share: None,
+        screen_test: None,
+        screen_target: "monitor:0".into(),
+        list_sources: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -100,6 +117,13 @@ fn parse_args() -> Result<Args, String> {
             "--min-frames" => args.min_frames = value()?.parse().map_err(|_| "bad --min-frames")?,
             "--report" => args.report = Some(value()?),
             "--camera-test" => args.camera_test = Some(value()?.parse().map_err(|_| "bad --camera-test")?),
+            "--share" => args.share = Some(value()?),
+            "--share-synthetic" => args.share = Some("synthetic".into()),
+            "--share-monitor" => args.share = Some(format!("monitor:{}", value()?)),
+            "--share-window" => args.share = Some(format!("window:{}", value()?)),
+            "--screen-test" => args.screen_test = Some(value()?.parse().map_err(|_| "bad --screen-test")?),
+            "--screen-target" => args.screen_target = value()?,
+            "--list-sources" => args.list_sources = true,
             "--size" => {
                 let v = value()?;
                 let (w, h) = v.split_once('x').ok_or("bad --size")?;
@@ -117,7 +141,7 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown option {other}")),
         }
     }
-    if args.invite.is_empty() && args.camera_test.is_none() {
+    if args.invite.is_empty() && args.camera_test.is_none() && args.screen_test.is_none() && !args.list_sources {
         return Err("an invitation link is required".into());
     }
     if !["offerer", "answerer", "random"].contains(&args.role.as_str()) {
@@ -158,6 +182,88 @@ fn camera_test(seconds: u64) -> ExitCode {
     if preview.frames.load(Ordering::Relaxed) > 0 { ExitCode::SUCCESS } else { ExitCode::from(2) }
 }
 
+/// `synthetic`, `monitor:N` (0 = primary) or `window:TITLE` (case-insensitive part).
+fn resolve_source(spec: &str) -> Result<screen::ShareSource, String> {
+    if spec == "synthetic" {
+        return Ok(screen::synthetic_source());
+    }
+    if let Some(n) = spec.strip_prefix("monitor:") {
+        let index: usize = n.parse().map_err(|_| format!("bad monitor index {n}"))?;
+        return screen::list_monitors().into_iter().nth(index).ok_or_else(|| format!("no monitor {index}"));
+    }
+    if let Some(title) = spec.strip_prefix("window:") {
+        return screen::find_window(title).ok_or_else(|| format!("no shareable window with a title containing {title:?}"));
+    }
+    Err(format!("unknown share source {spec:?} (synthetic | monitor:N | window:TITLE)"))
+}
+
+fn source_json(s: &screen::ShareSource) -> Value {
+    json!({ "kind": format!("{:?}", s.kind), "label": s.label, "detail": s.detail })
+}
+
+fn list_sources() -> ExitCode {
+    let report = json!({
+        "supported": screen::capture_supported(),
+        "monitors": screen::list_monitors().iter().map(source_json).collect::<Vec<_>>(),
+        "windows": screen::list_windows().iter().map(source_json).collect::<Vec<_>>(),
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    ExitCode::SUCCESS
+}
+
+/// Captures a screen or window through the same capture code as a share, without joining
+/// anything and without sending.
+fn screen_test(seconds: u64, target: &str) -> ExitCode {
+    let source = match resolve_source(target) {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    eprintln!("capturing {:?} ({}) for {seconds} s", source.label, source.detail);
+    let slot = vidconfer_core::VideoSlot::new();
+    let ended = Arc::new(std::sync::Mutex::new(None::<String>));
+    let (sink, end) = (slot.clone(), ended.clone());
+    let started = Instant::now();
+    let first = Arc::new(std::sync::Mutex::new(None::<u64>));
+    let first_sink = first.clone();
+    let capture = screen::ScreenCapture::start(
+        source.target.clone(),
+        screen::SCREEN_FPS,
+        Box::new(move |buffer| {
+            first_sink.lock().unwrap().get_or_insert(started.elapsed().as_millis() as u64);
+            sink.publish(vidconfer_core::YuvFrame::from_i420(&buffer));
+        }),
+        Box::new(move |reason| *end.lock().unwrap() = Some(reason)),
+    );
+    std::thread::sleep(Duration::from_secs(seconds));
+    drop(capture);
+    let frames = slot.frames.load(Ordering::Relaxed);
+    let report = json!({
+        "supported": screen::capture_supported(),
+        "source": source_json(&source),
+        "seconds": seconds,
+        "frames": frames,
+        "changes": slot.changes.load(Ordering::Relaxed),
+        "width": slot.width.load(Ordering::Relaxed),
+        "height": slot.height.load(Ordering::Relaxed),
+        "firstFrameMs": *first.lock().unwrap(),
+        "ended": *ended.lock().unwrap(),
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    if frames > 0 { ExitCode::SUCCESS } else { ExitCode::from(2) }
+}
+
+/// A received screen share, followed over the whole call.
+struct SeenScreen {
+    peer: String,
+    label: String,
+    slot: Arc<vidconfer_core::VideoSlot>,
+    first_ms: u64,
+    removed_ms: Option<u64>,
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(args) => args,
@@ -171,6 +277,12 @@ fn main() -> ExitCode {
     };
     if let Some(seconds) = args.camera_test {
         return camera_test(seconds);
+    }
+    if args.list_sources {
+        return list_sources();
+    }
+    if let Some(seconds) = args.screen_test {
+        return screen_test(seconds, &args.screen_target);
     }
     let started = Instant::now();
     let options = EngineOptions {
@@ -201,6 +313,21 @@ fn main() -> ExitCode {
     if args.microphone {
         engine.set_microphone(true);
     }
+    // Own shares started in this run (their counters outlive the share).
+    let mut own_shares: Vec<vidconfer_core::media::LocalShare> = Vec::new();
+    let start_share = |spec: &str, own_shares: &mut Vec<vidconfer_core::media::LocalShare>| {
+        match resolve_source(spec).and_then(|source| engine.media().start_share(&source)) {
+            Ok(id) => {
+                own_shares.extend(engine.media().local_shares().into_iter().filter(|s| s.id == id));
+                log(started, format!("sharing {spec}"));
+            }
+            Err(error) => log(started, format!("share {spec} failed: {error}")),
+        }
+    };
+    if let Some(spec) = &args.share {
+        start_share(spec, &mut own_shares);
+    }
+    let mut screens_seen: Vec<SeenScreen> = Vec::new();
     let mut identity = vidconfer_core::protocol::create_identity(&args.name);
     // The participant with the lower peer id creates the data channel and the first offer.
     match args.role.as_str() {
@@ -253,6 +380,28 @@ fn main() -> ExitCode {
                 seen.retain(|(id, _)| *id != p.id);
                 seen.push((p.id.clone(), p.clone()));
             }
+            let now_ms = started.elapsed().as_millis() as u64;
+            let current: Vec<(String, vidconfer_core::view::ScreenView)> =
+                v.peers.iter().flat_map(|p| p.screens.iter().map(|s| (p.name.clone(), s.clone()))).collect();
+            for (peer, screen) in &current {
+                if !screens_seen.iter().any(|s| Arc::ptr_eq(&s.slot, &screen.video)) {
+                    log(started, format!("remote screen from {peer}: {}", screen.label));
+                    screens_seen.push(SeenScreen {
+                        peer: peer.clone(),
+                        label: screen.label.clone(),
+                        slot: screen.video.clone(),
+                        first_ms: now_ms,
+                        removed_ms: None,
+                    });
+                }
+            }
+            for s in screens_seen.iter_mut() {
+                let present = current.iter().any(|(_, c)| Arc::ptr_eq(&c.video, &s.slot));
+                if !present && s.removed_ms.is_none() {
+                    log(started, format!("remote screen removed: {}", s.label));
+                    s.removed_ms = Some(now_ms);
+                }
+            }
             let frames: u64 =
                 v.peers.iter().filter_map(|p| p.camera.as_ref()).map(|c| c.frames.load(Ordering::Relaxed)).sum();
             (v.stage, frames, v.chat_sent)
@@ -293,8 +442,11 @@ fn main() -> ExitCode {
                         "camera-on" => engine.set_camera(true),
                         "camera-off" => engine.set_camera(false),
                         "leave" => engine.leave(),
+                        "share-stop" => engine.media().stop_all_shares(),
                         other => {
-                            if let Some(text) = other.strip_prefix("chat=") {
+                            if let Some(spec) = other.strip_prefix("share=") {
+                                start_share(spec, &mut own_shares);
+                            } else if let Some(text) = other.strip_prefix("chat=") {
                                 chat_request += 1;
                                 pending_chat = Some((chat_request, text.to_owned(), Instant::now()));
                                 engine.command(Command::SendChat { request: chat_request, text: text.to_owned() });
@@ -355,8 +507,26 @@ fn main() -> ExitCode {
             "videoFrames": engine.media().counters.video_frames_sent.load(Ordering::Relaxed),
             "audioFrames10ms": engine.media().counters.audio_frames_sent.load(Ordering::Relaxed),
             "microphoneOn": engine.media().state().microphone_on,
+            "screens": own_shares.iter().map(|s| json!({
+                "label": s.label,
+                "frames": s.frames_sent.load(Ordering::Relaxed),
+                "width": s.preview.width.load(Ordering::Relaxed),
+                "height": s.preview.height.load(Ordering::Relaxed),
+            })).collect::<Vec<_>>(),
+            "sharesAtEnd": engine.media().local_shares().len(),
         },
+        "shareNotice": engine.media().take_share_notice(),
         "remote": remote_report(&seen),
+        "remoteScreens": screens_seen.iter().map(|s| json!({
+            "peer": s.peer,
+            "label": s.label,
+            "frames": s.slot.frames.load(Ordering::Relaxed),
+            "changes": s.slot.changes.load(Ordering::Relaxed),
+            "width": s.slot.width.load(Ordering::Relaxed),
+            "height": s.slot.height.load(Ordering::Relaxed),
+            "firstSeenMs": s.first_ms,
+            "removedMs": s.removed_ms,
+        })).collect::<Vec<_>>(),
         "peersAtEnd": peers,
         "elapsedMs": started.elapsed().as_millis() as u64,
     });
