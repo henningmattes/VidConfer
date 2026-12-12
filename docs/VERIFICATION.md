@@ -13,7 +13,7 @@ Dies ist weder ein Test mit 30 getrennten physischen Geräten noch ein Internet-
 | Prüfung                                                                                         | Ergebnis                                                                                          |
 | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | `npm run build`                                                                                 | Vue-/Server-Typprüfung und beide Produktionsbuilds erfolgreich                                    |
-| `npm test`                                                                                      | NNU Prüfungen erfolgreich                                                                         |
+| `npm test`                                                                                      | 105 Prüfungen erfolgreich                                                                         |
 | `npm run test:e2e` mit `E2E_PORT=4450`                                                          | 20 Browserprüfungen erfolgreich                                                                   |
 | `npx prettier --check` auf allen geänderten Dateien                                             | Formatierung eingehalten                                                                          |
 | `npm audit --omit=dev`                                                                          | Keine gemeldeten Schwachstellen in Laufzeitabhängigkeiten zum Prüfzeitpunkt                       |
@@ -61,7 +61,7 @@ Die 20 Browserprüfungen umfassen:
 19. Keine Spur hinter einer schnell bewegten Person.
 20. Zeit je Bild im Worker für 320 × 180 bis 1920 × 1080.
 
-Die Browserprüfungen liefen am 12. Dezember 2026 mit `E2E_PORT=4450` gegen einen eigens gestarteten Dienst, nicht gegen eine laufende Instanz. Weil der Dienst höchstens sechs neue Räume pro Minute und Adresse anlegt, wartet `createRoom` bei einer 429-Antwort das Zeitfenster ab; der gesamte Lauf dauerte rund 2,5 Minuten.
+Die Browserprüfungen liefen am 12. Dezember 2026 mit `E2E_PORT=4450` gegen einen eigens gestarteten Dienst, nicht gegen eine laufende Instanz. Weil der Dienst höchstens sechs neue Räume pro Minute und Adresse anlegt, wartet `createRoom` bei einer 429-Antwort das Zeitfenster ab; der gesamte Lauf dauerte rund 3,3 Minuten.
 
 Die Browser-Instrumentierung vergleicht die ursprünglichen Kameratracks mit den an `RTCPeerConnection` übergebenen Tracks. In diesen Prüfungen wurde keine unbearbeitete Kameraquelle angehängt. Zusätzlich werden unerwartete externe HTTP-Anfragen und JavaScript-Seitenfehler geprüft. Das ist ein konkreter Regressionsnachweis, keine allgemeine formale Sicherheitsgarantie.
 
