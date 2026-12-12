@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Conference } from './conference.ts';
 import Icon from './components/Icon.vue';
 import VideoTile from './components/VideoTile.vue';
 import AudioSink from './components/AudioSink.vue';
 import Dialog from './components/Dialog.vue';
+import type { ChatMode } from '../../../packages/protocol/index.ts';
+import { MAX_CHAT_TEXT } from '../../../packages/protocol/chat.ts';
 
 const conference = new Conference();
 const state = conference.state;
@@ -14,8 +16,76 @@ const modal = ref<'' | 'create' | 'settings' | 'invite' | 'about' | 'end' | 'rem
 const title = ref('Unsere Konferenz');
 const roomPassword = ref('');
 const duration = ref(120);
+const waitingRoom = ref(false);
 const joinLink = ref('');
 const participantsOpen = ref(false);
+const chatOpen = ref(false);
+const chatDraft = ref('');
+const chatSeen = ref(0);
+const chatList = ref<HTMLElement>();
+const chatInput = ref<HTMLTextAreaElement>();
+const chatButton = ref<HTMLButtonElement>();
+const chatModes: { value: ChatMode; label: string }[] = [
+  { value: 'all', label: 'Alle' },
+  { value: 'host', label: 'Nur Gastgeber' },
+  { value: 'off', label: 'Aus' },
+];
+const chatUnread = computed(() =>
+  chatOpen.value ? 0 : Math.max(0, state.chatIncoming - chatSeen.value),
+);
+const canChat = computed(
+  () =>
+    state.authenticated && (state.chatMode === 'all' || (state.chatMode === 'host' && state.host)),
+);
+const chatHint = computed(() =>
+  !state.authenticated
+    ? 'Der Chat ist verfügbar, sobald du zugelassen bist.'
+    : state.chatMode === 'off'
+      ? 'Der Gastgeber hat den Chat ausgeschaltet.'
+      : state.chatMode === 'host' && !state.host
+        ? 'Nur der Gastgeber kann gerade schreiben.'
+        : '',
+);
+const clock = (time: number) =>
+  new Intl.DateTimeFormat('de', { hour: '2-digit', minute: '2-digit' }).format(time);
+watch(
+  () => state.chatIncoming,
+  (value) => {
+    if (chatOpen.value || value < chatSeen.value) chatSeen.value = value;
+  },
+);
+// Keyed on the newest message: the length stays constant once the history limit is reached.
+watch(
+  () => state.chat.at(-1)?.key,
+  async () => {
+    const list = chatList.value;
+    const atEnd = !list || list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+    await nextTick();
+    if (list && (atEnd || state.chat.at(-1)?.self)) list.scrollTop = list.scrollHeight;
+  },
+);
+async function toggleChat() {
+  if (chatOpen.value) return closeChat();
+  chatOpen.value = true;
+  chatSeen.value = state.chatIncoming;
+  await nextTick();
+  if (chatList.value) chatList.value.scrollTop = chatList.value.scrollHeight;
+  (canChat.value ? chatInput.value : chatList.value)?.focus();
+}
+async function closeChat() {
+  chatOpen.value = false;
+  await nextTick();
+  chatButton.value?.focus();
+}
+function sendChat() {
+  if (conference.sendChat(chatDraft.value)) chatDraft.value = '';
+}
+function chatKey(event: KeyboardEvent) {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    sendChat();
+  }
+}
 const audioBlocked = ref(false);
 const focusPeer = ref('');
 const removeTarget = ref('');
@@ -120,7 +190,7 @@ function focus(id: string) {
   focusPeer.value = focusPeer.value === id ? '' : id;
 }
 async function create() {
-  await conference.create(title.value, roomPassword.value, duration.value);
+  await conference.create(title.value, roomPassword.value, duration.value, waitingRoom.value);
   if (state.stage === 'preview') modal.value = '';
 }
 function selectBackground(event: Event) {
@@ -450,6 +520,10 @@ onBeforeUnmount(() => {
             <button class="text-link text-link-small" @click="conference.copyHostLink()">
               Persönlichen Gastgeberlink sichern<Icon name="lock" :size="13" />
             </button>
+            <p v-if="state.waitingRoom" class="form-hint preview-waiting">
+              <Icon name="clock" :size="14" />Warteraum eingeschaltet: Gäste warten, bis du sie
+              zulässt.
+            </p>
           </div>
           <p class="expiry-note">
             <Icon name="clock" :size="14" />Einladung gültig bis {{ expiry }}
@@ -562,6 +636,16 @@ onBeforeUnmount(() => {
               @expand="focus(peer.id)"
             />
           </section>
+          <div v-if="state.inWaitingRoom" class="waiting-notice" data-testid="waiting-notice">
+            <Icon name="clock" :size="22" />
+            <div>
+              <strong>Du bist im Warteraum.</strong
+              ><span
+                >Der Gastgeber wurde informiert und lässt dich gleich herein. Bitte dieses Fenster
+                geöffnet lassen.</span
+              >
+            </div>
+          </div>
           <div v-if="state.authenticated && !state.peers.length" class="empty-conference">
             <span>Dein Raum ist offen.</span
             ><button @click="modal = 'invite'">
@@ -585,6 +669,66 @@ onBeforeUnmount(() => {
               <Icon name="close" :size="19" />
             </button>
           </header>
+          <section v-if="state.host" class="waiting-room" aria-labelledby="waiting-room-title">
+            <div class="waiting-room-head">
+              <h3 id="waiting-room-title">
+                Warteraum<span v-if="state.waiting.length">{{ state.waiting.length }}</span>
+              </h3>
+              <button
+                class="switch"
+                role="switch"
+                :aria-checked="state.waitingRoom"
+                aria-label="Warteraum"
+                aria-describedby="waiting-room-hint"
+                @click="conference.setWaitingRoom(!state.waitingRoom)"
+              >
+                <span class="switch-knob" />
+              </button>
+            </div>
+            <p id="waiting-room-hint" class="waiting-room-hint">
+              {{
+                state.waitingRoom
+                  ? 'Neue Gäste warten, bis du sie zulässt.'
+                  : 'Gäste mit gültiger Einladung kommen direkt herein.'
+              }}
+            </p>
+            <ul v-if="state.waiting.length" class="waiting-list" aria-label="Wartende Gäste">
+              <li
+                v-for="guest in state.waiting"
+                :key="guest.id"
+                class="waiting-row"
+                data-testid="waiting-guest"
+              >
+                <span class="participant-avatar">{{ guest.name[0]?.toUpperCase() }}</span>
+                <div>
+                  <strong>{{ guest.name }}</strong
+                  ><span>wartet seit {{ clock(guest.since) }} Uhr</span>
+                </div>
+                <div class="waiting-actions">
+                  <button
+                    class="button button-small button-primary"
+                    :aria-label="`${guest.name} zulassen`"
+                    @click="conference.admitWaiting(guest.id)"
+                  >
+                    Zulassen</button
+                  ><button
+                    class="button button-small button-quiet"
+                    :aria-label="`${guest.name} ablehnen`"
+                    @click="conference.denyWaiting(guest.id)"
+                  >
+                    Ablehnen
+                  </button>
+                </div>
+              </li>
+            </ul>
+            <button
+              v-if="state.waiting.length"
+              class="button button-primary button-full"
+              @click="conference.admitAllWaiting()"
+            >
+              Alle zulassen
+            </button>
+          </section>
           <div class="participant-row">
             <span class="participant-avatar">{{ state.name[0]?.toUpperCase() }}</span>
             <div>
@@ -639,6 +783,99 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </aside>
+        <aside
+          v-show="chatOpen"
+          id="chat-panel"
+          class="chat-panel"
+          aria-labelledby="chat-title"
+          @keydown.esc.stop="closeChat"
+        >
+          <header>
+            <h2 id="chat-title">Chat</h2>
+            <button class="icon-button" aria-label="Chat schließen" @click="closeChat">
+              <Icon name="close" :size="19" />
+            </button>
+          </header>
+          <fieldset v-if="state.host" class="chat-mode">
+            <legend>Wer darf schreiben?</legend>
+            <div class="chat-mode-options">
+              <label v-for="option in chatModes" :key="option.value"
+                ><input
+                  type="radio"
+                  name="chat-mode"
+                  :value="option.value"
+                  :checked="state.chatMode === option.value"
+                  @change="conference.setChatMode(option.value)"
+                /><span>{{ option.label }}</span></label
+              >
+            </div>
+          </fieldset>
+          <p class="chat-note">
+            <Icon name="lock" :size="13" />Du siehst nur Nachrichten ab deinem Beitritt. Sie gehen
+            verschlüsselt direkt an die verbundenen Teilnehmer und werden nicht gespeichert.
+          </p>
+          <ol ref="chatList" class="chat-messages" aria-label="Chatverlauf" tabindex="0">
+            <li
+              v-for="message in state.chat"
+              :key="message.key"
+              class="chat-message"
+              :class="{ own: message.self, 'from-host': message.host, deleted: message.deleted }"
+              :data-message-id="message.id"
+              :data-sender-id="message.from"
+            >
+              <div class="chat-meta">
+                <strong>{{ message.name }}<span v-if="message.self"> (Du)</span></strong
+                ><span v-if="message.host" class="host-badge">Gastgeber</span
+                ><time :datetime="new Date(message.at).toISOString()">{{ clock(message.at) }}</time
+                ><button
+                  v-if="state.host && !message.deleted"
+                  class="icon-button chat-delete"
+                  :aria-label="`Nachricht von ${message.self ? 'dir' : message.name} löschen`"
+                  @click="conference.deleteChat(message.key)"
+                >
+                  <Icon name="trash" :size="14" />
+                </button>
+              </div>
+              <p v-if="message.deleted" class="chat-text chat-deleted">
+                Vom Gastgeber für alle gelöscht.
+              </p>
+              <p v-else class="chat-text">{{ message.text }}</p>
+            </li>
+            <li v-if="!state.chat.length" class="chat-empty">Noch keine Nachrichten.</li>
+          </ol>
+          <form class="chat-form" @submit.prevent="sendChat">
+            <label class="sr-only" for="chat-input">Nachricht an alle</label
+            ><textarea
+              id="chat-input"
+              ref="chatInput"
+              v-model="chatDraft"
+              rows="2"
+              :maxlength="MAX_CHAT_TEXT"
+              :disabled="!canChat"
+              :placeholder="canChat ? 'Nachricht an alle …' : ''"
+              aria-describedby="chat-hint"
+              @keydown="chatKey"
+            /><button
+              class="icon-button chat-send"
+              type="submit"
+              aria-label="Nachricht senden"
+              :disabled="!canChat || !chatDraft.trim()"
+            >
+              <Icon name="send" :size="18" />
+            </button>
+          </form>
+          <p id="chat-hint" class="chat-hint">
+            {{
+              chatHint ||
+              (chatDraft.length > MAX_CHAT_TEXT - 200
+                ? `${chatDraft.length} von ${MAX_CHAT_TEXT} Zeichen`
+                : 'Enter sendet, Umschalt+Enter beginnt eine neue Zeile.')
+            }}
+          </p>
+        </aside>
+      </div>
+      <div class="sr-only" aria-live="polite" aria-atomic="true" data-testid="chat-live">
+        {{ state.chatAnnouncement }}
       </div>
       <footer class="call-toolbar">
         <div class="toolbar-group toolbar-main">
@@ -674,12 +911,46 @@ onBeforeUnmount(() => {
         </div>
         <div class="toolbar-group toolbar-secondary">
           <button
+            ref="chatButton"
+            class="toolbar-button"
+            :class="{ active: chatOpen }"
+            :aria-expanded="chatOpen"
+            :aria-label="
+              chatUnread
+                ? `Chat, ${chatUnread} ${chatUnread === 1 ? 'ungelesene Nachricht' : 'ungelesene Nachrichten'}`
+                : undefined
+            "
+            aria-controls="chat-panel"
+            data-testid="chat-toggle"
+            @click="toggleChat"
+          >
+            <span
+              ><Icon name="chat" :size="23" /><b
+                v-if="chatUnread"
+                class="toolbar-badge"
+                aria-hidden="true"
+                data-testid="chat-unread"
+                >{{ chatUnread > 99 ? '99+' : chatUnread }}</b
+              ></span
+            ><small>Chat</small></button
+          ><button
             class="toolbar-button"
             :class="{ active: participantsOpen }"
+            :aria-label="
+              state.host && state.waiting.length
+                ? `${count} Teilnehmer, ${state.waiting.length} im Warteraum`
+                : undefined
+            "
             @click="participantsOpen = !participantsOpen"
           >
             <span
-              ><Icon name="users" :size="23" /><b>{{ count }}</b></span
+              ><Icon name="users" :size="23" /><b>{{ count }}</b
+              ><b
+                v-if="state.host && state.waiting.length"
+                class="toolbar-badge"
+                aria-hidden="true"
+                >{{ state.waiting.length }}</b
+              ></span
             ><small>Teilnehmer</small></button
           ><button class="toolbar-button" @click="modal = 'invite'">
             <span><Icon name="link" :size="23" /></span><small>Einladen</small></button
@@ -749,6 +1020,11 @@ onBeforeUnmount(() => {
           <option :value="1440">24 Stunden</option>
         </select>
         <p class="form-hint">Die Konferenz endet spätestens mit Ablauf der Einladung.</p>
+        <label class="checkbox-field" for="room-waiting"
+          ><input id="room-waiting" v-model="waitingRoom" type="checkbox" /><span
+            >Warteraum: Gäste erst nach meiner Zulassung hereinlassen</span
+          ></label
+        >
         <p v-if="state.error" class="alert alert-error" role="alert">{{ state.error }}</p>
         <button
           class="button button-primary button-full button-large"

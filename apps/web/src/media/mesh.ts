@@ -18,6 +18,12 @@ export interface PeerView {
   microphoneOn: boolean;
   cameraOn: boolean;
 }
+// Who sent a data channel message, from the host-signed admission of that channel.
+export interface ChatSender {
+  peer: string;
+  name: string;
+  role: 'host' | 'guest';
+}
 export interface NetworkStats {
   uploadKbps: number;
   downloadKbps: number;
@@ -58,6 +64,8 @@ export class Mesh {
   onState?: (state: Admission['state']) => void;
   onControl?: (token: string, secret?: string) => void;
   onControlReady?: (peer: string) => void;
+  onChat?: (sender: ChatSender, message: unknown) => void;
+  onChatDelete?: (token: string, from: string) => void;
   revoked = new Set<string>();
   constructor(
     private invite: Invite,
@@ -380,6 +388,17 @@ export class Mesh {
         }
         if (m.type === 'admin' && typeof m.token === 'string')
           this.onControl?.(m.token, typeof m.secret === 'string' ? m.secret : undefined);
+        if (m.type === 'chat' && !this.revoked.has(peer.admission.peer))
+          this.onChat?.(
+            {
+              peer: peer.admission.peer,
+              name: peer.admission.name,
+              role: peer.admission.role,
+            },
+            m,
+          );
+        if (m.type === 'chat-delete' && typeof m.token === 'string' && m.token.length < 8000)
+          this.onChatDelete?.(m.token, peer.admission.peer);
         if (m.type === 'leave') {
           this.departed.add(`${peer.admission.peer}:${peer.admission.session}`);
           this.remove(peer.admission.peer);
@@ -411,6 +430,20 @@ export class Mesh {
         peer.channel?.readyState === 'open'
       )
         peer.channel.send(JSON.stringify({ type: 'admin', token, secret }));
+  }
+  // Chat and chat deletions go directly to every connected participant, never via the server.
+  broadcast(message: object, except?: string): number {
+    const data = JSON.stringify(message);
+    let sent = 0;
+    for (const [id, peer] of this.peers)
+      if (id !== except && !this.revoked.has(id) && peer.channel?.readyState === 'open')
+        try {
+          peer.channel.send(data);
+          sent++;
+        } catch {
+          /* A closing or overloaded channel skips this message. */
+        }
+    return sent;
   }
   private syncPeer(peer: Peer) {
     if (!peer.pc || !peer.authenticated) return;

@@ -10,13 +10,16 @@ import {
   type JWTPayload,
 } from 'jose';
 import {
+  ADMIN_ACTIONS,
   CERTIFICATE_SECONDS,
+  CHAT_MODES,
   MESSAGE_SECONDS,
   TOKEN,
   UUID,
   cleanName,
   isPublicKey,
   isRoomState,
+  roomState,
   type Admission,
   type AdminCommand,
   type Invite,
@@ -183,19 +186,28 @@ export async function verifyRenewableAdmission(
   hostPublic: JWK,
   room: string,
 ): Promise<Admission> {
-  const untrusted = decodeJwt(certificate);
+  return admissionClaims(
+    certificate,
+    hostPublic,
+    room,
+    historicalDate(certificate, 'Teilnahmeberechtigung nicht erneuerbar.'),
+  );
+}
+// Rooms live at most 24 hours. Older signatures are never accepted historically.
+function historicalDate(token: string, error: string): Date {
+  let untrusted: JWTPayload;
+  try {
+    untrusted = decodeJwt(token);
+  } catch {
+    throw new Error(error);
+  }
   if (
     !Number.isSafeInteger(untrusted.iat) ||
     Number(untrusted.iat) > now() + 3 ||
     Number(untrusted.iat) < now() - 86_400
   )
-    throw new Error('Teilnahmeberechtigung nicht erneuerbar.');
-  return admissionClaims(
-    certificate,
-    hostPublic,
-    room,
-    new Date(Number(untrusted.iat) * 1000 + 1000),
-  );
+    throw new Error(error);
+  return new Date(Number(untrusted.iat) * 1000 + 1000);
 }
 export async function signSignal(identity: PeerIdentity, signal: Signal): Promise<string> {
   return jwt(signal as unknown as JWTPayload, 'VC-SIGNAL', MESSAGE_SECONDS).sign(
@@ -277,14 +289,72 @@ export async function verifyAdmin(
   if (
     p.room !== room ||
     !isRoomState(p) ||
-    !['state', 'lock', 'unlock', 'remove', 'end'].includes(String(p.action)) ||
+    !(ADMIN_ACTIONS as readonly string[]).includes(String(p.action)) ||
     (p.action === 'remove' &&
       (!UUID.test(String(p.target)) ||
         !TOKEN.test(String(p.accessToken)) ||
-        !TOKEN.test(String(p.secretHash))))
+        !TOKEN.test(String(p.secretHash)))) ||
+    (p.action === 'waiting-room' && typeof p.waitingRoom !== 'boolean') ||
+    (p.action === 'chat' && !CHAT_MODES.includes(p.chat as never))
   )
     throw new Error('Gastgebernachricht nicht authentifiziert.');
   return p as unknown as AdminCommand;
+}
+// A host-signed copy of the bare room state. Unlike an admin command it never contains
+// the readable access token of a removal, so the server may keep it. A host restores
+// its settings from it after a reload or on another device and verifies the signature
+// itself; the server can withhold or replay an older signed state, but cannot alter one.
+export async function signRoomState(invite: Invite, state: RoomState): Promise<string> {
+  if (!invite.hostPrivate) throw new Error('Gastgeberberechtigung fehlt.');
+  return jwt(
+    { room: invite.roomId, state: roomState(state) } as unknown as JWTPayload,
+    'VC-STATE',
+    MESSAGE_SECONDS,
+  ).sign(await importJWK(invite.hostPrivate, 'ES256'));
+}
+export async function verifyRoomState(
+  token: string,
+  hostPublic: JWK,
+  room: string,
+): Promise<RoomState> {
+  const error = 'Der gespeicherte Konferenzzustand ist nicht vom Gastgeber signiert.';
+  if (!isPublicKey(hostPublic)) throw new Error(error);
+  const p = await verify(
+    token,
+    (await importJWK(hostPublic, 'ES256')) as CryptoKey,
+    'VC-STATE',
+    MESSAGE_SECONDS,
+    historicalDate(token, error),
+  );
+  if (p.room !== room || !isRoomState(p.state)) throw new Error(error);
+  return roomState(p.state);
+}
+// Deleting a chat message for everyone. Receivers accept only the host's signature.
+export async function signChatDeletion(
+  invite: Invite,
+  target: { peer: string; message: string },
+): Promise<string> {
+  if (!invite.hostPrivate) throw new Error('Gastgeberberechtigung fehlt.');
+  return jwt(
+    { room: invite.roomId, peer: target.peer, message: target.message },
+    'VC-CHAT-DELETE',
+    MESSAGE_SECONDS,
+  ).sign(await importJWK(invite.hostPrivate, 'ES256'));
+}
+export async function verifyChatDeletion(
+  token: string,
+  hostPublic: JWK,
+  room: string,
+): Promise<{ peer: string; message: string }> {
+  const p = await verify(
+    token,
+    (await importJWK(hostPublic, 'ES256')) as CryptoKey,
+    'VC-CHAT-DELETE',
+    MESSAGE_SECONDS,
+  );
+  if (p.room !== room || !UUID.test(String(p.peer)) || !UUID.test(String(p.message)))
+    throw new Error('Löschung nicht vom Gastgeber signiert.');
+  return { peer: String(p.peer), message: String(p.message) };
 }
 export async function signRenewal(identity: PeerIdentity, room: string): Promise<string> {
   return jwt(

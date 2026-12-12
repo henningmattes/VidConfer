@@ -9,27 +9,96 @@ import {
   randomSecret,
   secretHash,
   signAdmin,
+  signChatDeletion,
   signRenewal,
+  signRoomState,
   verifyAdmin,
   verifyAdmission,
+  verifyChatDeletion,
   verifyRenewableAdmission,
   verifyInvitationProof,
   verifyRenewal,
+  verifyRoomState,
 } from '../../../packages/protocol/crypto.ts';
 import {
   TOKEN,
+  chatMode,
+  initialState,
   isRoomState,
+  roomState,
+  sameState,
+  waitingRoomOn,
   type Admission,
   type AdminCommand,
+  type ChatMode,
   type Invite,
   type PeerIdentity,
   type RoomInfo,
   type RoomState,
   type ServerMessage,
 } from '../../../packages/protocol/index.ts';
+import {
+  CHAT_HISTORY,
+  CHAT_RATE,
+  RateLimit,
+  cleanChatText,
+  mayChat,
+  parseChatPayload,
+  type ChatPayload,
+} from '../../../packages/protocol/chat.ts';
 import { LocalMedia, type LocalStream } from './media/local.ts';
-import { Mesh, type NetworkStats, type PeerView } from './media/mesh.ts';
+import { Mesh, type ChatSender, type NetworkStats, type PeerView } from './media/mesh.ts';
 import type { CameraStatus } from './media/camera.ts';
+
+type AdmissionRequest = Pick<Admission, 'peer' | 'session' | 'name' | 'key'>;
+export interface WaitingGuest {
+  id: string;
+  name: string;
+  since: number;
+}
+export interface ChatEntry {
+  key: string;
+  id: string;
+  from: string;
+  name: string;
+  host: boolean;
+  self: boolean;
+  at: number;
+  text: string;
+  deleted: boolean;
+}
+const RECOVERY_ERROR =
+  'Der aktuelle Gastgeberzustand konnte nicht wiederhergestellt werden. Bitte den neuesten Gastgeberlink verwenden.';
+const WAITING_TEXT = 'Du bist im Warteraum. Der Gastgeber lässt dich gleich herein.';
+const DENIED_TEXT = 'Der Gastgeber hat deine Teilnahme abgelehnt.';
+const MAX_WAITING = 50;
+
+// The room state a host restores after a reload or with its link on another device.
+// A host-signed state from the server is verified with the host's own key. Rooms changed
+// only by older releases have no signed state; their unsigned state is accepted with the
+// original fields only, and never overrides a newer state this browser tab signed itself.
+// Returns undefined when the tab's own saved state is to be kept.
+export async function resolveHostState(
+  room: RoomInfo,
+  invite: Invite,
+  saved?: RoomState,
+): Promise<RoomState | undefined> {
+  if (room.stateToken) {
+    try {
+      return await verifyRoomState(room.stateToken, invite.hostPublic, invite.roomId);
+    } catch {
+      throw new Error(RECOVERY_ERROR);
+    }
+  }
+  if (!room.state || !isRoomState(room.state)) throw new Error(RECOVERY_ERROR);
+  if (room.state.version === 0) return initialState();
+  if (saved) {
+    if (room.state.version > saved.version) throw new Error(RECOVERY_ERROR);
+    return undefined;
+  }
+  const { version, locked, ended, revoked } = room.state;
+  return { version, locked, ended, revoked: [...revoked] };
+}
 
 export class Conference {
   readonly state = shallowReactive({
@@ -69,6 +138,16 @@ export class Conference {
       total: 0,
     } as NetworkStats,
     leftReason: 'Du hast die Konferenz verlassen.',
+    // Host-signed settings from the current room state.
+    waitingRoom: false,
+    chatMode: 'all' as ChatMode,
+    // Host only: guests waiting for a decision. Guest only: waiting for the host.
+    waiting: [] as WaitingGuest[],
+    inWaitingRoom: false,
+    // Chat since this device joined; nothing is stored or fetched from elsewhere.
+    chat: [] as ChatEntry[],
+    chatIncoming: 0,
+    chatAnnouncement: '',
   });
   private invite?: Invite;
   private identity?: PeerIdentity;
@@ -85,12 +164,21 @@ export class Conference {
   private messageQueue = Promise.resolve();
   private pendingPeers = new Map<string, string>();
   private issued = new Map<string, { admission: Admission; certificate: string }>();
-  private roomState: RoomState = { version: 0, locked: false, ended: false, revoked: [] };
+  private roomState: RoomState = initialState();
   private lastAdmin?: { token: string; secret?: string; timestamp: number };
   private toastTimer?: ReturnType<typeof setTimeout>;
   private expiryTimer?: ReturnType<typeof setTimeout>;
   private adminQueue = Promise.resolve();
   private outgoingAdminQueue = Promise.resolve();
+  // Waiting-room setting chosen when creating the room; signed when the host connects.
+  private pendingWaitingRoom?: boolean;
+  private waitingRequests = new Map<string, { request: AdmissionRequest; since: number }>();
+  private denied = new Set<string>();
+  private chatKeys = new Set<string>();
+  private deletedChat = new Set<string>();
+  private chatLimit = new RateLimit(CHAT_RATE.messages, CHAT_RATE.windowMs);
+  private ownChatLimit = new RateLimit(CHAT_RATE.messages, CHAT_RATE.windowMs);
+  private deletionLimit = new RateLimit(30, 10_000);
 
   constructor() {
     try {
@@ -134,7 +222,7 @@ export class Conference {
       );
     return body;
   }
-  async create(title: string, password: string, durationMinutes: number) {
+  async create(title: string, password: string, durationMinutes: number, waitingRoom = false) {
     if (this.state.busy) return;
     this.state.busy = true;
     this.state.error = '';
@@ -163,6 +251,8 @@ export class Conference {
         expiresAt: Math.min(result.room.expiresAt, Date.now() + durationMinutes * 60_000),
       };
       this.state.host = true;
+      this.roomState = initialState();
+      this.setPendingWaitingRoom(waitingRoom || undefined);
       history.pushState(null, '', inviteUrl(this.invite, location.origin, true));
       this.updateInviteLink();
       this.preparePreview();
@@ -203,23 +293,37 @@ export class Conference {
     );
     this.state.host = !!this.invite.hostPrivate;
     if (this.state.host) {
+      let saved: RoomState | undefined;
       try {
-        const saved = JSON.parse(
+        const value = JSON.parse(
           sessionStorage.getItem(`vidconfer-state:${this.invite.roomId}`) || 'null',
         );
-        if (saved && Number.isSafeInteger(saved.version)) this.roomState = saved;
+        if (isRoomState(value)) saved = roomState(value);
+        const pending = sessionStorage.getItem(`vidconfer-waiting:${this.invite.roomId}`);
+        if (pending === 'on') this.pendingWaitingRoom = true;
       } catch {
         /* A new host device starts from the server's version, without restoring admissions. */
       }
-      if (isRoomState(this.state.room!.state)) this.applyState(this.state.room!.state!);
-      else
-        throw new Error(
-          'Der aktuelle Gastgeberzustand konnte nicht wiederhergestellt werden. Bitte den neuesten Gastgeberlink verwenden.',
-        );
+      if (saved) this.roomState = saved;
+      const restored = await resolveHostState(this.state.room!, this.invite, saved);
+      if (restored) this.applyState(restored);
+      else this.applyState(this.roomState);
     }
-    this.state.locked = this.state.room!.locked;
+    this.state.locked = this.state.host ? this.roomState.locked : this.state.room!.locked;
     this.updateInviteLink();
     this.preparePreview();
+  }
+  private setPendingWaitingRoom(value: boolean | undefined) {
+    this.pendingWaitingRoom = value;
+    this.syncSettings();
+    if (!this.invite) return;
+    try {
+      const key = `vidconfer-waiting:${this.invite.roomId}`;
+      if (value) sessionStorage.setItem(key, 'on');
+      else sessionStorage.removeItem(key);
+    } catch {
+      /* Optional until the host has connected and signed the setting. */
+    }
   }
   private preparePreview() {
     this.state.stage = 'preview';
@@ -299,6 +403,8 @@ export class Conference {
       }
       this.stopped = false;
       this.joined = false;
+      this.resetChat();
+      this.state.inWaitingRoom = false;
       this.state.stage = 'call';
       this.state.status = 'Verbindung wird aufgebaut …';
       this.state.startedAt = Date.now();
@@ -353,6 +459,10 @@ export class Conference {
       if (this.stopped) return;
       // 1008 is a final rejection. Any other code, including 1013 for a socket the server
       // still holds open from before a network drop, leads to another attempt.
+      if (event.code === 1008 && event.reason === 'denied') {
+        this.leave(DENIED_TEXT);
+        return;
+      }
       if (event.code === 1008) {
         this.state.status = 'Der Zugang wurde abgewiesen. Bitte Einladung und Passwort prüfen.';
         if (!this.joined) {
@@ -410,6 +520,18 @@ export class Conference {
           if (this.lastAdmin && Date.now() - this.lastAdmin.timestamp < 40_000)
             this.mesh?.sendControl(this.lastAdmin.token, this.lastAdmin.secret, id);
         };
+        this.mesh.onChat = (sender, message) => this.receiveChat(sender, message);
+        this.mesh.onChatDelete = (token, from) => {
+          void this.receiveChatDeletion(token, from);
+        };
+      }
+      // The waiting-room choice from room creation becomes a signed state before the
+      // host reports `ready`, so no admission request can arrive before it applies.
+      if (this.state.host && this.pendingWaitingRoom !== undefined) {
+        const wanted = this.pendingWaitingRoom;
+        this.setPendingWaitingRoom(undefined);
+        if (wanted !== waitingRoomOn(this.roomState))
+          await this.queueAdmin('waiting-room', undefined, { waitingRoom: wanted }).catch(() => {});
       }
       if (this.state.host)
         await this.installCertificate(
@@ -437,19 +559,19 @@ export class Conference {
     } else if (message.type === 'admit' && this.state.host) {
       if (this.roomState.locked || this.roomState.ended) return;
       const request = await verifyInvitationProof(message.proof, this.invite);
-      if (request.peer !== message.from || this.roomState.revoked.includes(request.peer)) return;
-      const certificate = await issueAdmission(
-        this.invite,
-        request,
-        'guest',
-        this.roomState,
-        this.state.room!.expiresAt,
-      );
-      this.issued.set(request.peer, {
-        certificate,
-        admission: await verifyAdmission(certificate, this.invite.hostPublic, this.invite.roomId),
-      });
-      this.send({ type: 'certificate', to: request.peer, certificate });
+      if (
+        request.peer !== message.from ||
+        this.roomState.revoked.includes(request.peer) ||
+        this.denied.has(request.peer)
+      )
+        return;
+      // A guest this host already admitted with the same session key is returning,
+      // for example after a network drop. Only new sessions wait for a decision.
+      if (waitingRoomOn(this.roomState) && !this.admittedSession(request)) {
+        this.enqueueWaiting(request);
+        return;
+      }
+      await this.admitGuest(request);
     } else if (message.type === 'renew' && this.state.host) {
       if (this.roomState.revoked.includes(message.from)) return;
       const previous = await verifyRenewableAdmission(
@@ -466,13 +588,20 @@ export class Conference {
         this.roomState,
         this.state.room!.expiresAt,
       );
+      // Renewals prove an earlier admission and never go to the waiting room.
       this.issued.set(message.from, {
         certificate,
         admission: await verifyAdmission(certificate, this.invite.hostPublic, this.invite.roomId),
       });
+      this.dropWaiting(message.from);
       this.send({ type: 'certificate', to: message.from, certificate });
     } else if (message.type === 'certificate') await this.installCertificate(message.certificate);
-    else if (message.type === 'peer') {
+    else if (message.type === 'waiting') {
+      if (!this.state.host && !this.state.authenticated) {
+        this.state.inWaitingRoom = true;
+        this.state.status = WAITING_TEXT;
+      }
+    } else if (message.type === 'peer') {
       this.pendingPeers.set(message.id, message.certificate);
       if (this.state.authenticated) await this.addPendingPeers();
     } else if (message.type === 'signal') {
@@ -484,6 +613,7 @@ export class Conference {
       else await this.renew();
     } else if (message.type === 'left') {
       this.pendingPeers.delete(message.id);
+      this.dropWaiting(message.id);
       const peer = this.state.peers.find((p) => p.id === message.id);
       if (peer?.status !== 'connected' && peer?.status !== 'connecting')
         this.mesh?.remove(message.id);
@@ -496,6 +626,7 @@ export class Conference {
         this.leave('Diese Konferenz wurde beendet oder ist abgelaufen.');
       // The removed device does not receive the signed removal with the new access token.
       else if (message.code === 'removed') this.leave('Der Gastgeber hat deine Teilnahme beendet.');
+      else if (message.code === 'denied') this.leave(DENIED_TEXT);
       else {
         this.notify(message.message);
         if (!this.state.authenticated) this.state.error = message.message;
@@ -504,9 +635,11 @@ export class Conference {
   }
   private async requestAdmission() {
     if (!this.invite || !this.identity || this.state.host) return;
-    this.state.status = this.state.hostOnline
-      ? 'Teilnahmeberechtigung wird geprüft …'
-      : 'Warte auf den Gastgeber. Bereits verbundene Teilnehmer können weiter sprechen.';
+    this.state.status = this.state.inWaitingRoom
+      ? WAITING_TEXT
+      : this.state.hostOnline
+        ? 'Teilnahmeberechtigung wird geprüft …'
+        : 'Warte auf den Gastgeber. Bereits verbundene Teilnehmer können weiter sprechen.';
     if (this.certificate) {
       this.send({ type: 'renew', token: await signRenewal(this.identity, this.invite.roomId) });
       if (this.state.locked) return;
@@ -532,6 +665,7 @@ export class Conference {
     if (this.stopped) return;
     this.certificate = certificate;
     this.state.authenticated = true;
+    this.state.inWaitingRoom = false;
     this.joined = true;
     this.state.status = '';
     this.state.room = {
@@ -590,20 +724,22 @@ export class Conference {
     if (state.version < this.roomState.version) return false;
     if (
       this.roomState.revoked.some((id) => !state.revoked.includes(id)) ||
-      (state.version === this.roomState.version &&
-        (state.revoked.length !== this.roomState.revoked.length ||
-          state.locked !== this.roomState.locked ||
-          state.ended !== this.roomState.ended))
+      (state.version === this.roomState.version && !sameState(state, this.roomState))
     )
       throw new Error(
         'Widersprüchlicher Konferenzzustand. Bitte den aktuellen Gastgeberlink verwenden.',
       );
     return true;
   }
+  private syncSettings() {
+    this.state.waitingRoom = this.pendingWaitingRoom ?? waitingRoomOn(this.roomState);
+    this.state.chatMode = chatMode(this.roomState);
+  }
   private applyState(state: RoomState) {
     if (!this.validateState(state)) return;
-    this.roomState = { ...state, revoked: [...state.revoked] };
+    this.roomState = roomState(state);
     this.state.locked = state.locked;
+    this.syncSettings();
     this.mesh?.applyRevocations(state.revoked);
     if (this.state.host && this.invite)
       try {
@@ -619,17 +755,43 @@ export class Conference {
       this.leave('Der Gastgeber hat deine Teilnahme beendet.');
   }
   admin(action: AdminCommand['action'], target?: string): Promise<void> {
-    const task = this.outgoingAdminQueue.then(() => this.sendAdmin(action, target));
+    return this.queueAdmin(action, target);
+  }
+  private queueAdmin(
+    action: AdminCommand['action'],
+    target?: string,
+    settings: Pick<RoomState, 'waitingRoom' | 'chat'> = {},
+  ): Promise<void> {
+    const task = this.outgoingAdminQueue.then(() => this.sendAdmin(action, target, settings));
     this.outgoingAdminQueue = task.catch(() =>
       this.notify('Die Gastgeberaktion konnte nicht abgeschlossen werden.'),
     );
     return task;
   }
-  private async sendAdmin(action: AdminCommand['action'], target?: string) {
+  async setWaitingRoom(on: boolean) {
+    if (!this.state.host) return;
+    if (this.stopped) {
+      // Before joining, the choice is kept and signed when the host connects.
+      this.setPendingWaitingRoom(on === waitingRoomOn(this.roomState) ? undefined : on);
+      return;
+    }
+    await this.queueAdmin('waiting-room', undefined, { waitingRoom: on });
+    // Switching it off opens the door for everyone who is waiting right now.
+    if (!on && !waitingRoomOn(this.roomState)) await this.admitAllWaiting();
+  }
+  async setChatMode(mode: ChatMode) {
+    if (this.state.host && mode !== chatMode(this.roomState))
+      await this.queueAdmin('chat', undefined, { chat: mode });
+  }
+  private async sendAdmin(
+    action: AdminCommand['action'],
+    target?: string,
+    settings: Pick<RoomState, 'waitingRoom' | 'chat'> = {},
+  ) {
     if (!this.invite || !this.state.host || this.stopped) return;
     const command: AdminCommand = {
-      ...this.roomState,
-      revoked: [...this.roomState.revoked],
+      ...roomState(this.roomState),
+      ...settings,
       room: this.invite.roomId,
       action,
       version: this.roomState.version + 1,
@@ -646,13 +808,16 @@ export class Conference {
       command.secretHash = await secretHash(newSecret);
     }
     const token = await signAdmin(this.invite, command);
+    // The server keeps only this signed state for a later host recovery, never the
+    // command with its readable access token.
+    const state = await signRoomState(this.invite, command);
     // Exclude the removed endpoint before sharing updated invitation material.
     if (target) {
       this.mesh?.applyRevocations(command.revoked);
       this.issued.delete(target);
     }
     this.mesh?.sendControl(token, newSecret, undefined, target);
-    this.send({ type: 'admin', token });
+    this.send({ type: 'admin', token, state });
     await this.acceptAdmin(token, newSecret);
   }
   private acceptAdmin(token: string, secret?: string): Promise<void> {
@@ -683,6 +848,184 @@ export class Conference {
     this.applyState(command);
     if ((fresh || secretChanged) && !this.stopped)
       this.mesh?.sendControl(token, secret, undefined, command.target);
+  }
+  private admittedSession(request: AdmissionRequest): boolean {
+    const known = this.issued.get(request.peer)?.admission;
+    return (
+      !!known &&
+      known.session === request.session &&
+      known.key.x === request.key.x &&
+      known.key.y === request.key.y
+    );
+  }
+  private async admitGuest(request: AdmissionRequest) {
+    if (!this.invite || !this.state.room || this.roomState.revoked.includes(request.peer)) return;
+    const certificate = await issueAdmission(
+      this.invite,
+      request,
+      'guest',
+      this.roomState,
+      this.state.room.expiresAt,
+    );
+    this.issued.set(request.peer, {
+      certificate,
+      admission: await verifyAdmission(certificate, this.invite.hostPublic, this.invite.roomId),
+    });
+    this.dropWaiting(request.peer);
+    this.send({ type: 'certificate', to: request.peer, certificate });
+  }
+  private enqueueWaiting(request: AdmissionRequest) {
+    const known = this.waitingRequests.get(request.peer);
+    if (!known && this.waitingRequests.size >= MAX_WAITING) return;
+    this.waitingRequests.set(request.peer, { request, since: known?.since ?? Date.now() });
+    // Unsigned on purpose: it only tells the guest to keep waiting.
+    this.send({ type: 'waiting', to: request.peer });
+    if (known) return;
+    this.publishWaiting();
+    this.notify(`${request.name} wartet im Warteraum.`);
+  }
+  private dropWaiting(id: string) {
+    if (this.waitingRequests.delete(id)) this.publishWaiting();
+  }
+  private publishWaiting() {
+    this.state.waiting = [...this.waitingRequests.values()].map(({ request, since }) => ({
+      id: request.peer,
+      name: request.name,
+      since,
+    }));
+  }
+  async admitWaiting(id: string) {
+    const entry = this.waitingRequests.get(id);
+    if (!entry || !this.state.host || this.stopped) return;
+    try {
+      await this.admitGuest(entry.request);
+    } catch {
+      this.notify('Die Teilnahme konnte nicht bestätigt werden.');
+    }
+  }
+  async admitAllWaiting() {
+    for (const id of [...this.waitingRequests.keys()]) await this.admitWaiting(id);
+  }
+  denyWaiting(id: string) {
+    if (!this.state.host || !this.waitingRequests.has(id)) return;
+    this.denied.add(id);
+    this.dropWaiting(id);
+    this.send({ type: 'deny', to: id });
+  }
+  private resetChat() {
+    this.state.chat = [];
+    this.state.chatIncoming = 0;
+    this.state.chatAnnouncement = '';
+    this.chatKeys.clear();
+    this.deletedChat.clear();
+    this.chatLimit.clear();
+    this.ownChatLimit.clear();
+    this.deletionLimit.clear();
+  }
+  private addChat(entry: ChatEntry) {
+    this.chatKeys.add(entry.key);
+    const entries = [...this.state.chat, entry];
+    for (const old of entries.splice(0, Math.max(0, entries.length - CHAT_HISTORY)))
+      this.chatKeys.delete(old.key);
+    this.state.chat = entries;
+  }
+  // Sends to every directly connected participant. Returns false if nothing was sent.
+  sendChat(text: string): boolean {
+    if (!this.mesh || !this.identity || !this.state.authenticated || this.stopped) return false;
+    const clean = cleanChatText(text);
+    if (!clean) return false;
+    if (!mayChat(chatMode(this.roomState), this.state.host ? 'host' : 'guest')) {
+      this.notify(
+        chatMode(this.roomState) === 'off'
+          ? 'Der Chat ist ausgeschaltet.'
+          : 'Nur der Gastgeber kann gerade schreiben.',
+      );
+      return false;
+    }
+    if (!this.ownChatLimit.allow('self')) {
+      this.notify('Bitte etwas langsamer schreiben. Die Nachricht wurde nicht gesendet.');
+      return false;
+    }
+    const message: ChatPayload = {
+      type: 'chat',
+      id: crypto.randomUUID(),
+      sentAt: Date.now(),
+      text: clean,
+    };
+    this.mesh.broadcast(message);
+    this.addChat({
+      key: `${this.identity.id}:${message.id}`,
+      id: message.id,
+      from: this.identity.id,
+      name: this.identity.name,
+      host: this.state.host,
+      self: true,
+      at: message.sentAt,
+      text: clean,
+      deleted: false,
+    });
+    return true;
+  }
+  // Every receiver enforces the host-signed chat mode and its own per-sender limit.
+  // Name and role come from the sender's host-signed admission, never from the message.
+  private receiveChat(sender: ChatSender, value: unknown) {
+    if (this.stopped || this.roomState.revoked.includes(sender.peer)) return;
+    if (!mayChat(chatMode(this.roomState), sender.role)) return;
+    if (!this.chatLimit.allow(sender.peer)) return;
+    const message = parseChatPayload(value);
+    if (!message) return;
+    const key = `${sender.peer}:${message.id}`;
+    if (this.chatKeys.has(key)) return;
+    const now = Date.now();
+    const deleted = this.deletedChat.has(key);
+    this.addChat({
+      key,
+      id: message.id,
+      from: sender.peer,
+      name: sender.name,
+      host: sender.role === 'host',
+      self: false,
+      // The sender's clock is shown unless it is clearly off.
+      at: Math.abs(message.sentAt - now) <= 120_000 ? message.sentAt : now,
+      text: deleted ? '' : message.text,
+      deleted,
+    });
+    if (deleted) return;
+    this.state.chatIncoming++;
+    this.state.chatAnnouncement = `${sender.role === 'host' ? 'Gastgeber ' : ''}${sender.name}: ${
+      message.text.length > 200 ? `${message.text.slice(0, 200)} …` : message.text
+    }`;
+  }
+  async deleteChat(key: string) {
+    const entry = this.state.chat.find((e) => e.key === key);
+    if (!this.invite || !this.state.host || !this.mesh || !entry || entry.deleted) return;
+    const token = await signChatDeletion(this.invite, { peer: entry.from, message: entry.id });
+    this.markDeleted(key);
+    this.mesh.broadcast({ type: 'chat-delete', token });
+  }
+  private async receiveChatDeletion(token: string, from: string) {
+    if (!this.invite || this.stopped || !this.deletionLimit.allow(from)) return;
+    let target: { peer: string; message: string };
+    try {
+      target = await verifyChatDeletion(token, this.invite.hostPublic, this.invite.roomId);
+    } catch {
+      this.notify('Eine ungültige Gastgebernachricht wurde abgewiesen.');
+      return;
+    }
+    const key = `${target.peer}:${target.message}`;
+    if (this.deletedChat.has(key)) return;
+    this.markDeleted(key);
+    // Pass it on once, for participants without a direct connection to the host.
+    this.mesh?.broadcast({ type: 'chat-delete', token }, from);
+  }
+  private markDeleted(key: string) {
+    this.deletedChat.add(key);
+    if (this.deletedChat.size > 2 * CHAT_HISTORY)
+      this.deletedChat.delete(this.deletedChat.values().next().value!);
+    if (this.state.chat.some((e) => e.key === key))
+      this.state.chat = this.state.chat.map((e) =>
+        e.key === key ? { ...e, text: '', deleted: true } : e,
+      );
   }
   private updateInviteLink() {
     if (!this.invite) return;
@@ -735,6 +1078,9 @@ export class Conference {
     this.mesh = undefined;
     this.certificate = undefined;
     this.pendingPeers.clear();
+    this.waitingRequests.clear();
+    this.state.waiting = [];
+    this.state.inWaitingRoom = false;
     this.state.peers = [];
     this.state.authenticated = false;
     this.state.signalOnline = false;
@@ -755,7 +1101,11 @@ export class Conference {
     this.stopConnection();
     this.invite = undefined;
     this.identity = undefined;
-    this.roomState = { version: 0, locked: false, ended: false, revoked: [] };
+    this.roomState = initialState();
+    this.pendingWaitingRoom = undefined;
+    this.syncSettings();
+    this.denied.clear();
+    this.resetChat();
     this.issued.clear();
     this.joined = false;
     this.state.host = false;

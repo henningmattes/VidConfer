@@ -914,6 +914,28 @@ label {
   line-height: 1.7;
   margin: 10px 0;
 }
+.checkbox-field {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-weight: 500;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.checkbox-field input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  padding: 0;
+  margin: 1px 0 0;
+  accent-color: #4f7a3c;
+}
+.preview-waiting {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
 .dialog-actions {
   display: flex;
   justify-content: flex-end;

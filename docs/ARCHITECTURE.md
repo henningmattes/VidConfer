@@ -2,18 +2,18 @@
 
 ## Module
 
-| Ort | Verantwortung |
-| --- | --- |
-| `apps/web/src/App.vue` | Vue-3-Oberfläche, Vorschau, Galerie, Freigaben, Geräte, Gastgeberdialoge |
-| `apps/web/src/conference.ts` | Einladungen, Sitzungsablauf, Zertifikate, Wiederverbindung und Gastgeberzustand |
-| `apps/web/src/media/camera.ts` | Ausschließlich zusammengesetzte Kameraquelle und asynchroner Lebenszyklus |
-| `apps/web/src/media/segmentation.worker.ts` | Lokale WASM-Inferenz, Maskierung und vollständige Bildkomposition |
-| `apps/web/src/media/local.ts` | Mikrofon, geschützte Kamera und bis zu zwei bewusst gewählte Freigaben |
-| `apps/web/src/media/mesh.ts` | Authentifizierte direkte Peer-Verbindungen, geordnete Signalisierung und Qualitätsbudgets |
-| `packages/protocol` | Nachrichtentypen, Eingabegrenzen und JOSE-Authentifizierung |
-| `apps/server` | HTTP, WebSocket-Vermittlung und SQLite-Raumablage; keine Medienverarbeitung |
-| `assets/models`, `licenses` | Fixiertes Modell, Herkunft, Prüfsummen und Lizenznachweise |
-| `deploy` | Eigener HTTPS-/Vermittlungs-/STUN-Betrieb |
+| Ort                                         | Verantwortung                                                                                                                           |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/web/src/App.vue`                      | Vue-3-Oberfläche, Vorschau, Galerie, Freigaben, Geräte, Gastgeberdialoge                                                                |
+| `apps/web/src/conference.ts`                | Einladungen, Sitzungsablauf, Zertifikate, Wiederverbindung, Gastgeberzustand, Warteraum und Chat-Regeln                                 |
+| `apps/web/src/media/camera.ts`              | Ausschließlich zusammengesetzte Kameraquelle und asynchroner Lebenszyklus                                                               |
+| `apps/web/src/media/segmentation.worker.ts` | Lokale WASM-Inferenz, Maskierung und vollständige Bildkomposition                                                                       |
+| `apps/web/src/media/local.ts`               | Mikrofon, geschützte Kamera und bis zu zwei bewusst gewählte Freigaben                                                                  |
+| `apps/web/src/media/mesh.ts`                | Authentifizierte direkte Peer-Verbindungen, geordnete Signalisierung, Qualitätsbudgets und Chat über den Datenkanal `vidconfer-control` |
+| `packages/protocol`                         | Nachrichtentypen, Raumzustand, Eingabegrenzen, Chat-Nachrichtenform und JOSE-Authentifizierung                                          |
+| `apps/server`                               | HTTP, WebSocket-Vermittlung und SQLite-Raumablage; keine Medienverarbeitung und keine Chatinhalte                                       |
+| `assets/models`, `licenses`                 | Fixiertes Modell, Herkunft, Prüfsummen und Lizenznachweise                                                                              |
+| `deploy`                                    | Eigener HTTPS-/Vermittlungs-/STUN-Betrieb                                                                                               |
 
 Vue erhält Zustandsänderungen der Bedienung und gedrosselte lokale Verarbeitungswerte, keine einzelnen Videobilder. WebRTC, Videoelemente und die Verarbeitung im Worker bleiben vom reaktiven Oberflächenzustand getrennt.
 

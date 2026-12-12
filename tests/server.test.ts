@@ -1,6 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import WebSocket from 'ws';
+import { DatabaseSync } from 'node:sqlite';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { decodeJwt } from 'jose';
 import { buildServer } from '../apps/server/app.ts';
 import {
   createHostKeys,
@@ -10,8 +15,10 @@ import {
   secretHash,
   signAdmin,
   signRenewal,
+  signRoomState,
+  verifyRoomState,
 } from '../packages/protocol/crypto.ts';
-import type { Invite, PeerIdentity, RoomState } from '../packages/protocol/index.ts';
+import type { AdminCommand, Invite, PeerIdentity, RoomState } from '../packages/protocol/index.ts';
 import {
   RoomStore,
   checkPassword,
@@ -50,7 +57,13 @@ function client(address: string, room: string, headers = { origin }) {
   });
   const messages: Record<string, unknown>[] = [];
   const raw: string[] = [];
-  const closed = new Promise<number>((resolve) => socket.once('close', (code) => resolve(code)));
+  let reason = '';
+  const closed = new Promise<number>((resolve) =>
+    socket.once('close', (code, why) => {
+      reason = why.toString();
+      resolve(code);
+    }),
+  );
   const waiting: {
     type: string;
     resolve: (m: any) => void;
@@ -72,6 +85,7 @@ function client(address: string, room: string, headers = { origin }) {
     socket,
     raw,
     closed,
+    reason: () => reason,
     open: new Promise<void>((resolve, reject) => {
       socket.once('open', resolve);
       socket.once('error', reject);
@@ -560,5 +574,236 @@ test('a removal reaches only admitted participants; other sockets must authentic
   } finally {
     sockets.forEach((s) => s.socket.terminate());
     await f.app.close();
+  }
+});
+const hostInfo = async (f: Fixture, accessToken = f.invite.accessToken, host = true) =>
+  (
+    await f.app.inject({
+      url: `/api/rooms/${f.invite.roomId}`,
+      headers: {
+        'x-room-access': accessToken,
+        ...(host ? { 'x-host-access': f.invite.hostToken! } : {}),
+      },
+    })
+  ).json();
+const errors = (c: ReturnType<typeof client>) =>
+  c.raw
+    .map((m) => JSON.parse(m))
+    .filter((m) => m.type === 'error')
+    .map((m) => m.code);
+test('the server keeps only the host-signed room state and gives it only to the host link', async () => {
+  const f = await fixture();
+  const sockets: ReturnType<typeof client>[] = [];
+  try {
+    const host = await createIdentity('Host');
+    const h = await connect(f, sockets, host, {}, true);
+    await h.wait('hello');
+    h.send({ type: 'ready', certificate: await admission(f, host, 'host') });
+    const room = f.invite.roomId;
+    const waiting: AdminCommand = {
+      ...initial,
+      room,
+      version: 1,
+      action: 'waiting-room',
+      waitingRoom: true,
+    };
+    h.send({
+      type: 'admin',
+      token: await signAdmin(f.invite, waiting),
+      state: await signRoomState(f.invite, waiting),
+    });
+    await h.wait('admin');
+    let info = await hostInfo(f);
+    assert.equal(info.state.waitingRoom, true);
+    assert.equal(
+      (await verifyRoomState(info.stateToken, f.invite.hostPublic, room)).waitingRoom,
+      true,
+    );
+    const guestView = await hostInfo(f, f.invite.accessToken, false);
+    assert.equal(guestView.state, undefined);
+    assert.equal(guestView.stateToken, undefined);
+
+    // A signed state that differs from the command, or is signed by another key, is refused.
+    const chat: AdminCommand = { ...waiting, version: 2, action: 'chat', chat: 'host' };
+    h.send({
+      type: 'admin',
+      token: await signAdmin(f.invite, chat),
+      state: await signRoomState(f.invite, { ...chat, chat: 'all' }),
+    });
+    assert.equal((await h.wait('error')).code, 'protocol');
+    const other = await createHostKeys();
+    h.send({
+      type: 'admin',
+      token: await signAdmin(f.invite, chat),
+      state: await signRoomState({ ...f.invite, hostPrivate: other.privateKey }, chat),
+    });
+    assert.equal((await h.wait('error')).code, 'protocol');
+    h.send({ type: 'admin', token: await signAdmin(f.invite, chat), state: 42 });
+    assert.equal((await h.wait('error')).code, 'protocol');
+    info = await hostInfo(f);
+    assert.equal(info.state.version, 1);
+    assert.equal(info.state.chat, undefined);
+    h.send({
+      type: 'admin',
+      token: await signAdmin(f.invite, chat),
+      state: await signRoomState(f.invite, chat),
+    });
+    await h.wait('admin');
+    assert.equal((await hostInfo(f)).state.chat, 'host');
+
+    // The signed state of a removal never contains the readable new access token.
+    const target = crypto.randomUUID();
+    const accessToken = randomSecret();
+    const removal: AdminCommand = {
+      ...chat,
+      version: 3,
+      action: 'remove',
+      target,
+      revoked: [target],
+      accessToken,
+      secretHash: await secretHash(randomSecret()),
+    };
+    h.send({
+      type: 'admin',
+      token: await signAdmin(f.invite, removal),
+      state: await signRoomState(f.invite, removal),
+    });
+    await h.wait('admin');
+    info = await hostInfo(f, accessToken);
+    assert.equal(info.state.version, 3);
+    assert.ok(!JSON.stringify(decodeJwt(info.stateToken)).includes(accessToken));
+    assert.ok(!JSON.stringify(info.state).includes(accessToken));
+
+    // An older host release sends no signed state: its command applies, and no signed
+    // state of an earlier version is handed out any more.
+    const lock: AdminCommand = {
+      version: 4,
+      locked: true,
+      ended: false,
+      revoked: [target],
+      room,
+      action: 'lock',
+    };
+    h.send({ type: 'admin', token: await signAdmin(f.invite, lock) });
+    await h.wait('admin');
+    info = await hostInfo(f, accessToken);
+    assert.equal(info.state.version, 4);
+    assert.equal(info.state.locked, true);
+    assert.equal(info.stateToken, undefined);
+  } finally {
+    sockets.forEach((s) => s.socket.terminate());
+    await f.app.close();
+  }
+});
+test('waiting-room notices and denials pass only from the host socket to guests it has not admitted', async () => {
+  const f = await fixture();
+  const sockets: ReturnType<typeof client>[] = [];
+  try {
+    const host = await createIdentity('Host');
+    const h = await connect(f, sockets, host, {}, true);
+    await h.wait('hello');
+    h.send({ type: 'ready', certificate: await admission(f, host, 'host') });
+    const admitted = await createIdentity('Admitted');
+    const g = await connect(f, sockets, admitted);
+    await g.wait('hello');
+    g.send({ type: 'ready', certificate: await admission(f, admitted, 'guest') });
+    await h.wait('peer');
+    const knocking = await createIdentity('Waiting');
+    const w = await connect(f, sockets, knocking);
+    await w.wait('hello');
+
+    // Guests can neither deny others nor send them a waiting notice.
+    g.send({ type: 'deny', to: knocking.id });
+    assert.equal((await g.wait('error')).code, 'protocol');
+    g.send({ type: 'waiting', to: knocking.id });
+    assert.equal((await g.wait('error')).code, 'protocol');
+    w.send({ type: 'deny', to: admitted.id });
+    assert.equal((await w.wait('error')).code, 'protocol');
+
+    h.send({ type: 'waiting', to: knocking.id });
+    await w.wait('waiting');
+    // An admitted guest is removed only by a signed removal, never by a denial.
+    h.send({ type: 'deny', to: admitted.id });
+    h.send({ type: 'waiting', to: admitted.id });
+    h.send({ type: 'deny', to: host.id });
+    h.send({ type: 'deny', to: knocking.id });
+    assert.equal((await w.wait('error')).code, 'denied');
+    assert.equal(await w.closed, 1008);
+    assert.equal(w.reason(), 'denied');
+    assert.equal(g.socket.readyState, WebSocket.OPEN);
+    assert.equal(h.socket.readyState, WebSocket.OPEN);
+    assert.deepEqual(errors(g), ['protocol', 'protocol']);
+    assert.ok(!types(g).includes('waiting'));
+    assert.deepEqual(errors(h), []);
+    assert.equal(types(w).filter((t) => t === 'waiting').length, 1);
+  } finally {
+    sockets.forEach((s) => s.socket.terminate());
+    await f.app.close();
+  }
+});
+test('a database of the previous release opens unchanged and remains usable by that release', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vidconfer-store-'));
+  const path = join(dir, 'rooms.sqlite');
+  try {
+    const keys = await createHostKeys();
+    const legacy: RoomState = { version: 2, locked: true, ended: false, revoked: [] };
+    const insert = (db: DatabaseSync, id: string) =>
+      db
+        .prepare('INSERT INTO rooms VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(
+          id,
+          'Alt',
+          Date.now() + 3_600_000,
+          JSON.stringify(keys.publicKey),
+          hashToken(randomSecret()),
+          hashToken(randomSecret()),
+          null,
+          JSON.stringify(legacy),
+        );
+    const old = new DatabaseSync(path);
+    old.exec(
+      'CREATE TABLE rooms (id TEXT PRIMARY KEY, title TEXT NOT NULL, expiresAt INTEGER NOT NULL, hostPublic TEXT NOT NULL, hostHash TEXT NOT NULL, accessHash TEXT NOT NULL, passwordHash TEXT, state TEXT NOT NULL)',
+    );
+    const id = crypto.randomUUID();
+    insert(old, id);
+    old.close();
+    const store = new RoomStore(path);
+    try {
+      const room = store.get(id)!;
+      assert.deepEqual(room.state, legacy);
+      assert.equal(room.stateToken, null);
+      const next: RoomState = { ...legacy, version: 3, waitingRoom: true };
+      const invite: Invite = {
+        roomId: id,
+        secret: randomSecret(),
+        accessToken: randomSecret(),
+        hostPublic: keys.publicKey,
+        hostPrivate: keys.privateKey,
+      };
+      room.state = next;
+      room.stateToken = await signRoomState(invite, next);
+      store.update(room);
+      assert.equal(store.get(id)!.stateToken, room.stateToken);
+      assert.deepEqual(store.get(id)!.state, next);
+      // The previous release inserts with eight values and rewrites the state itself.
+      const previous = new DatabaseSync(path);
+      insert(previous, crypto.randomUUID());
+      previous
+        .prepare('UPDATE rooms SET state = ? WHERE id = ?')
+        .run(JSON.stringify({ ...legacy, version: 4 }), id);
+      assert.equal(store.count(), 2);
+      // A signed state of another version is never handed out.
+      assert.equal(store.get(id)!.stateToken, null);
+      previous.prepare('UPDATE rooms SET expiresAt = ? WHERE id = ?').run(Date.now() - 1, id);
+      previous.close();
+      store.cleanup();
+      const check = new DatabaseSync(path);
+      assert.equal(Number(check.prepare('SELECT COUNT(*) AS n FROM room_states').get()?.n), 0);
+      check.close();
+    } finally {
+      store.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

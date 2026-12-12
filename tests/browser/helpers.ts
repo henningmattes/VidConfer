@@ -1,6 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import type { BrowserContext, Page } from '@playwright/test';
 
+// Same default and variable as playwright.config.ts.
+export const PORT = Number(process.env.E2E_PORT || 4310);
+export const ORIGIN = `http://localhost:${PORT}`;
+
 export async function installMediaInstrumentation(context: BrowserContext, human = true) {
   const image = human
     ? `data:image/png;base64,${(await readFile('tests/fixtures/astronaut.png')).toString('base64')}`
@@ -131,11 +135,22 @@ export async function installMediaInstrumentation(context: BrowserContext, human
     { image },
   );
 }
-export async function createRoom(page: Page, password = '') {
-  await page.goto('http://localhost:4310/');
+export async function createRoom(page: Page, password = '', waitingRoom = false) {
+  await page.goto(`${ORIGIN}/`);
   await page.getByRole('button', { name: 'Konferenz starten', exact: true }).click();
   if (password) await page.locator('#room-password').fill(password);
-  await page.getByRole('button', { name: 'Raum erstellen', exact: true }).click();
+  if (waitingRoom) await page.locator('#room-waiting').check();
+  // The server allows six new rooms per minute and address. A fast suite can exceed
+  // that; then wait for the next window, as a person would, instead of failing.
+  for (let attempt = 0; ; attempt++) {
+    const created = page.waitForResponse(
+      (r) => r.url().endsWith('/api/rooms') && r.request().method() === 'POST',
+    );
+    await page.getByRole('button', { name: 'Raum erstellen', exact: true }).click();
+    const response = await created;
+    if (response.status() !== 429 || attempt >= 2) break;
+    await page.waitForTimeout((Number(response.headers()['retry-after']) || 60) * 1000 + 500);
+  }
   await page.locator('#display-name').waitFor();
   return page.getByRole('textbox', { name: 'Einladungslink', exact: true }).inputValue();
 }
@@ -156,6 +171,41 @@ export async function join(page: Page, name: string, camera = true, password = '
   if (password) await page.locator('#conference-password').fill(password);
   await page.getByTestId('join-button').click();
   await page.locator('.call-toolbar').waitFor();
+}
+// Keeps every RTCDataChannel of the page, so a test can act like a modified client and
+// send its own messages over an already authenticated channel.
+export async function captureDataChannels(context: BrowserContext) {
+  await context.addInitScript(() => {
+    const w = window as unknown as { __channels: RTCDataChannel[] };
+    w.__channels = [];
+    const create = RTCPeerConnection.prototype.createDataChannel;
+    RTCPeerConnection.prototype.createDataChannel = function (
+      this: RTCPeerConnection,
+      ...args: Parameters<RTCPeerConnection['createDataChannel']>
+    ) {
+      const channel = create.apply(this, args);
+      w.__channels.push(channel);
+      return channel;
+    };
+    const NativePC = window.RTCPeerConnection;
+    window.RTCPeerConnection = class extends NativePC {
+      constructor(config?: RTCConfiguration) {
+        super(config);
+        this.addEventListener('datachannel', (event) => w.__channels.push(event.channel));
+      }
+    };
+  });
+}
+export async function sendOnChannels(page: Page, message: object) {
+  return page.evaluate((data) => {
+    let sent = 0;
+    for (const channel of (window as any).__channels as RTCDataChannel[])
+      if (channel.readyState === 'open') {
+        channel.send(data);
+        sent++;
+      }
+    return sent;
+  }, JSON.stringify(message));
 }
 export async function rawWasNeverSent(page: Page) {
   return page.evaluate(() => {

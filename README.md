@@ -26,13 +26,26 @@ Die Oberfläche öffnet man unter **http://localhost:5173**. Node.js vermittelt 
 
 ## Eine Konferenz durchführen
 
-1. „Konferenz starten“ wählen, Titel und gegebenenfalls Passwort festlegen.
+1. „Konferenz starten“ wählen, Titel und gegebenenfalls Passwort festlegen. Auf Wunsch „Warteraum“ ankreuzen.
 2. Einladungslink kopieren und an Teilnehmer weitergeben. Den persönlichen Gastgeberlink privat sichern.
 3. Anzeigenamen eingeben, auf Wunsch Kamera und Mikrofon einschalten und „Jetzt beitreten“ wählen.
 4. Unter „Geräte & Hintergrund“ Kamera, Mikrofon, Hintergrundfarbe oder ein eigenes lokales Hintergrundbild wählen.
 5. Am Desktop über „Bildschirm teilen“ einen Monitor oder ein Fenster freigeben. „Weiteres Fenster“ fügt eine zweite gleichzeitige Freigabe hinzu.
+6. Über „Chat“ Textnachrichten an alle verbundenen Teilnehmer schreiben.
 
-Der Gastgeber muss für neue Teilnahmen und die Erneuerung von Teilnahmeberechtigungen erreichbar sein. Bereits hergestellte Medienverbindungen laufen unabhängig von seiner Medienvermittlung weiter. Er kann den Raum sperren, Teilnehmer entfernen und die Konferenz für alle beenden.
+Der Gastgeber muss für neue Teilnahmen und die Erneuerung von Teilnahmeberechtigungen erreichbar sein. Bereits hergestellte Medienverbindungen laufen unabhängig von seiner Medienvermittlung weiter. Er kann den Raum sperren, Teilnehmer entfernen, einen Warteraum nutzen, den Chat steuern und die Konferenz für alle beenden.
+
+### Warteraum
+
+Ist der Warteraum eingeschaltet, lässt der Browser des Gastgebers neue Teilnehmer nicht mehr automatisch zu. Wartende erscheinen in der Teilnehmerliste unter „Warteraum“ mit Anzeigenamen und Uhrzeit; „Zulassen“, „Ablehnen“ und „Alle zulassen“ entscheiden. Ein Hinweis und eine Zahl an „Teilnehmer“ machen auf neue Wartende aufmerksam. Wartende sehen, dass sie auf den Gastgeber warten. Abgelehnte erhalten eine Meldung und versuchen es nicht erneut.
+
+Der Schalter „Warteraum“ in der Teilnehmerliste ändert die Einstellung während der Konferenz. Beim Ausschalten werden alle gerade Wartenden zugelassen. Bereits zugelassene Teilnehmer kommen nach einer Netzunterbrechung, bei der Erneuerung ihrer Berechtigung und nach einem Neuladen des Gastgebers ohne Warteraum zurück. Wer selbst die Seite neu lädt, tritt mit einer neuen Sitzung bei und wartet erneut. Die Einstellung gehört zum vom Gastgeber signierten Raumzustand und bleibt nach dem Neuladen oder bei der Wiederherstellung mit dem Gastgeberlink erhalten.
+
+### Chat
+
+Der Chat sendet Nachrichten mit höchstens 2000 Zeichen über die verschlüsselten direkten Datenkanäle an alle gerade verbundenen Teilnehmer. Der Vermittlungsdienst sieht keine Inhalte, und nichts wird gespeichert. Wer später beitritt, sieht keine früheren Nachrichten. Angezeigt wird der vom Gastgeber bestätigte Anzeigename; Nachrichten des Gastgebers tragen die Markierung „Gastgeber“. Eine Zahl am Knopf „Chat“ zeigt ungelesene Nachrichten, Bildschirmleser lesen neue Nachrichten vor. Enter sendet, Umschalt+Enter beginnt eine neue Zeile, Escape schließt den Chat.
+
+Der Gastgeber legt im Chat fest, wer schreiben darf („Alle“, „Nur Gastgeber“, „Aus“), und kann jede Nachricht für alle löschen. Jedes empfangende Gerät setzt diese Regeln selbst durch und nimmt von jedem Absender höchstens 8 Nachrichten in 10 Sekunden an.
 
 Beim Entfernen wird die Einladung erneuert. **Danach ist nur der aktuelle Gastgeberlink wiederherstellbar**; ein zuvor gesicherter alter Link wird abgewiesen. Den neuen Link erneut sichern. Bereits verbundene berechtigte Geräte erhalten die erneuerte Einladung über verschlüsselte Datenkanäle. Neueinladungen mit dem alten Link funktionieren nicht.
 
@@ -48,6 +61,8 @@ Beim Entfernen wird die Einladung erneuert. **Danach ist nur der aktuelle Gastge
 - Lokale Hintergrundverarbeitung mit ONNX Runtime Web/WASM und einem mitgelieferten Selfie-Segmentation-Modell. Keine MediaPipe-Laufzeit.
 - Übertragung ausschließlich des zusammengesetzten Kamerabildes oder eines Platzhalters. Ausfälle geben niemals den ursprünglichen Kamerastream frei.
 - Zwei parallele Desktop-Freigaben, Gerätewahl, Teilnehmerliste, Verbindungshinweise und ausschließlich lokal angezeigte Verbindungswerte.
+- Optionaler Warteraum mit „Zulassen“, „Ablehnen“ und „Alle zulassen“; die Einstellung liegt im vom Gastgeber signierten Raumzustand.
+- Text-Chat über die verschlüsselten direkten Datenkanäle mit Gastgebermarkierung, Schreibrechten „Alle“, „Nur Gastgeber“ oder „Aus“ und signiertem Löschen; ohne Server-Beteiligung und ohne Speicherung.
 - PWA-Manifest, Icons, Service Worker und versionierter lokaler Cache; kein automatischer Clientwechsel während einer laufenden Konferenz.
 - SQLite-Raumablage, selbst gehostetes STUN, Docker-Compose-/HTTPS-Konfiguration, Lizenzinventar, automatisierte Prüfungen und Release-Paketierung.
 
@@ -72,7 +87,7 @@ Läuft auf dem Server bereits nginx mit certbot, eignet sich die Variante ohne D
 
 Für einen bestehenden Reverse Proxy kann der Node-Dienst separat laufen. `.env.example` enthält die Optionen; eine lokale `.env` wird beim Serverstart geladen. `ALLOWED_ORIGIN` muss exakt zur öffentlichen HTTPS-Adresse passen, ohne abschließenden Schrägstrich. `STUN_URLS` enthält ausschließlich eigene `stun:`-/`stuns:`-Adressen. TURN wird von der Anwendung zurückgewiesen. `TRUST_PROXY` nur aktivieren, wenn ein eigener vorgeschalteter Proxy den alleinigen Zugriff auf den Backend-Port hat.
 
-Der Ordner beziehungsweise das Volume `data` enthält nur Raumzustände, Ablaufzeiten und gehashte Zugangsdaten. Abgelaufene Räume werden gelöscht. Keine privaten Teilnehmer- oder Gastgeber-Signaturschlüssel und keine Medien werden dort gespeichert. Für Backups die SQLite-Datei konsistent sichern, beispielsweise bei gestopptem Dienst einschließlich WAL-Datei oder über ein SQLite-Backup.
+Der Ordner beziehungsweise das Volume `data` enthält nur Raumzustände (auch deren vom Gastgeber signierte Kopie), Ablaufzeiten und gehashte Zugangsdaten. Chatnachrichten gelangen nie auf den Server. Abgelaufene Räume werden gelöscht. Keine privaten Teilnehmer- oder Gastgeber-Signaturschlüssel und keine Medien werden dort gespeichert. Für Backups die SQLite-Datei konsistent sichern, beispielsweise bei gestopptem Dienst einschließlich WAL-Datei oder über ein SQLite-Backup.
 
 ## Prüfen
 
@@ -82,6 +97,8 @@ npm test
 npx playwright install chromium
 npm run test:e2e
 ```
+
+Die Browserprüfungen starten den gebauten Dienst auf Port 4310. Läuft dort bereits ein Dienst, würde er wiederverwendet; dann mit `E2E_PORT` einen freien Port wählen, in PowerShell etwa `$env:E2E_PORT = '4430'; npm run test:e2e`. Weil der Dienst höchstens sechs neue Räume pro Minute und Adresse anlegt, wartet die Testhilfe bei Bedarf auf das nächste Zeitfenster.
 
 Die Browserprüfungen verwenden getrennte Browser-Kontexte, synthetische Kamera-/Fensterquellen und das echte lokale ONNX-Modell. Das NASA-Personenbild unter `tests/fixtures` ist gemeinfrei und dient ausschließlich Tests. Private Kamera-IDs werden im Test mit an WebRTC übergebenen Tracks verglichen, um eine Weitergabe der unbearbeiteten Quelle zu erkennen.
 

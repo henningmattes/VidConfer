@@ -24,6 +24,20 @@ Alte Gastgeberlinks werden nach einer solchen Rotation bei HTTP- und WebSocket-Z
 
 Ein böswilliger Vermittler kann Zustandsnachrichten unterdrücken, Teilnehmer isolieren und Verbindungen verhindern. Eine sofortige, weltweit konsistente Entfernung während einer Netzpartition wird nicht zugesagt. Kurzlebige Zertifikate und direkte Verbreitung von Gastgeberaktionen begrenzen diesen Fall, sind aber kein Konsensprotokoll. Neue Beitritte und Genehmigungen benötigen den verfügbaren Gastgeber.
 
+## Warteraum
+
+Der Warteraum ändert nur, wann der Browser des Gastgebers eine Teilnahmeberechtigung ausstellt. Diese Entscheidung trifft ausschließlich dieser Browser; der Vermittlungsdienst leitet Zulassungsanfragen weiter, kann aber selbst niemanden zulassen. Ob der Warteraum eingeschaltet ist (`waitingRoom`) und welche Chat-Regel gilt (`chat`), ist Teil des Raumzustands, den der Gastgeber in Verwaltungsnachrichten und Teilnehmerzertifikaten signiert. Ältere Zustände ohne diese Felder bleiben gültig und bedeuten „kein Warteraum“ und „Alle dürfen schreiben“.
+
+Zu jeder Verwaltungsnachricht signiert der Gastgeber zusätzlich den reinen Raumzustand (`VC-STATE`). Nur diese Kopie speichert der Server, denn anders als eine Entfernung enthält sie kein lesbares Zugangstoken. Nach einem Neuladen oder mit dem Gastgeberlink auf einem anderen Gerät prüft der Gastgeberbrowser die Signatur selbst; der Server kann die Einstellung deshalb nicht verändern. Er kann allerdings einen älteren, ebenfalls signierten Zustand vorlegen oder den signierten Zustand zurückhalten. Im selben Browser-Tab gilt mindestens der dort zuletzt signierte Zustand. Auf einem Gerät ohne gespeicherten Zustand ist ein solcher Rückgriff nicht erkennbar, bis verbundene Teilnehmer mit ihren Zertifikaten den neueren Zustand übermitteln. Räume, die nur eine ältere Version verändert hat, besitzen keinen signierten Zustand. Dort übernimmt der Gastgeber den gemeldeten Zustand wie bisher, jedoch nur Sperre, Ende und Entfernungen, ohne Warteraum- und Chat-Einstellung und nie über den im Tab gespeicherten Stand hinaus.
+
+Gäste, die der Gastgeber in dieser Sitzung bereits zugelassen hat (gleiche Teilnehmerkennung, Sitzung und Sitzungsschlüssel), und Erneuerungen mit Besitznachweis eines früheren Zertifikats umgehen den Warteraum. Ein neu geladener Gästebrowser erzeugt eine neue Sitzung und wartet erneut. Der Hinweis „Warteraum“ und die Ablehnung sind nicht signiert. Der Server leitet sie nur vom Socket des Gastgebers weiter und nur an Verbindungen, die der Gastgeber nicht zugelassen hat; Gäste erhalten auf solche Nachrichten einen Protokollfehler. Eine Ablehnung beendet die Vermittlungsverbindung endgültig, entfernt aber nie einen zugelassenen Teilnehmer. Dafür bleibt die signierte Entfernung zuständig. Ein böswilliger Vermittler konnte Gäste schon bisher abweisen; einlassen kann er sie auch mit Warteraum nicht.
+
+## Chat
+
+Chatnachrichten laufen ausschließlich über die authentifizierten, DTLS-verschlüsselten WebRTC-Datenkanäle direkt zu den gerade verbundenen Teilnehmern. Der Vermittlungsdienst sieht weder Inhalte noch einzelne Nachrichten; es gibt keinen Verlauf und keine Nachlieferung. Empfänger übernehmen Absender, Anzeigenamen und Rolle ausschließlich aus dem vom Gastgeber signierten Zertifikat der Gegenstelle. Sie akzeptieren nur Nachrichten mit genau Kennung, Zeitstempel und Text; Angaben zu Absender, Name oder Rolle machen eine Nachricht ungültig. Der Text ist auf 2000 Zeichen begrenzt, Steuer- und Bidi-Steuerzeichen werden entfernt, und die Oberfläche zeigt ihn als reinen Text an. Jeder Empfänger setzt die signierte Chat-Regel selbst durch und nimmt je Absender höchstens 8 Nachrichten in 10 Sekunden an. Löschungen signiert der Gastgeber (`VC-CHAT-DELETE`); jeder Empfänger prüft sie und gibt sie einmal an andere direkt verbundene Teilnehmer weiter.
+
+Grenzen: Ein veränderter Client kann empfangene Nachrichten behalten oder Löschungen ignorieren. Eine Löschung entfernt die Anzeige auf kooperierenden Geräten, nicht bereits gelesene oder kopierte Inhalte. Ein veränderter Client kann auch gegen die Chat-Regel senden; die übrigen Geräte zeigen solche Nachrichten nicht an. Nachrichten erreichen nur Teilnehmer, zu denen gerade eine direkte Verbindung besteht. Weicht die Uhr des Absenders um mehr als zwei Minuten ab, zeigt der Empfänger die Empfangszeit.
+
 ## Hintergrund- und Geräteschutz
 
 Die Kamerakette ist Kamera → lokales ONNX-Modell → Maske und Hintergrund → fertige Canvas-Videoquelle → WebRTC. Die ursprüngliche Kameraquelle wird weder an WebRTC noch an die sichtbare Vorschau gehängt. Bis zur Bereitschaft und bei Fehlern wird ein Platzhalter angezeigt beziehungsweise die Kamera ausgeschaltet. Ein Modellfehler führt nie zu einer Rückkehr zur unbearbeiteten Kamera.
@@ -32,7 +46,7 @@ Auch bei verzögerten Kamera-/Mikrofon-/Fensterberechtigungen, Gerätewechsel un
 
 ## Server, Daten und Netzwerk
 
-- Der Server speichert nur Raumdaten, Ablaufzeit, öffentliche Gastgeber-Schlüssel, Zustand, gehashte Zugangstoken und gesalzene scrypt-Passworthashes.
+- Der Server speichert nur Raumdaten, Ablaufzeit, öffentliche Gastgeber-Schlüssel, Zustand samt dessen vom Gastgeber signierter Kopie, gehashte Zugangstoken und gesalzene scrypt-Passworthashes. Chatnachrichten erreichen ihn nie.
 - Private Signaturschlüssel und das Einladungsgeheimnis verbleiben auf Endgeräten. Die Berechtigungen im Link sind selbst Geheimnisse und müssen entsprechend behandelt werden.
 - Keine Medienaufzeichnung, Cloud-Inferenz, Telemetrie, Fehlerberichterstattung, externen CDNs, Schrift- oder Modellabrufe im Teilnehmerbetrieb.
 - Origin-Prüfung für zustandsändernde HTTP-Anfragen und WebSockets, begrenzte Payloads, Backpressure, Authentifizierungsfristen, Teilnehmer-/Raumgrenzen und begrenzte Anmeldeversuche.
@@ -43,7 +57,7 @@ Ein kompromittierter Server, der veränderten Browsercode ausliefert, kann desse
 
 ## Prüfung und Meldungen
 
-Tests umfassen manipulierte Fingerprints/ICE, falsche Schlüssel/Räume/Sitzungen/Zwecke, Ablaufzeiten, Teilnehmergrenzen, Passwortfehler, geschützte Kameraquellen, Modellausfälle, Fensterfreigaben und Wiederverbindung. Weitere Regressionen und der genaue Stand stehen in `docs/VERIFICATION.md`.
+Tests umfassen manipulierte Fingerprints/ICE, falsche Schlüssel/Räume/Sitzungen/Zwecke, Ablaufzeiten, Teilnehmergrenzen, Passwortfehler, geschützte Kameraquellen, Modellausfälle, Fensterfreigaben und Wiederverbindung, außerdem Warteraum-Entscheidungen von Gast-Sockets, gefälschte und abweichende signierte Raumzustände, gefälschte Gastgeber-Chatnachrichten, -Löschungen und -Chat-Regeln sowie umgangene Schreibrechte. Weitere Regressionen und der genaue Stand stehen in `docs/VERIFICATION.md`.
 
 Vor einer öffentlichen Produktivfreigabe sind eine unabhängige Prüfung dieser Vertrauensgrenzen und echte Geräte-/Netztests erforderlich. Sicherheitslücken bitte vertraulich über „Report a vulnerability“ im Reiter „Security“ des Repositories https://github.com/henningmattes/VidConfer melden (GitHub Private Vulnerability Reporting), nicht in öffentlichen Issues. Keine Einladungslinks, Passwörter oder Schlüssel in Issues oder Meldungen schreiben.
 

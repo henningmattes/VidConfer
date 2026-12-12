@@ -10,7 +10,10 @@ import {
   MAX_PARTICIPANTS,
   UUID,
   cleanName,
+  initialState,
   isPublicKey,
+  roomState,
+  sameState,
   type Admission,
   type RoomInfo,
   type ServerMessage,
@@ -21,6 +24,7 @@ import {
   verifyRenewableAdmission,
   verifyAdmin,
   verifyRenewal,
+  verifyRoomState,
 } from '../../packages/protocol/crypto.ts';
 import {
   RoomStore,
@@ -64,6 +68,7 @@ const ERROR_TEXT: Record<string, string> = {
   'host-busy':
     'Der Gastgeberlink ist bereits in einem anderen Fenster verbunden. Ein neuer Versuch folgt automatisch.',
   removed: 'Der Gastgeber hat deine Teilnahme beendet.',
+  denied: 'Der Gastgeber hat deine Teilnahme abgelehnt.',
 };
 // Close code for rejections the client should retry (RFC 6455: Try Again Later).
 const RETRY_LATER = 1013;
@@ -208,7 +213,7 @@ export async function buildServer(options: ServerOptions = {}) {
         hostHash: hashToken(hostToken),
         accessHash: hashToken(accessToken),
         passwordHash: body.password ? await hashPassword(body.password as string) : null,
-        state: { version: 0, locked: false, ended: false, revoked: [] },
+        state: initialState(),
       };
       store.create(room);
       return reply.code(201).send({ room: roomInfo(room), accessToken, hostToken });
@@ -225,13 +230,16 @@ export async function buildServer(options: ServerOptions = {}) {
       !matchesToken(access, room.accessHash) ||
       (host !== undefined && (typeof host !== 'string' || !matchesToken(host, room.hostHash)))
     )
-      return reply
-        .code(404)
-        .send({
-          error:
-            'Diese Einladung ist ungültig, abgelaufen oder wurde erneuert. Bitte den aktuellen Link verwenden.',
-        });
-    return { ...roomInfo(room), ...(typeof host === 'string' ? { state: room.state } : {}) };
+      return reply.code(404).send({
+        error:
+          'Diese Einladung ist ungültig, abgelaufen oder wurde erneuert. Bitte den aktuellen Link verwenden.',
+      });
+    return {
+      ...roomInfo(room),
+      ...(typeof host === 'string'
+        ? { state: room.state, ...(room.stateToken ? { stateToken: room.stateToken } : {}) }
+        : {}),
+    };
   });
 
   app.get<{ Params: { id: string } }>(
@@ -491,18 +499,42 @@ export async function buildServer(options: ServerOptions = {}) {
                   certificate: client.certificate!,
                   token: m.token,
                 });
+            } else if (
+              (m.type === 'waiting' || m.type === 'deny') &&
+              client.host &&
+              typeof m.to === 'string'
+            ) {
+              // Waiting-room decisions come only from the host socket and only concern
+              // guests the host has not admitted. A removal of an admitted guest stays a
+              // signed admin command. Guests sending these fall through to `protocol`.
+              const target = peers.get(m.to);
+              if (target && !target.host && !target.admission) {
+                if (m.type === 'waiting') send(target.socket, { type: 'waiting' });
+                else fail(target.socket, 'denied');
+              }
             } else if (m.type === 'admin' && client.host && typeof m.token === 'string') {
               const command = await verifyAdmin(m.token, room.hostPublic, room.id);
               if (command.version !== room.state.version + 1 || command.target === client.id) {
                 fail(socket, 'protocol', false);
                 return;
               }
-              room.state = {
-                version: command.version,
-                locked: command.locked,
-                ended: command.ended,
-                revoked: command.revoked,
-              };
+              // Current hosts also sign the bare state, which the server may keep: unlike
+              // the command it never contains a readable access token. Older hosts send
+              // none; their states remain valid but are restored without signature.
+              let stateToken: string | null = null;
+              if (m.state !== undefined) {
+                if (
+                  typeof m.state !== 'string' ||
+                  m.state.length > 110_000 ||
+                  !sameState(await verifyRoomState(m.state, room.hostPublic, room.id), command)
+                ) {
+                  fail(socket, 'protocol', false);
+                  return;
+                }
+                stateToken = m.state;
+              }
+              room.state = roomState(command);
+              room.stateToken = stateToken;
               const rotated = command.action === 'remove' && !!command.accessToken;
               if (rotated) room.accessHash = hashToken(command.accessToken!);
               store.update(room);

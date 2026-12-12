@@ -1,4 +1,8 @@
 import { defineConfig } from '@playwright/test';
+// E2E_PORT selects the port of the test server, for example to run beside a local instance.
+const port = Number(process.env.E2E_PORT || 4310);
+if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('E2E_PORT ist ungültig.');
+const origin = `http://localhost:${port}`;
 export default defineConfig({
   testDir: './tests/browser',
   fullyParallel: false,
@@ -7,7 +11,7 @@ export default defineConfig({
   expect: { timeout: 25_000 },
   reporter: [['list']],
   use: {
-    baseURL: 'http://localhost:4310',
+    baseURL: origin,
     viewport: { width: 1440, height: 1000 },
     headless: true,
     permissions: ['camera', 'microphone'],
@@ -23,9 +27,13 @@ export default defineConfig({
   },
   webServer: {
     command: 'node dist/server/apps/server/index.js',
-    url: 'http://localhost:4310/api/health',
+    url: `${origin}/api/health`,
     reuseExistingServer: true,
     timeout: 20_000,
-    env: { ALLOWED_ORIGIN: 'http://localhost:4310', DATA_DIR: './test-results/server-data' },
+    env: {
+      PORT: String(port),
+      ALLOWED_ORIGIN: origin,
+      DATA_DIR: './test-results/server-data',
+    },
   },
 });

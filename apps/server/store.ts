@@ -33,20 +33,26 @@ export interface StoredRoom {
   accessHash: string;
   passwordHash: string | null;
   state: RoomState;
+  // Host-signed copy of `state` (VC-STATE), if the host sent one with its last command.
+  stateToken?: string | null;
 }
 export class RoomStore {
   private db: DatabaseSync;
   constructor(path: string) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
+    // Signed states live in their own table: the `rooms` table keeps its original
+    // columns, so an older release can still open and write the same database.
     this.db.exec(
-      'PRAGMA journal_mode=WAL; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS rooms (id TEXT PRIMARY KEY, title TEXT NOT NULL, expiresAt INTEGER NOT NULL, hostPublic TEXT NOT NULL, hostHash TEXT NOT NULL, accessHash TEXT NOT NULL, passwordHash TEXT, state TEXT NOT NULL)',
+      'PRAGMA journal_mode=WAL; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS rooms (id TEXT PRIMARY KEY, title TEXT NOT NULL, expiresAt INTEGER NOT NULL, hostPublic TEXT NOT NULL, hostHash TEXT NOT NULL, accessHash TEXT NOT NULL, passwordHash TEXT, state TEXT NOT NULL); CREATE TABLE IF NOT EXISTS room_states (id TEXT PRIMARY KEY, version INTEGER NOT NULL, token TEXT NOT NULL)',
     );
     this.cleanup();
   }
   create(room: StoredRoom): void {
     this.db
-      .prepare('INSERT INTO rooms VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .prepare(
+        'INSERT INTO rooms (id, title, expiresAt, hostPublic, hostHash, accessHash, passwordHash, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      )
       .run(
         room.id,
         room.title,
@@ -60,19 +66,40 @@ export class RoomStore {
   }
   get(id: string): StoredRoom | undefined {
     const row = this.db
-      .prepare('SELECT * FROM rooms WHERE id = ? AND expiresAt > ?')
+      .prepare(
+        'SELECT rooms.*, room_states.version AS tokenVersion, room_states.token AS stateToken FROM rooms LEFT JOIN room_states ON room_states.id = rooms.id WHERE rooms.id = ? AND rooms.expiresAt > ?',
+      )
       .get(id, Date.now());
     if (!row) return;
+    const { tokenVersion, stateToken, ...room } = row;
+    const state = JSON.parse(row.state as string) as RoomState;
     return {
-      ...row,
+      ...room,
       hostPublic: JSON.parse(row.hostPublic as string),
-      state: JSON.parse(row.state as string),
+      state,
+      // A signed state that belongs to another version, for example after an older
+      // release changed the room in between, is never handed out.
+      stateToken: tokenVersion === state.version ? (stateToken as string) : null,
     } as unknown as StoredRoom;
   }
   update(room: StoredRoom): void {
-    this.db
-      .prepare('UPDATE rooms SET accessHash = ?, state = ? WHERE id = ?')
-      .run(room.accessHash, JSON.stringify(room.state), room.id);
+    this.db.exec('BEGIN');
+    try {
+      this.db
+        .prepare('UPDATE rooms SET accessHash = ?, state = ? WHERE id = ?')
+        .run(room.accessHash, JSON.stringify(room.state), room.id);
+      if (room.stateToken)
+        this.db
+          .prepare(
+            'INSERT INTO room_states (id, version, token) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version, token = excluded.token',
+          )
+          .run(room.id, room.state.version, room.stateToken);
+      else this.db.prepare('DELETE FROM room_states WHERE id = ?').run(room.id);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
   count(): number {
     return Number(
@@ -82,6 +109,7 @@ export class RoomStore {
   }
   cleanup(): void {
     this.db.prepare('DELETE FROM rooms WHERE expiresAt <= ?').run(Date.now());
+    this.db.exec('DELETE FROM room_states WHERE id NOT IN (SELECT id FROM rooms)');
   }
   close(): void {
     this.db.close();

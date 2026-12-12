@@ -20,11 +20,17 @@ export interface PeerIdentity {
   publicKey: JWK;
   privateKey: CryptoKey;
 }
+export const CHAT_MODES = ['all', 'host', 'off'] as const;
+export type ChatMode = (typeof CHAT_MODES)[number];
 export interface RoomState {
   version: number;
   locked: boolean;
   ended: boolean;
   revoked: string[];
+  // Added later. States, certificates and commands without these fields stay valid
+  // and mean: no waiting room, everybody may chat.
+  waitingRoom?: boolean;
+  chat?: ChatMode;
 }
 export interface Admission {
   room: string;
@@ -58,9 +64,18 @@ export interface Signal {
   candidate?: RTCIceCandidateInit;
   streams?: StreamInfo[];
 }
+export const ADMIN_ACTIONS = [
+  'state',
+  'lock',
+  'unlock',
+  'remove',
+  'end',
+  'waiting-room',
+  'chat',
+] as const;
 export interface AdminCommand extends RoomState {
   room: string;
-  action: 'state' | 'lock' | 'unlock' | 'remove' | 'end';
+  action: (typeof ADMIN_ACTIONS)[number];
   target?: string;
   accessToken?: string;
   secretHash?: string;
@@ -74,6 +89,8 @@ export interface RoomInfo {
   version: number;
   participants: number;
   state?: RoomState;
+  // Host-signed copy of `state` (VC-STATE); only sent together with the host token.
+  stateToken?: string;
 }
 export type ServerMessage =
   | {
@@ -91,6 +108,7 @@ export type ServerMessage =
   | { type: 'signal'; from: string; certificate: string; token: string }
   | { type: 'admin'; token: string }
   | { type: 'host-available'; id: string }
+  | { type: 'waiting' }
   | { type: 'error'; code: string; message: string }
   | { type: 'ended' };
 
@@ -127,6 +145,39 @@ export function isRoomState(value: unknown): value is RoomState {
     typeof s.ended === 'boolean' &&
     Array.isArray(s.revoked) &&
     s.revoked.length <= 1000 &&
-    s.revoked.every((x) => typeof x === 'string' && UUID.test(x))
+    s.revoked.every((x) => typeof x === 'string' && UUID.test(x)) &&
+    (s.waitingRoom === undefined || typeof s.waitingRoom === 'boolean') &&
+    (s.chat === undefined || CHAT_MODES.includes(s.chat))
+  );
+}
+export const initialState = (): RoomState => ({
+  version: 0,
+  locked: false,
+  ended: false,
+  revoked: [],
+});
+// Only the room state fields, without command fields such as action or access token.
+// Optional fields stay absent when they were absent, so older states keep their shape.
+export function roomState(s: RoomState): RoomState {
+  return {
+    version: s.version,
+    locked: s.locked,
+    ended: s.ended,
+    revoked: [...s.revoked],
+    ...(s.waitingRoom !== undefined ? { waitingRoom: s.waitingRoom } : {}),
+    ...(s.chat !== undefined ? { chat: s.chat } : {}),
+  };
+}
+export const waitingRoomOn = (s: RoomState): boolean => s.waitingRoom === true;
+export const chatMode = (s: RoomState): ChatMode => s.chat ?? 'all';
+export function sameState(a: RoomState, b: RoomState): boolean {
+  return (
+    a.version === b.version &&
+    a.locked === b.locked &&
+    a.ended === b.ended &&
+    waitingRoomOn(a) === waitingRoomOn(b) &&
+    chatMode(a) === chatMode(b) &&
+    a.revoked.length === b.revoked.length &&
+    a.revoked.every((id) => b.revoked.includes(id))
   );
 }

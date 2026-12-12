@@ -1,5 +1,11 @@
 import { test, expect } from '@playwright/test';
-import { createRoom, installMediaInstrumentation, join, rawWasNeverSent } from './helpers.ts';
+import {
+  ORIGIN,
+  createRoom,
+  installMediaInstrumentation,
+  join,
+  rawWasNeverSent,
+} from './helpers.ts';
 import { mkdir } from 'node:fs/promises';
 
 test('responsive entry and complete installable app assets', async ({ page }) => {
@@ -30,7 +36,7 @@ test('protected human cameras, adaptive quality, two windows, reconnect and mode
     for (const context of [first, second])
       context.on('request', (r) => {
         if (
-          !r.url().startsWith('http://localhost:4310') &&
+          !r.url().startsWith(ORIGIN) &&
           !r.url().startsWith('blob:') &&
           !r.url().startsWith('data:')
         )

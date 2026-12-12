@@ -10,24 +10,37 @@ Dies ist weder ein Test mit 30 getrennten physischen Geräten noch ein Internet-
 
 ## Automatisierte Funktionsprüfungen
 
-| Prüfung | Ergebnis |
-| --- | --- |
-| `npm run build` | Vue-/Server-Typprüfung und beide Produktionsbuilds erfolgreich |
-| `npm test` | 26 Prüfungen erfolgreich |
-| `npm run test:e2e` | 5 Browserprüfungen erfolgreich |
-| `npm audit --omit=dev` | Keine gemeldeten Schwachstellen in Laufzeitabhängigkeiten zum Prüfzeitpunkt |
-| `docker compose --env-file deploy/production.env.example -f deploy/compose.yaml config --quiet` | Konfiguration gültig |
-| `npm run package:release` und Paketprüfung | Archiv erstellt; SHA-256 und enthaltene Dateien geprüft; frische Laufzeitinstallation erfolgreich |
+| Prüfung                                                                                         | Ergebnis                                                                                          |
+| ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `npm run build`                                                                                 | Vue-/Server-Typprüfung und beide Produktionsbuilds erfolgreich                                    |
+| `npm test`                                                                                      | 43 Prüfungen erfolgreich                                                                          |
+| `npm run test:e2e` mit `E2E_PORT=4430`                                                          | 11 Browserprüfungen erfolgreich                                                                   |
+| `npx prettier --check` auf allen geänderten Dateien                                             | Formatierung eingehalten                                                                          |
+| `npm audit --omit=dev`                                                                          | Keine gemeldeten Schwachstellen in Laufzeitabhängigkeiten zum Prüfzeitpunkt                       |
+| `docker compose --env-file deploy/production.env.example -f deploy/compose.yaml config --quiet` | Konfiguration gültig                                                                              |
+| `npm run package:release` und Paketprüfung                                                      | Archiv erstellt; SHA-256 und enthaltene Dateien geprüft; frische Laufzeitinstallation erfolgreich |
 
 Die 26 Komponenten-/Integrationstests prüfen unter anderem getrennte Gastgeberlinks, Schlüsselbindung und Tokenzwecke, signierte SDP-Fingerprints und ICE-Nachrichten, Ablaufzeiten, den Ausschluss abgelaufener Teilnehmerberechtigungen, Passwortablehnung und scrypt-Salze, 30er-Kapazitätsgrenze, signierte Raumsperre, Einladungserneuerung, widersprüchliche Gastgeberzustände und asynchrone Kamera-/Mikrofon-/Fenster-Lebenszyklen. Seit 12. Dezember 2026 zusätzlich: Eine noch offene alte Vermittlungsverbindung wird nur mit frischem Besitznachweis ersetzt, sonst wird der Versuch zur Wiederholung abgewiesen; eine Entfernung samt neuem Zugangstoken erreicht nur zugelassene Teilnehmer, auch gerade zugelassene und zurückkehrende Gäste; nicht zugelassene Verbindungen und noch laufende Anmeldungen mit dem alten Zugangstoken werden abgewiesen. Eine Gegenprobe mit absichtlich wieder eingebauten Lücken ließ diesen Test in jedem Lauf fehlschlagen.
 
-Die fünf Browserprüfungen umfassen:
+Seit dem Warteraum und dem Chat (12. Dezember 2026) kommen 17 Komponenten-/Integrationstests hinzu: Raumzustände ohne die neuen Felder bleiben gültig, ungültige Warteraum-/Chat-Werte und unbekannte Aktionen werden abgewiesen; der signierte Raumzustand (`VC-STATE`) gilt nur mit Gastgeberschlüssel, Raum und Zweck, enthält nie das Zugangstoken einer Entfernung und wird höchstens 24 Stunden rückwirkend anerkannt; Chat-Löschungen gelten nur mit Gastgeberschlüssel; Chatnachrichten haben eine strikte Form, begrenzte Länge und bereinigten Text; Ratenbegrenzung je Absender; neue Sitzungen warten, zurückkehrende Sitzungen und Erneuerungen nicht; Ablehnung, „Alle zulassen“ und Ausschalten des Warteraums; die Wahl bei der Raumerstellung wird vor `ready` signiert; die Wiederherstellung des Gastgebers akzeptiert nur signierte Einstellungen und nie einen unsignierten höheren Stand; Empfänger setzen Chat-Regel, Ratenbegrenzung und signierte Löschungen durch. Der Server speichert nur einen zum Befehl passenden signierten Zustand, gibt ihn nur mit Gastgebertoken heraus, leitet Wartehinweis und Ablehnung nur vom Gastgeber-Socket und nur an nicht zugelassene Gäste weiter, und eine Datenbank der vorherigen Version bleibt in beide Richtungen nutzbar.
+
+Gegenprobe: 13 absichtlich wieder eingebaute Lücken (Ablehnung von jedem Socket, Ablehnung zugelassener Gäste, ungeprüfter oder zweckfremder signierter Zustand, Warteraum für zurückkehrende Sitzungen, erneute Anfragen Abgelehnter, unsignierte Einstellungen oder höhere Stände bei der Wiederherstellung, ignorierte Chat-Regel, fehlende Ratenbegrenzung, ungeprüfte Löschung, lockere Nachrichtenform, ungeprüfter Chat-Modus) ließen jeweils mindestens einen Test fehlschlagen.
+
+Die elf Browserprüfungen umfassen:
 
 1. Responsive Einstiegsseite ohne horizontalen Überlauf sowie Manifest, Icons und Service Worker.
 2. Zwei geschützte Personenbilder mit echtem Modell, Hintergrundpixelvergleich, Mikrofon-abhängige Kameraqualität, zwei gleichzeitige synthetische Fenster, einzelne Freigabe beenden, Wiederverbindung in einem gesperrten Raum und sicherer Ausfall des Modell-Workers.
 3. Ablehnung eines falschen Passworts ohne Konto oder unberechtigte Teilnahme.
-4. Teilnehmer entfernen, alte Einladung sperren, neue Einladung verwenden, kein neues Zugangstoken beim entfernten Gerät und fortgesetzte Gast-zu-Gast-Medien nach dem Verlassen des Gastgebers.
-5. Manipulierte signierte SDP-Fingerprints verhindern eine Medienverbindung.
+4. Ein eigenes Hintergrundbild ersetzt den Raum hinter der Person beim Empfänger.
+5. Teilnehmer entfernen, alte Einladung sperren, neue Einladung verwenden, kein neues Zugangstoken beim entfernten Gerät und fortgesetzte Gast-zu-Gast-Medien nach dem Verlassen des Gastgebers.
+6. Manipulierte signierte SDP-Fingerprints verhindern eine Medienverbindung.
+7. Warteraum: Wartehinweis beim Gast, Eintrag mit Name und Uhrzeit beim Gastgeber, keine Verbindung vor der Zulassung, „Zulassen“; „Ablehnen“ mit Meldung beim Gast, danach sendet er keine Zulassungsanfrage mehr.
+8. Warteraum während der Konferenz einschalten, zwei Wartende mit „Alle zulassen“ hereinlassen, beim Ausschalten wird ein Wartender automatisch zugelassen.
+9. Ein zugelassener Gast kehrt nach Abbruch der Vermittlungsverbindung ohne Warteraum zurück; nach einem Neuladen des Gastgebers ist der Warteraum weiterhin eingeschaltet, und der Gast verbindet sich ohne Warteraum mit der neuen Gastgebersitzung.
+10. Chat zu dritt: Bedienung nur mit der Tastatur, Zahl ungelesener Nachrichten und deren zugänglicher Name, Ansage über `aria-live`, bestätigte Anzeigenamen, Markierung „Gastgeber“, Markup bleibt Text, Zeilenumbrüche bleiben erhalten; ein später Beitretender sieht keine früheren Nachrichten und den Hinweis darauf.
+11. Ein manipulierter Gast sendet über seinen echten Datenkanal: eine Nachricht mit vorgetäuschter Gastgeber-Angabe (verworfen), eine mit fremdem Schlüssel signierte Löschung (abgewiesen), eine gefälschte Chat-Regel (abgewiesen) und im Modus „Nur Gastgeber“ eine eigene Nachricht (von allen Empfängern verworfen). Der Gastgeber löscht eine Nachricht bei allen einschließlich des Verfassers; „Aus“ sperrt auch den Gastgeber.
+
+Die Browserprüfungen liefen am 12. Dezember 2026 mit `E2E_PORT=4430` gegen einen eigens gestarteten Dienst, nicht gegen eine laufende Instanz. Weil der Dienst höchstens sechs neue Räume pro Minute und Adresse anlegt, wartet `createRoom` bei einer 429-Antwort das Zeitfenster ab; der gesamte Lauf dauerte rund 1,4 Minuten.
 
 Die Browser-Instrumentierung vergleicht die ursprünglichen Kameratracks mit den an `RTCPeerConnection` übergebenen Tracks. In diesen Prüfungen wurde keine unbearbeitete Kameraquelle angehängt. Zusätzlich werden unerwartete externe HTTP-Anfragen und JavaScript-Seitenfehler geprüft. Das ist ein konkreter Regressionsnachweis, keine allgemeine formale Sicherheitsgarantie.
 
@@ -36,11 +49,11 @@ Die Browser-Instrumentierung vergleicht die ursprünglichen Kameratracks mit den
 Letzter vollständiger Messlauf: **2026-11-11, 12:23:10 UTC**, rund 83 Sekunden. Alle 30 Kameras wurden gleichzeitig eingeschaltet. Jeder Browser sollte 29 entfernte Kameras plus die Selbstansicht anzeigen; das entspricht 435 paarweisen Verbindungen beziehungsweise 870 lokalen PeerConnection-Endpunkten. Zwei zusätzliche synthetische Fenster wurden geteilt. Der Bildfortschritt wurde für jedes einzelne Empfangsvideo über acht Sekunden verglichen.
 
 | Offene Mikrofone | Verbundene PeerConnection-Endpunkte | Empfangsvideos mit zuvor empfangenen Bildern | Jedes Empfangsvideo macht weiter Bildfortschritt | Vollständige Medienverbindungen einschließlich Freigaben |
-| --- | --- | --- | --- | --- |
-| 0 | 870 / 870 | 870 / 870 | Ja | Ja |
-| 2 | 870 / 870 | 870 / 870 | Ja | Ja |
-| 6 | 870 / 870 | 870 / 870 | Nein, einzelne Bilder stocken | Ja |
-| 30 | 739 / 870 | 870 / 870 | Nein | Nein |
+| ---------------- | ----------------------------------- | -------------------------------------------- | ------------------------------------------------ | -------------------------------------------------------- |
+| 0                | 870 / 870                           | 870 / 870                                    | Ja                                               | Ja                                                       |
+| 2                | 870 / 870                           | 870 / 870                                    | Ja                                               | Ja                                                       |
+| 6                | 870 / 870                           | 870 / 870                                    | Nein, einzelne Bilder stocken                    | Ja                                                       |
+| 30               | 739 / 870                           | 870 / 870                                    | Nein                                             | Nein                                                     |
 
 In allen vier Profilen passten sämtliche 30 Kamera-Kacheln in die Galerie. Kein unbearbeiteter Kameratrack wurde angehängt, keine externe HTTP-Anfrage und kein JavaScript-Seitenfehler wurde beobachtet. Ein schon sichtbares Videobild allein beweist keine noch laufende Verbindung; deshalb werden Bildfortschritt und Verbindungsstatus getrennt ausgewertet.
 
@@ -69,6 +82,8 @@ Der Treiber schreibt `artifacts/load-30.json` und einen Screenshot. Diese erzeug
 - Das Serverarchiv wurde in einen getrennten temporären Ordner außerhalb des Quellcodeverzeichnisses entpackt. Dort wurden mit `npm ci --omit=dev --ignore-scripts` 126 Laufzeitpakete frisch installiert. Der entpackte Dienst lief auf Port 4320; Health-Endpunkt, Modellprüfsumme und eine beidseitige Browser-Videokonferenz mit tatsächlicher lokaler Freistellung waren erfolgreich. Kein unbearbeiteter Kameratrack wurde angehängt. Der Prüfdienst wurde anschließend beendet.
 
 ## Offene Abnahme
+
+Warteraum und Chat wurden nur lokal mit Chromium geprüft, nicht mit Firefox, Safari, Bildschirmlesern oder Mobilgeräten. Eine Konferenz mit gemischten Versionen (alte Clients aus dem Service-Worker-Cache neben neuen) wurde nicht im Browser geprüft; ältere Clients kennen die neuen Verwaltungsaktionen nicht, weisen sie mit einem Hinweis ab und übernehmen erst den nächsten Zustand.
 
 Echte Windows-/Linux-/macOS-/Android-/iPhone-/iPad-Geräte mit unterschiedlichen Routern und Internetanschlüssen; länger laufende 30er-Konferenzen einschließlich vieler offener Mikrofone; reale Auswahl und Minimierung zweier Fenster je Desktopplattform; Audioqualität, Echounterdrückung, Last und Akkuverbrauch auf Mobilgeräten; unabhängige Sicherheitsprüfung des Authentifizierungs-/Wiederverbindungsprotokolls; tatsächlicher HTTPS-/STUN- und Containerbetrieb auf dem Zielserver.
 
