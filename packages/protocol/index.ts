@@ -25,15 +25,19 @@ export interface PeerIdentity {
 }
 export const CHAT_MODES = ['all', 'host', 'off'] as const;
 export type ChatMode = (typeof CHAT_MODES)[number];
+// Who may draw on the shared whiteboard: everybody, only the host, or nobody.
+export const WHITEBOARD_MODES = ['all', 'host', 'off'] as const;
+export type WhiteboardMode = (typeof WHITEBOARD_MODES)[number];
 export interface RoomState {
   version: number;
   locked: boolean;
   ended: boolean;
   revoked: string[];
   // Added later. States, certificates and commands without these fields stay valid
-  // and mean: no waiting room, everybody may chat.
+  // and mean: no waiting room, everybody may chat, everybody may draw.
   waitingRoom?: boolean;
   chat?: ChatMode;
+  whiteboard?: WhiteboardMode;
 }
 export interface Admission {
   room: string;
@@ -75,6 +79,7 @@ export const ADMIN_ACTIONS = [
   'end',
   'waiting-room',
   'chat',
+  'whiteboard',
 ] as const;
 export interface AdminCommand extends RoomState {
   room: string;
@@ -150,7 +155,8 @@ export function isRoomState(value: unknown): value is RoomState {
     s.revoked.length <= 1000 &&
     s.revoked.every(isUuid) &&
     (s.waitingRoom === undefined || typeof s.waitingRoom === 'boolean') &&
-    (s.chat === undefined || CHAT_MODES.includes(s.chat))
+    (s.chat === undefined || CHAT_MODES.includes(s.chat)) &&
+    (s.whiteboard === undefined || WHITEBOARD_MODES.includes(s.whiteboard))
   );
 }
 export const initialState = (): RoomState => ({
@@ -169,10 +175,12 @@ export function roomState(s: RoomState): RoomState {
     revoked: [...s.revoked],
     ...(s.waitingRoom !== undefined ? { waitingRoom: s.waitingRoom } : {}),
     ...(s.chat !== undefined ? { chat: s.chat } : {}),
+    ...(s.whiteboard !== undefined ? { whiteboard: s.whiteboard } : {}),
   };
 }
 export const waitingRoomOn = (s: RoomState): boolean => s.waitingRoom === true;
 export const chatMode = (s: RoomState): ChatMode => s.chat ?? 'all';
+export const whiteboardMode = (s: RoomState): WhiteboardMode => s.whiteboard ?? 'all';
 export function sameState(a: RoomState, b: RoomState): boolean {
   return (
     a.version === b.version &&
@@ -180,6 +188,7 @@ export function sameState(a: RoomState, b: RoomState): boolean {
     a.ended === b.ended &&
     waitingRoomOn(a) === waitingRoomOn(b) &&
     chatMode(a) === chatMode(b) &&
+    whiteboardMode(a) === whiteboardMode(b) &&
     a.revoked.length === b.revoked.length &&
     a.revoked.every((id) => b.revoked.includes(id))
   );

@@ -12,6 +12,7 @@ import {
   signChatDeletion,
   signRenewal,
   signRoomState,
+  signWhiteboardClear,
   verifyAdmin,
   verifyAdmission,
   verifyChatDeletion,
@@ -19,6 +20,7 @@ import {
   verifyInvitationProof,
   verifyRenewal,
   verifyRoomState,
+  verifyWhiteboardClear,
 } from '../../../packages/protocol/crypto.ts';
 import {
   TOKEN,
@@ -28,6 +30,7 @@ import {
   roomState,
   sameState,
   waitingRoomOn,
+  whiteboardMode,
   type Admission,
   type AdminCommand,
   type ChatMode,
@@ -36,6 +39,7 @@ import {
   type RoomInfo,
   type RoomState,
   type ServerMessage,
+  type WhiteboardMode,
 } from '../../../packages/protocol/index.ts';
 import {
   CHAT_HISTORY,
@@ -47,6 +51,27 @@ import {
   parseChatPayload,
   type ChatPayload,
 } from '../../../packages/protocol/chat.ts';
+import {
+  MAX_CLEARED,
+  MAX_PART_POINTS,
+  MAX_SNAPSHOT_PARTS,
+  MAX_STROKE_POINTS,
+  WHITEBOARD_RECEIVE_RATE,
+  WHITEBOARD_SCALE,
+  WHITEBOARD_SEND_RATE,
+  WHITEBOARD_SYNC_RATE,
+  isColor,
+  isWidth,
+  mayDraw,
+  mayShareBoard,
+  parseSnapshotPart,
+  parseStrokePart,
+  parseStrokeRemoval,
+  parseSyncRequest,
+  parseWhiteboardClear,
+  snapshotParts,
+} from '../../../packages/protocol/whiteboard.ts';
+import { Board, strokeKey, type BoardChange, type Stroke } from './whiteboard.ts';
 import { LocalMedia, type LocalStream } from './media/local.ts';
 import { Mesh, type ChatSender, type NetworkStats, type PeerView } from './media/mesh.ts';
 import type { CameraStatus } from './media/camera.ts';
@@ -75,6 +100,29 @@ const DENIED_TEXT = 'Der Gastgeber hat deine Teilnahme abgelehnt.';
 const MAX_WAITING = 50;
 const LOCKED_TEXT =
   'Der Raum ist gesperrt. Wartende kommen erst herein, wenn du ihn wieder öffnest.';
+const WHITEBOARD_MODE_TEXT: Record<WhiteboardMode, string> = {
+  all: 'Whiteboard: Alle dürfen zeichnen.',
+  host: 'Whiteboard: Nur der Gastgeber darf zeichnen.',
+  off: 'Whiteboard: Der Gastgeber hat das Whiteboard ausgeschaltet.',
+};
+const WHITEBOARD_CLEARED = 'Der Gastgeber hat das Whiteboard für alle gelöscht.';
+const WHITEBOARD_FULL =
+  'Das Whiteboard ist voll. Neue Striche gehen erst wieder, wenn Striche entfernt werden oder der Gastgeber alles löscht.';
+// Drawing sends the newest points about every 80 ms; tiny movements are skipped.
+const FLUSH_MS = 80;
+const MIN_STEP = 6;
+const ERASER_RADIUS = 90;
+const MAX_OUTBOX = 600;
+// A new participant asks the host for the board first. Without a host channel shortly
+// after joining it asks a guest (only while everybody may draw), and after a while it
+// continues with what it has.
+const HOST_PREFERENCE_MS = 2500;
+const BOARD_REQUEST_MS = 6000;
+const BOARD_GIVE_UP_MS = 20_000;
+const boardPoint = (x: number, y: number) => [
+  Math.round(Math.min(WHITEBOARD_SCALE, Math.max(0, Number(x) || 0))),
+  Math.round(Math.min(WHITEBOARD_SCALE, Math.max(0, Number(y) || 0))),
+];
 
 // A new room starts with a host-signed state of version 0 that already contains the
 // waiting-room choice. The host chooses the room ID for it, so the server can store the
@@ -82,7 +130,7 @@ const LOCKED_TEXT =
 export async function prepareRoom(waitingRoom: boolean) {
   const keys = await createHostKeys();
   const roomId = crypto.randomUUID();
-  const state: RoomState = { ...initialState(), waitingRoom, chat: 'all' };
+  const state: RoomState = { ...initialState(), waitingRoom, chat: 'all', whiteboard: 'all' };
   return {
     keys,
     roomId,
@@ -172,7 +220,17 @@ export class Conference {
     chat: [] as ChatEntry[],
     chatIncoming: 0,
     chatAnnouncement: '',
+    // Whiteboard since this device joined. The strokes live in `board`, outside Vue.
+    whiteboardMode: 'all' as WhiteboardMode,
+    whiteboardStrokes: 0,
+    whiteboardOwn: 0,
+    whiteboardFull: false,
+    whiteboardLoading: false,
+    // Counts new strokes of others and received snapshots, for a hint on the closed board.
+    whiteboardActivity: 0,
+    whiteboardAnnouncement: '',
   });
+  readonly board = new Board();
   private invite?: Invite;
   private identity?: PeerIdentity;
   private media?: LocalMedia;
@@ -207,6 +265,39 @@ export class Conference {
   private chatLimit = new RateLimit(CHAT_RECEIVE_RATE.messages, CHAT_RECEIVE_RATE.windowMs);
   private ownChatLimit = new RateLimit(CHAT_SEND_RATE.messages, CHAT_SEND_RATE.windowMs);
   private deletionLimit = new RateLimit(30, 10_000);
+  private boardLimit = new RateLimit(
+    WHITEBOARD_RECEIVE_RATE.messages,
+    WHITEBOARD_RECEIVE_RATE.windowMs,
+  );
+  private ownBoardLimit = new RateLimit(
+    WHITEBOARD_SEND_RATE.messages,
+    WHITEBOARD_SEND_RATE.windowMs,
+  );
+  private syncLimit = new RateLimit(WHITEBOARD_SYNC_RATE.messages, WHITEBOARD_SYNC_RATE.windowMs);
+  private clearLimit = new RateLimit(30, 10_000);
+  // IDs of host-signed clears applied here; each clear applies once.
+  private clears = new Set<string>();
+  private drawing?: {
+    stroke: Stroke;
+    part: number;
+    pending: number[];
+    timer?: ReturnType<typeof setTimeout>;
+  };
+  private outbox: object[] = [];
+  private outboxTimer?: ReturnType<typeof setTimeout>;
+  // Whether this device has the current board and may hand it to others.
+  private boardSynced = true;
+  private boardSince = 0;
+  private boardRequest?: {
+    peer: string;
+    id: string;
+    part: number;
+    timer: ReturnType<typeof setTimeout>;
+  };
+  private boardAsked = new Set<string>();
+  private boardRetry?: ReturnType<typeof setTimeout>;
+  private boardGiveUp?: ReturnType<typeof setTimeout>;
+  private announceToggle = false;
 
   constructor() {
     try {
@@ -214,6 +305,7 @@ export class Conference {
     } catch {
       /* Preferences are optional. */
     }
+    this.board.subscribe((change) => this.boardChanged(change));
   }
   notify(message: string) {
     this.state.toast = message;
@@ -438,6 +530,7 @@ export class Conference {
       this.stopped = false;
       this.joined = false;
       this.resetChat();
+      this.resetWhiteboard();
       this.state.inWaitingRoom = false;
       this.state.stage = 'call';
       this.state.status = 'Verbindung wird aufgebaut …';
@@ -553,11 +646,13 @@ export class Conference {
         this.mesh.onControlReady = (id) => {
           if (this.lastAdmin && Date.now() - this.lastAdmin.timestamp < 40_000)
             this.mesh?.sendControl(this.lastAdmin.token, this.lastAdmin.secret, id);
+          this.requestBoard();
         };
         this.mesh.onChat = (sender, message) => this.receiveChat(sender, message);
         this.mesh.onChatDelete = (token, from) => {
           void this.receiveChatDeletion(token, from);
         };
+        this.mesh.onWhiteboard = (sender, message) => this.receiveWhiteboard(sender, message);
       }
       if (this.state.host)
         await this.installCertificate(
@@ -692,6 +787,9 @@ export class Conference {
     this.certificate = certificate;
     this.state.authenticated = true;
     this.state.inWaitingRoom = false;
+    // Whoever is first in the room has the board. Everybody else asks for it once the
+    // first data channels are open.
+    if (!this.joined) this.beginBoardSync(this.pendingPeers.size > 0);
     this.joined = true;
     this.state.status = '';
     this.state.room = {
@@ -764,6 +862,15 @@ export class Conference {
   private syncSettings() {
     this.state.waitingRoom = waitingRoomOn(this.roomState);
     this.state.chatMode = chatMode(this.roomState);
+    const mode = whiteboardMode(this.roomState);
+    if (mode !== this.state.whiteboardMode) {
+      // Only changes during the call are announced, not the mode found on joining.
+      const announce = this.joined && this.state.stage === 'call';
+      this.state.whiteboardMode = mode;
+      if (announce) this.announceWhiteboard(WHITEBOARD_MODE_TEXT[mode]);
+      if (!this.mayDrawNow()) this.stopDrawing();
+      this.requestBoard();
+    }
   }
   // `verified` is false only for a state restored without host signature. The warning
   // stays until a signed state with a newer version arrives, for example the host's next
@@ -781,6 +888,7 @@ export class Conference {
     this.state.locked = state.locked;
     this.syncSettings();
     this.mesh?.applyRevocations(state.revoked);
+    if (state.revoked.length) this.board.removeAuthors(state.revoked);
     if (this.state.host && this.invite)
       try {
         sessionStorage.setItem(
@@ -800,7 +908,7 @@ export class Conference {
   private queueAdmin(
     action: AdminCommand['action'],
     target?: string,
-    settings: Pick<RoomState, 'waitingRoom' | 'chat'> = {},
+    settings: Pick<RoomState, 'waitingRoom' | 'chat' | 'whiteboard'> = {},
   ): Promise<void> {
     const task = this.outgoingAdminQueue.then(() => this.sendAdmin(action, target, settings));
     this.outgoingAdminQueue = task.catch(() =>
@@ -819,10 +927,14 @@ export class Conference {
     if (this.state.host && mode !== chatMode(this.roomState))
       await this.queueAdmin('chat', undefined, { chat: mode });
   }
+  async setWhiteboardMode(mode: WhiteboardMode) {
+    if (this.state.host && mode !== whiteboardMode(this.roomState))
+      await this.queueAdmin('whiteboard', undefined, { whiteboard: mode });
+  }
   private async sendAdmin(
     action: AdminCommand['action'],
     target?: string,
-    settings: Pick<RoomState, 'waitingRoom' | 'chat'> = {},
+    settings: Pick<RoomState, 'waitingRoom' | 'chat' | 'whiteboard'> = {},
   ) {
     if (!this.invite || !this.state.host || this.stopped) return;
     const command: AdminCommand = {
@@ -1091,6 +1203,278 @@ export class Conference {
         e.key === key ? { ...e, text: '', deleted: true } : e,
       );
   }
+  // Whiteboard. Strokes go incrementally over the direct data channels; every receiver
+  // enforces the host-signed whiteboard mode, its per-sender limit and the board caps.
+  private resetWhiteboard() {
+    this.stopDrawing();
+    this.endBoardSync();
+    this.boardAsked.clear();
+    this.board.reset();
+    this.clears.clear();
+    this.boardLimit.clear();
+    this.ownBoardLimit.clear();
+    this.syncLimit.clear();
+    this.clearLimit.clear();
+    this.state.whiteboardActivity = 0;
+    this.state.whiteboardAnnouncement = '';
+  }
+  private boardChanged(change: BoardChange) {
+    const full = this.board.full;
+    if (full && !this.state.whiteboardFull) this.announceWhiteboard(WHITEBOARD_FULL);
+    this.state.whiteboardFull = full;
+    if (change.kind === 'append') return;
+    this.state.whiteboardStrokes = this.board.strokes.size;
+    this.state.whiteboardOwn = this.identity ? this.board.count(this.identity.id) : 0;
+  }
+  private announceWhiteboard(text: string) {
+    // A repeated text is announced again thanks to an alternating invisible space.
+    this.announceToggle = !this.announceToggle;
+    this.state.whiteboardAnnouncement = this.announceToggle ? text : `${text}\u00a0`;
+  }
+  mayDrawNow(): boolean {
+    return (
+      !this.stopped &&
+      this.state.authenticated &&
+      mayDraw(whiteboardMode(this.roomState), this.state.host ? 'host' : 'guest')
+    );
+  }
+  // Coordinates are board units from 0 to WHITEBOARD_SCALE. Returns false if drawing is
+  // not allowed or the board is full.
+  beginStroke(color: number, width: number, x: number, y: number): boolean {
+    this.endStroke();
+    if (!this.identity || !this.mayDrawNow() || !isColor(color) || !isWidth(width)) return false;
+    const stroke = this.board.start(
+      this.identity.id,
+      crypto.randomUUID(),
+      color,
+      width,
+      boardPoint(x, y),
+    );
+    if (!stroke) return false;
+    this.drawing = { stroke, part: 0, pending: [...stroke.points] };
+    this.scheduleFlush(this.drawing);
+    return true;
+  }
+  extendStroke(x: number, y: number) {
+    let drawing = this.drawing;
+    if (!drawing) return;
+    if (!this.mayDrawNow()) return this.stopDrawing();
+    const point = boardPoint(x, y);
+    const [lastX, lastY] = drawing.stroke.points.slice(-2);
+    if (Math.abs(point[0] - lastX) + Math.abs(point[1] - lastY) < MIN_STEP) return;
+    // A very long stroke continues seamlessly as a new stroke.
+    if (drawing.stroke.points.length >= 2 * MAX_STROKE_POINTS) {
+      const { color, width } = drawing.stroke;
+      if (!this.beginStroke(color, width, lastX, lastY)) return;
+      drawing = this.drawing!;
+    }
+    if (!this.board.append(drawing.stroke.key, point)) return this.endStroke();
+    drawing.pending.push(...point);
+    this.scheduleFlush(drawing);
+  }
+  endStroke() {
+    const drawing = this.drawing;
+    if (!drawing) return;
+    clearTimeout(drawing.timer);
+    this.flushStroke(drawing);
+    this.drawing = undefined;
+  }
+  private scheduleFlush(drawing: NonNullable<Conference['drawing']>) {
+    drawing.timer ??= setTimeout(() => {
+      drawing.timer = undefined;
+      this.flushStroke(drawing);
+    }, FLUSH_MS);
+  }
+  private flushStroke(drawing: NonNullable<Conference['drawing']>) {
+    while (drawing.pending.length)
+      this.queueWhiteboard({
+        type: 'wb-stroke',
+        id: drawing.stroke.id,
+        part: drawing.part++,
+        color: drawing.stroke.color,
+        width: drawing.stroke.width,
+        points: drawing.pending.splice(0, 2 * MAX_PART_POINTS),
+      });
+  }
+  // Drops the stroke in progress and everything not sent yet, for example when the mode
+  // no longer allows drawing: receivers would reject it anyway.
+  private stopDrawing() {
+    if (this.drawing) clearTimeout(this.drawing.timer);
+    this.drawing = undefined;
+    this.outbox = [];
+    clearTimeout(this.outboxTimer);
+    this.outboxTimer = undefined;
+  }
+  private queueWhiteboard(message: object) {
+    if (this.outbox.length >= MAX_OUTBOX) return;
+    this.outbox.push(message);
+    this.pumpWhiteboard();
+  }
+  // Sends in order and within the own rate limit; whatever exceeds it waits briefly.
+  private pumpWhiteboard() {
+    clearTimeout(this.outboxTimer);
+    this.outboxTimer = undefined;
+    while (this.outbox.length) {
+      if (!this.mesh || !this.mayDrawNow()) {
+        this.outbox = [];
+        return;
+      }
+      if (!this.ownBoardLimit.allow('self')) {
+        this.outboxTimer = setTimeout(() => this.pumpWhiteboard(), 200);
+        return;
+      }
+      this.mesh.broadcast(this.outbox.shift()!);
+    }
+  }
+  // Undo and the eraser remove only this participant's own strokes.
+  undoStroke(): boolean {
+    if (!this.identity || !this.mayDrawNow()) return false;
+    this.endStroke();
+    const stroke = this.board.lastOf(this.identity.id);
+    return stroke ? this.removeOwnStroke(stroke) : false;
+  }
+  eraseAt(x: number, y: number): boolean {
+    if (!this.identity || !this.mayDrawNow()) return false;
+    const [bx, by] = boardPoint(x, y);
+    const stroke = this.board.hit(this.identity.id, bx, by, ERASER_RADIUS);
+    return stroke ? this.removeOwnStroke(stroke) : false;
+  }
+  private removeOwnStroke(stroke: Stroke): boolean {
+    if (this.drawing?.stroke === stroke) this.endStroke();
+    this.board.remove(stroke.key);
+    this.queueWhiteboard({ type: 'wb-remove', id: stroke.id });
+    return true;
+  }
+  async clearWhiteboard() {
+    if (!this.invite || !this.state.host || this.stopped) return;
+    await this.applyWhiteboardClear(await signWhiteboardClear(this.invite));
+  }
+  private async receiveWhiteboardClear(token: string, from: string) {
+    if (!this.clearLimit.allow(from)) return;
+    try {
+      await this.applyWhiteboardClear(token, from);
+    } catch {
+      this.notify('Eine ungültige Gastgebernachricht wurde abgewiesen.');
+    }
+  }
+  private async applyWhiteboardClear(token: string, from?: string) {
+    if (!this.invite) return;
+    const { id } = await verifyWhiteboardClear(token, this.invite.hostPublic, this.invite.roomId);
+    if (this.stopped || this.clears.has(id)) return;
+    this.rememberClear(id);
+    this.stopDrawing();
+    // After a clear the board is empty everywhere. A snapshot still on its way, perhaps
+    // taken before the clear, must not bring old strokes back.
+    this.endBoardSync();
+    this.board.clear();
+    this.announceWhiteboard(WHITEBOARD_CLEARED);
+    if (!this.state.host) this.notify(WHITEBOARD_CLEARED);
+    // Pass it on once, for participants without a direct connection to the host.
+    this.mesh?.broadcast({ type: 'wb-clear', token }, from);
+  }
+  private rememberClear(id: string) {
+    this.clears.add(id);
+    if (this.clears.size > 4 * MAX_CLEARED) this.clears.delete(this.clears.values().next().value!);
+  }
+  private receiveWhiteboard(sender: ChatSender, value: Record<string, unknown>) {
+    if (this.stopped || this.roomState.revoked.includes(sender.peer)) return;
+    if (value.type === 'wb-stroke' || value.type === 'wb-remove') {
+      // Mode and limit apply before parsing, so rejected senders cost little.
+      if (!mayDraw(whiteboardMode(this.roomState), sender.role)) return;
+      if (!this.boardLimit.allow(sender.peer)) return;
+      if (value.type === 'wb-stroke') {
+        const part = parseStrokePart(value);
+        if (part && this.board.applyPart(sender.peer, part) && part.part === 0)
+          this.state.whiteboardActivity++;
+      } else {
+        const removal = parseStrokeRemoval(value);
+        if (removal) this.board.remove(strokeKey(sender.peer, removal.id));
+      }
+    } else if (value.type === 'wb-clear') {
+      const clear = parseWhiteboardClear(value);
+      if (clear) void this.receiveWhiteboardClear(clear.token, sender.peer);
+    } else if (value.type === 'wb-sync') this.answerBoard(sender, value);
+    else if (value.type === 'wb-snapshot') this.receiveBoard(sender, value);
+  }
+  private beginBoardSync(needed: boolean) {
+    this.endBoardSync();
+    this.boardAsked.clear();
+    this.boardSynced = !needed;
+    this.boardSince = Date.now();
+    this.state.whiteboardLoading = needed;
+    if (needed) this.boardGiveUp = setTimeout(() => this.endBoardSync(), BOARD_GIVE_UP_MS);
+  }
+  private endBoardSync() {
+    if (this.boardRequest) clearTimeout(this.boardRequest.timer);
+    this.boardRequest = undefined;
+    clearTimeout(this.boardRetry);
+    clearTimeout(this.boardGiveUp);
+    this.boardSynced = true;
+    this.state.whiteboardLoading = false;
+  }
+  // Asks one directly connected participant for the current board, the host first.
+  private requestBoard(): void {
+    if (this.boardSynced || this.boardRequest || !this.mesh || this.stopped) return;
+    const mode = whiteboardMode(this.roomState);
+    const open = this.mesh
+      .openPeers()
+      .filter((p) => !this.boardAsked.has(p.peer) && mayShareBoard(mode, p.role));
+    let target = open.find((p) => p.role === 'host');
+    if (!target && open.length) {
+      const wait = this.boardSince + HOST_PREFERENCE_MS - Date.now();
+      if (wait > 0) {
+        clearTimeout(this.boardRetry);
+        this.boardRetry = setTimeout(() => this.requestBoard(), wait);
+        return;
+      }
+      target = open[0];
+    }
+    if (!target) return;
+    const id = crypto.randomUUID();
+    const peer = target.peer;
+    this.boardAsked.add(peer);
+    if (!this.mesh.sendTo(peer, { type: 'wb-sync', id })) return this.requestBoard();
+    this.boardRequest = { peer, id, part: 0, timer: this.boardTimeout() };
+  }
+  private boardTimeout() {
+    return setTimeout(() => {
+      this.boardRequest = undefined;
+      this.requestBoard();
+    }, BOARD_REQUEST_MS);
+  }
+  // Only a participant that has the board answers, and only if receivers would accept
+  // its snapshot under the current mode.
+  private answerBoard(sender: ChatSender, value: unknown) {
+    const request = parseSyncRequest(value);
+    if (!request || !this.syncLimit.allow(sender.peer)) return;
+    const role = this.state.host ? 'host' : 'guest';
+    if (!this.boardSynced || !mayShareBoard(whiteboardMode(this.roomState), role)) return;
+    for (const part of snapshotParts(this.board.snapshot(), [...this.clears], request.id))
+      if (!this.mesh?.sendTo(sender.peer, part)) return;
+  }
+  // Accepts only the snapshot this device asked for, from that participant, in order,
+  // validated like live strokes and within the board caps.
+  private receiveBoard(sender: ChatSender, value: unknown) {
+    const request = this.boardRequest;
+    if (
+      !request ||
+      request.peer !== sender.peer ||
+      !mayShareBoard(whiteboardMode(this.roomState), sender.role)
+    )
+      return;
+    const part = parseSnapshotPart(value);
+    if (!part || part.request !== request.id || part.part !== request.part) return;
+    request.part++;
+    for (const id of part.cleared) this.rememberClear(id);
+    const revoked = new Set(this.roomState.revoked);
+    // This device knows its own strokes; nobody else speaks for them.
+    if (this.identity) revoked.add(this.identity.id);
+    if (this.board.merge(part.strokes.filter((s) => !revoked.has(s.author))))
+      this.state.whiteboardActivity++;
+    clearTimeout(request.timer);
+    if (part.done || request.part >= MAX_SNAPSHOT_PARTS) this.endBoardSync();
+    else request.timer = this.boardTimeout();
+  }
   private updateInviteLink() {
     if (!this.invite) return;
     this.state.guestLink = inviteUrl(this.invite, location.origin);
@@ -1140,6 +1524,8 @@ export class Conference {
       else departing.dispose();
     }
     this.mesh = undefined;
+    this.stopDrawing();
+    this.endBoardSync();
     this.certificate = undefined;
     this.pendingPeers.clear();
     this.waitingRequests.clear();
@@ -1171,6 +1557,7 @@ export class Conference {
     this.syncSettings();
     this.denied.clear();
     this.resetChat();
+    this.resetWhiteboard();
     this.issued.clear();
     this.joined = false;
     this.state.host = false;

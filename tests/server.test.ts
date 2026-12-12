@@ -741,6 +741,62 @@ test('waiting-room notices and denials pass only from the host socket to guests 
     await f.app.close();
   }
 });
+test('the server keeps the host-signed whiteboard mode and relays no whiteboard content', async () => {
+  const f = await fixture();
+  const sockets: ReturnType<typeof client>[] = [];
+  try {
+    const host = await createIdentity('Host');
+    const h = await connect(f, sockets, host, {}, true);
+    await h.wait('hello');
+    h.send({ type: 'ready', certificate: await admission(f, host, 'host') });
+    const guest = await createIdentity('Guest');
+    const g = await connect(f, sockets, guest);
+    await g.wait('hello');
+    g.send({ type: 'ready', certificate: await admission(f, guest, 'guest') });
+    await h.wait('peer');
+    const room = f.invite.roomId;
+    const command: AdminCommand = {
+      ...initial,
+      room,
+      version: 1,
+      action: 'whiteboard',
+      whiteboard: 'host',
+    };
+    // A signed state with another mode than the command is refused.
+    h.send({
+      type: 'admin',
+      token: await signAdmin(f.invite, command),
+      state: await signRoomState(f.invite, { ...command, whiteboard: 'all' }),
+    });
+    assert.equal((await h.wait('error')).code, 'protocol');
+    h.send({
+      type: 'admin',
+      token: await signAdmin(f.invite, command),
+      state: await signRoomState(f.invite, command),
+    });
+    await h.wait('admin');
+    await g.wait('admin');
+    const info = await hostInfo(f);
+    assert.equal(info.state.whiteboard, 'host');
+    assert.equal(
+      (await verifyRoomState(info.stateToken, f.invite.hostPublic, room)).whiteboard,
+      'host',
+    );
+    // Strokes, snapshots and clears travel only over the data channels.
+    for (const message of [
+      { type: 'wb-stroke', id: crypto.randomUUID(), part: 0, color: 0, width: 0, points: [1, 2] },
+      { type: 'wb-clear', token: 'a.b.c' },
+      { type: 'wb-snapshot', to: host.id },
+    ]) {
+      g.send(message);
+      assert.equal((await g.wait('error')).code, 'protocol');
+    }
+    assert.ok(!types(h).some((t) => String(t).startsWith('wb-')));
+  } finally {
+    sockets.forEach((s) => s.socket.terminate());
+    await f.app.close();
+  }
+});
 test('a database of the previous release opens unchanged and remains usable by that release', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'vidconfer-store-'));
   const path = join(dir, 'rooms.sqlite');
@@ -840,6 +896,29 @@ test('a room may start with a host-signed initial state, which only the host lin
       'no state': { roomId },
     }))
       assert.equal((await post({ ...base, ...bad })).statusCode, 400, label);
+    // Any valid whiteboard mode may start a room; an invalid one may not.
+    const drawing = crypto.randomUUID();
+    assert.equal(
+      (
+        await post({
+          ...base,
+          roomId: drawing,
+          state: await sign({ ...state, whiteboard: 'host' }, drawing),
+        })
+      ).statusCode,
+      201,
+    );
+    const invalid = crypto.randomUUID();
+    assert.equal(
+      (
+        await post({
+          ...base,
+          roomId: invalid,
+          state: await sign({ ...state, whiteboard: 'alle' as never }, invalid),
+        })
+      ).statusCode,
+      400,
+    );
     const created = await post({ ...base, roomId, state: await sign(state) });
     assert.equal(created.statusCode, 201);
     const body = created.json();

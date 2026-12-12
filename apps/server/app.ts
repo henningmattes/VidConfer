@@ -216,6 +216,7 @@ export async function buildServer(options: ServerOptions = {}) {
             ...initialState(),
             waitingRoom: state.waitingRoom,
             chat: state.chat,
+            whiteboard: state.whiteboard,
           })
         )
           return reply.code(400).send({ error: 'Ungültige Raumdaten.' });

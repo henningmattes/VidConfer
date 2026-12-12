@@ -16,6 +16,7 @@ import {
   MESSAGE_SECONDS,
   TOKEN,
   UUID,
+  WHITEBOARD_MODES,
   cleanName,
   isPublicKey,
   isRoomState,
@@ -296,7 +297,8 @@ export async function verifyAdmin(
         !TOKEN.test(String(p.accessToken)) ||
         !TOKEN.test(String(p.secretHash)))) ||
     (p.action === 'waiting-room' && typeof p.waitingRoom !== 'boolean') ||
-    (p.action === 'chat' && !CHAT_MODES.includes(p.chat as never))
+    (p.action === 'chat' && !CHAT_MODES.includes(p.chat as never)) ||
+    (p.action === 'whiteboard' && !WHITEBOARD_MODES.includes(p.whiteboard as never))
   )
     throw new Error('Gastgebernachricht nicht authentifiziert.');
   return p as unknown as AdminCommand;
@@ -359,6 +361,32 @@ export async function verifyChatDeletion(
   if (p.room !== room || !isUuid(p.peer) || !isUuid(p.message))
     throw new Error('Löschung nicht vom Gastgeber signiert.');
   return { peer: String(p.peer), message: String(p.message) };
+}
+// Clearing the whiteboard for everyone. Receivers accept only the host's signature and
+// apply each clear once, identified by the token's own random ID (`jti`), so a relayed
+// or replayed copy never wipes strokes drawn after it.
+export async function signWhiteboardClear(
+  invite: Pick<Invite, 'roomId' | 'hostPrivate'>,
+): Promise<string> {
+  if (!invite.hostPrivate) throw new Error('Gastgeberberechtigung fehlt.');
+  return jwt({ room: invite.roomId }, 'VC-WB-CLEAR', MESSAGE_SECONDS).sign(
+    await importJWK(invite.hostPrivate, 'ES256'),
+  );
+}
+export async function verifyWhiteboardClear(
+  token: string,
+  hostPublic: JWK,
+  room: string,
+): Promise<{ id: string }> {
+  const p = await verify(
+    token,
+    (await importJWK(hostPublic, 'ES256')) as CryptoKey,
+    'VC-WB-CLEAR',
+    MESSAGE_SECONDS,
+  );
+  if (p.room !== room || !isUuid(p.jti))
+    throw new Error('Löschen des Whiteboards nicht vom Gastgeber signiert.');
+  return { id: p.jti };
 }
 export async function signRenewal(identity: PeerIdentity, room: string): Promise<string> {
   return jwt(

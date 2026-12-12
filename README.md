@@ -32,20 +32,27 @@ Die Oberfläche öffnet man unter **http://localhost:5173**. Node.js vermittelt 
 4. Unter „Geräte & Hintergrund“ Kamera, Mikrofon, Hintergrundfarbe oder ein eigenes lokales Hintergrundbild wählen.
 5. Am Desktop über „Bildschirm teilen“ einen Monitor oder ein Fenster freigeben. „Weiteres Fenster“ fügt eine zweite gleichzeitige Freigabe hinzu.
 6. Über „Chat“ Textnachrichten an alle verbundenen Teilnehmer schreiben.
+7. Über „Whiteboard“ gemeinsam auf einer Zeichenfläche zeichnen.
 
-Der Gastgeber muss für neue Teilnahmen und die Erneuerung von Teilnahmeberechtigungen erreichbar sein. Bereits hergestellte Medienverbindungen laufen unabhängig von seiner Medienvermittlung weiter. Er kann den Raum sperren, Teilnehmer entfernen, einen Warteraum nutzen, den Chat steuern und die Konferenz für alle beenden.
+Der Gastgeber muss für neue Teilnahmen und die Erneuerung von Teilnahmeberechtigungen erreichbar sein. Bereits hergestellte Medienverbindungen laufen unabhängig von seiner Medienvermittlung weiter. Er kann den Raum sperren, Teilnehmer entfernen, einen Warteraum nutzen, Chat und Whiteboard steuern und die Konferenz für alle beenden.
 
 ### Warteraum
 
 Ist der Warteraum eingeschaltet, lässt der Browser des Gastgebers neue Teilnehmer nicht mehr automatisch zu. Wartende erscheinen in der Teilnehmerliste unter „Warteraum“ mit Anzeigenamen und Uhrzeit; „Zulassen“, „Ablehnen“ und „Alle zulassen“ entscheiden. Ein Hinweis und eine Zahl an „Teilnehmer“ machen auf neue Wartende aufmerksam. Wartende sehen, dass sie auf den Gastgeber warten. Abgelehnte erhalten eine Meldung und versuchen es nicht erneut.
 
-Der Schalter „Warteraum“ in der Teilnehmerliste ändert die Einstellung während der Konferenz. Beim Ausschalten werden alle gerade Wartenden zugelassen. Ist der Raum gesperrt, kommt niemand herein, auch nicht aus dem Warteraum; die Teilnehmerliste weist darauf hin. Bereits zugelassene Teilnehmer kommen nach einer Netzunterbrechung, bei der Erneuerung ihrer Berechtigung und nach einem Neuladen des Gastgebers ohne Warteraum und mit ihrem bisherigen Namen zurück. Wer selbst die Seite neu lädt, tritt mit einer neuen Sitzung bei und wartet erneut. Die Einstellung gehört vom Anlegen an zum vom Gastgeber signierten Raumzustand. Sie bleibt nach dem Neuladen und bei der Wiederherstellung mit dem Gastgeberlink auf einem anderen Gerät erhalten, auch wenn der Gastgeber dort zum ersten Mal beitritt. Liefert der Vermittlungsdienst keinen signierten Zustand, etwa bei Räumen aus einer älteren Version, zeigt die Vorschau des Gastgebers einen Hinweis, Warteraum und Chat zu prüfen.
+Der Schalter „Warteraum“ in der Teilnehmerliste ändert die Einstellung während der Konferenz. Beim Ausschalten werden alle gerade Wartenden zugelassen. Ist der Raum gesperrt, kommt niemand herein, auch nicht aus dem Warteraum; die Teilnehmerliste weist darauf hin. Bereits zugelassene Teilnehmer kommen nach einer Netzunterbrechung, bei der Erneuerung ihrer Berechtigung und nach einem Neuladen des Gastgebers ohne Warteraum und mit ihrem bisherigen Namen zurück. Wer selbst die Seite neu lädt, tritt mit einer neuen Sitzung bei und wartet erneut. Die Einstellung gehört vom Anlegen an zum vom Gastgeber signierten Raumzustand. Sie bleibt nach dem Neuladen und bei der Wiederherstellung mit dem Gastgeberlink auf einem anderen Gerät erhalten, auch wenn der Gastgeber dort zum ersten Mal beitritt. Liefert der Vermittlungsdienst keinen signierten Zustand, etwa bei Räumen aus einer älteren Version, zeigt die Vorschau des Gastgebers einen Hinweis, Warteraum, Chat und Whiteboard zu prüfen.
 
 ### Chat
 
 Der Chat sendet Nachrichten mit höchstens 2000 Zeichen über die verschlüsselten direkten Datenkanäle an alle gerade verbundenen Teilnehmer. Der Vermittlungsdienst sieht keine Inhalte, und nichts wird gespeichert. Wer später beitritt, sieht keine früheren Nachrichten. Angezeigt wird der vom Gastgeber bestätigte Anzeigename; Nachrichten des Gastgebers tragen die Markierung „Gastgeber“. Eine Zahl am Knopf „Chat“ zeigt ungelesene Nachrichten, Bildschirmleser lesen neue Nachrichten vor. Enter sendet, Umschalt+Enter beginnt eine neue Zeile, Escape schließt den Chat.
 
 Der Gastgeber legt im Chat fest, wer schreiben darf („Alle“, „Nur Gastgeber“, „Aus“), und kann jede Nachricht für alle löschen. Jedes empfangende Gerät setzt diese Regeln selbst durch. Jeder kann höchstens 8 Nachrichten in 10 Sekunden senden. Ist gerade niemand direkt verbunden, wird eine Nachricht nicht gesendet, und der Entwurf bleibt stehen.
+
+### Whiteboard
+
+„Whiteboard“ in der Werkzeugleiste öffnet eine gemeinsame Zeichenfläche im Freigabebereich, neben eventuellen Bildschirmfreigaben. Jeder öffnet und schließt sie nur für sich; der Inhalt ist für alle derselbe. Werkzeuge: Stift in fünf Farben und zwei Stärken, Radierer und „Rückgängig“ für die eigenen Striche sowie „Als PNG exportieren“ (nur die Zeichenfläche, 1920 × 1080 Pixel, auf dem eigenen Gerät erzeugt). Striche gehen schon während des Zeichnens in kleinen Paketen über die verschlüsselten direkten Datenkanäle an alle verbundenen Teilnehmer. Der Vermittlungsdienst sieht nichts davon, und nichts wird gespeichert. Wer später beitritt, erhält die aktuelle Zeichenfläche von einem verbundenen Teilnehmer, bevorzugt vom Gastgeber. Ist das Whiteboard geschlossen, zeigt „neu“ am Knopf neue Zeichnungen an. Alle Knöpfe sind mit der Tastatur bedienbar; Strg+Z nimmt den eigenen letzten Strich zurück, Escape schließt das Whiteboard. Bildschirmleser hören, wenn der Gastgeber alles löscht oder die Zeichenregel ändert.
+
+Der Gastgeber legt im Whiteboard fest, wer zeichnen darf („Alle“, „Nur Gastgeber“, „Aus“), und kann mit „Alles löschen“ nach einer Rückfrage die Fläche für alle leeren. Bei „Aus“ zeichnet niemand, auch nicht der Gastgeber, und Gäste können das Whiteboard nicht öffnen; die Striche bleiben für ein späteres Einschalten erhalten. Jedes empfangende Gerät setzt diese Regeln selbst durch. Die Fläche fasst höchstens 1500 Striche mit zusammen 40 000 Punkten; ist sie voll, sagt die Oberfläche das, bis Striche entfernt werden oder der Gastgeber alles löscht. Striche entfernter Teilnehmer verschwinden mit ihnen.
 
 Beim Entfernen wird die Einladung erneuert. **Danach ist nur der aktuelle Gastgeberlink wiederherstellbar**; ein zuvor gesicherter alter Link wird abgewiesen. Den neuen Link erneut sichern. Bereits verbundene berechtigte Geräte erhalten die erneuerte Einladung über verschlüsselte Datenkanäle. Neueinladungen mit dem alten Link funktionieren nicht.
 
@@ -64,6 +71,7 @@ Beim Entfernen wird die Einladung erneuert. **Danach ist nur der aktuelle Gastge
 - Zwei parallele Desktop-Freigaben, Gerätewahl, Teilnehmerliste, Verbindungshinweise und ausschließlich lokal angezeigte Verbindungswerte.
 - Optionaler Warteraum mit „Zulassen“, „Ablehnen“ und „Alle zulassen“; die Einstellung liegt im vom Gastgeber signierten Raumzustand.
 - Text-Chat über die verschlüsselten direkten Datenkanäle mit Gastgebermarkierung, Schreibrechten „Alle“, „Nur Gastgeber“ oder „Aus“ und signiertem Löschen; ohne Server-Beteiligung und ohne Speicherung.
+- Gemeinsames Whiteboard über dieselben Datenkanäle: Stift, Radierer, Rückgängig, PNG-Export, vom Gastgeber signiertes „Alles löschen“, Zeichenrechte „Alle“, „Nur Gastgeber“ oder „Aus“ und Nachlieferung der aktuellen Fläche an später Beitretende; ohne Server-Beteiligung und ohne Speicherung.
 - PWA-Manifest, Icons, Service Worker und versionierter lokaler Cache; kein automatischer Clientwechsel während einer laufenden Konferenz.
 - SQLite-Raumablage, selbst gehostetes STUN, Docker-Compose-/HTTPS-Konfiguration, Lizenzinventar, automatisierte Prüfungen und Release-Paketierung.
 
@@ -88,7 +96,7 @@ Läuft auf dem Server bereits nginx mit certbot, eignet sich die Variante ohne D
 
 Für einen bestehenden Reverse Proxy kann der Node-Dienst separat laufen. `.env.example` enthält die Optionen; eine lokale `.env` wird beim Serverstart geladen. `ALLOWED_ORIGIN` muss exakt zur öffentlichen HTTPS-Adresse passen, ohne abschließenden Schrägstrich. `STUN_URLS` enthält ausschließlich eigene `stun:`-/`stuns:`-Adressen. TURN wird von der Anwendung zurückgewiesen. `TRUST_PROXY` nur aktivieren, wenn ein eigener vorgeschalteter Proxy den alleinigen Zugriff auf den Backend-Port hat.
 
-Der Ordner beziehungsweise das Volume `data` enthält nur Raumzustände (auch deren vom Gastgeber signierte Kopie), Ablaufzeiten und gehashte Zugangsdaten. Chatnachrichten gelangen nie auf den Server. Abgelaufene Räume werden gelöscht. Keine privaten Teilnehmer- oder Gastgeber-Signaturschlüssel und keine Medien werden dort gespeichert. Für Backups die SQLite-Datei konsistent sichern, beispielsweise bei gestopptem Dienst einschließlich WAL-Datei oder über ein SQLite-Backup.
+Der Ordner beziehungsweise das Volume `data` enthält nur Raumzustände (auch deren vom Gastgeber signierte Kopie), Ablaufzeiten und gehashte Zugangsdaten. Chatnachrichten und Whiteboard-Inhalte gelangen nie auf den Server. Abgelaufene Räume werden gelöscht. Keine privaten Teilnehmer- oder Gastgeber-Signaturschlüssel und keine Medien werden dort gespeichert. Für Backups die SQLite-Datei konsistent sichern, beispielsweise bei gestopptem Dienst einschließlich WAL-Datei oder über ein SQLite-Backup.
 
 ## Prüfen
 

@@ -5,14 +5,15 @@ import Icon from './components/Icon.vue';
 import VideoTile from './components/VideoTile.vue';
 import AudioSink from './components/AudioSink.vue';
 import Dialog from './components/Dialog.vue';
+import Whiteboard from './components/Whiteboard.vue';
 import type { ChatMode } from '../../../packages/protocol/index.ts';
 import { MAX_CHAT_TEXT } from '../../../packages/protocol/chat.ts';
 
 const conference = new Conference();
 const state = conference.state;
-const modal = ref<'' | 'create' | 'settings' | 'invite' | 'about' | 'end' | 'remove' | 'network'>(
-  '',
-);
+const modal = ref<
+  '' | 'create' | 'settings' | 'invite' | 'about' | 'end' | 'remove' | 'network' | 'clear-board'
+>('');
 const title = ref('Unsere Konferenz');
 const roomPassword = ref('');
 const duration = ref(120);
@@ -47,7 +48,57 @@ const chatHint = computed(() =>
         : '',
 );
 const unverifiedText =
-  'Für diesen Raum liegt kein vom Gastgeber signierter Zustand vor, etwa weil er vor dem letzten Update angelegt wurde oder der Vermittlungsdienst ihn zurückhält. Warteraum und Chat stehen deshalb auf der Voreinstellung (Warteraum aus, Chat für alle). Bitte prüfen und bei Bedarf neu einstellen.';
+  'Für diesen Raum liegt kein vom Gastgeber signierter Zustand vor, etwa weil er vor dem letzten Update angelegt wurde oder der Vermittlungsdienst ihn zurückhält. Warteraum, Chat und Whiteboard stehen deshalb auf der Voreinstellung (Warteraum aus, Chat und Whiteboard für alle). Bitte prüfen und bei Bedarf neu einstellen.';
+// The whiteboard opens and closes on this device only; its content is shared.
+const whiteboardOpen = ref(false);
+const whiteboardSeen = ref(0);
+const whiteboardButton = ref<HTMLButtonElement>();
+const whiteboardUnseen = computed(
+  () => !whiteboardOpen.value && state.whiteboardActivity > whiteboardSeen.value,
+);
+const whiteboardOff = computed(() => state.whiteboardMode === 'off' && !state.host);
+const whiteboardLabel = computed(() =>
+  whiteboardOff.value
+    ? 'Whiteboard, vom Gastgeber ausgeschaltet'
+    : whiteboardUnseen.value
+      ? 'Whiteboard, neue Zeichnungen'
+      : undefined,
+);
+watch(
+  () => state.whiteboardActivity,
+  (value) => {
+    if (whiteboardOpen.value || value < whiteboardSeen.value) whiteboardSeen.value = value;
+  },
+);
+// Switched off by the host: the board closes; focus moves only if it was inside the board.
+watch(whiteboardOff, (off) => {
+  if (off && whiteboardOpen.value)
+    void closeWhiteboard(!!document.activeElement?.closest('#whiteboard'));
+});
+watch(
+  () => state.stage,
+  (stage) => {
+    if (stage !== 'call') whiteboardOpen.value = false;
+  },
+);
+function toggleWhiteboard() {
+  if (whiteboardOpen.value) return closeWhiteboard();
+  if (whiteboardOff.value) {
+    conference.notify('Der Gastgeber hat das Whiteboard ausgeschaltet.');
+    return;
+  }
+  whiteboardOpen.value = true;
+  whiteboardSeen.value = state.whiteboardActivity;
+}
+async function closeWhiteboard(returnFocus = true) {
+  whiteboardOpen.value = false;
+  await nextTick();
+  if (returnFocus) whiteboardButton.value?.focus();
+}
+async function clearBoard() {
+  modal.value = '';
+  await conference.clearWhiteboard();
+}
 const clock = (time: number) =>
   new Intl.DateTimeFormat('de', { hour: '2-digit', minute: '2-digit' }).format(time);
 watch(
@@ -144,6 +195,19 @@ const focused = computed(() =>
           };
         })()
       : undefined,
+);
+const stageOpen = computed(() => !!(screens.value.length || focused.value || whiteboardOpen.value));
+const stageLabel = computed(() =>
+  [
+    whiteboardOpen.value ? 'Whiteboard' : '',
+    screens.value.length
+      ? `${screens.value.length} ${screens.value.length === 1 ? 'Freigabe' : 'Freigaben'}`
+      : focused.value
+        ? 'Großansicht'
+        : '',
+  ]
+    .filter(Boolean)
+    .join(' · '),
 );
 const count = computed(() => state.peers.length + 1);
 const connected = computed(() => state.peers.filter((p) => p.status === 'connected').length);
@@ -588,21 +652,30 @@ onBeforeUnmount(() => {
         ><span v-if="updateReady">Eine Aktualisierung ist nach der Konferenz verfügbar.</span>
       </div>
       <div class="conference-body">
-        <main class="conference-stage" :class="{ 'has-shares': screens.length || focused }">
-          <section v-if="screens.length || focused" class="shared-stage">
+        <main class="conference-stage" :class="{ 'has-shares': stageOpen }">
+          <section
+            v-if="stageOpen"
+            class="shared-stage"
+            :class="{ 'has-whiteboard': whiteboardOpen }"
+          >
             <div class="shared-stage-header">
               <span
-                ><Icon :name="screens.length ? 'screen' : 'video'" :size="16" />{{
-                  screens.length
-                    ? `${screens.length} ${screens.length === 1 ? 'Freigabe' : 'Freigaben'}`
-                    : 'Großansicht'
-                }}</span
+                ><Icon
+                  :name="screens.length ? 'screen' : whiteboardOpen ? 'whiteboard' : 'video'"
+                  :size="16"
+                />{{ stageLabel }}</span
               ><button v-if="focused" class="text-link" @click="focusPeer = ''">
                 <Icon name="close" :size="14" />Großansicht schließen
               </button>
             </div>
             <div class="shares-grid">
-              <VideoTile
+              <Whiteboard
+                v-if="whiteboardOpen"
+                :conference="conference"
+                :class="{ wide: screens.length || focused }"
+                @close="closeWhiteboard"
+                @clear="modal = 'clear-board'"
+              /><VideoTile
                 v-for="screen in screens"
                 :key="screen.id"
                 :stream="screen.stream"
@@ -907,6 +980,9 @@ onBeforeUnmount(() => {
       <div class="sr-only" aria-live="polite" aria-atomic="true" data-testid="chat-live">
         {{ state.chatAnnouncement }}
       </div>
+      <div class="sr-only" aria-live="polite" aria-atomic="true" data-testid="whiteboard-live">
+        {{ state.whiteboardAnnouncement }}
+      </div>
       <footer class="call-toolbar">
         <div class="toolbar-group toolbar-main">
           <button
@@ -941,6 +1017,26 @@ onBeforeUnmount(() => {
         </div>
         <div class="toolbar-group toolbar-secondary">
           <button
+            ref="whiteboardButton"
+            class="toolbar-button"
+            :class="{ active: whiteboardOpen, off: whiteboardOff }"
+            :aria-expanded="whiteboardOpen"
+            :aria-label="whiteboardLabel"
+            aria-controls="whiteboard"
+            :disabled="!state.authenticated"
+            data-testid="whiteboard-toggle"
+            @click="toggleWhiteboard"
+          >
+            <span
+              ><Icon name="whiteboard" :size="23" /><b
+                v-if="whiteboardUnseen"
+                class="toolbar-badge"
+                aria-hidden="true"
+                data-testid="whiteboard-unseen"
+                >neu</b
+              ></span
+            ><small>Whiteboard</small></button
+          ><button
             ref="chatButton"
             class="toolbar-button"
             :class="{ active: chatOpen }"
@@ -1216,6 +1312,18 @@ onBeforeUnmount(() => {
       <div class="dialog-actions">
         <button class="button button-quiet" @click="modal = ''">Abbrechen</button
         ><button class="button button-leave" @click="endRoom">Für alle beenden</button>
+      </div></Dialog
+    >
+    <Dialog v-if="modal === 'clear-board'" title="Whiteboard für alle löschen?" @close="modal = ''"
+      ><p class="dialog-description">
+        Alle Striche verschwinden bei allen verbundenen Teilnehmern. Das lässt sich nicht rückgängig
+        machen; exportiere das Whiteboard vorher als PNG, wenn du es behalten möchtest.
+      </p>
+      <div class="dialog-actions">
+        <button class="button button-quiet" @click="modal = ''">Abbrechen</button
+        ><button class="button button-leave" data-testid="confirm-clear" @click="clearBoard">
+          Alles löschen
+        </button>
       </div></Dialog
     >
     <Dialog v-if="modal === 'remove'" title="Teilnahme beenden?" @close="modal = ''"

@@ -18,7 +18,8 @@ export interface PeerView {
   microphoneOn: boolean;
   cameraOn: boolean;
 }
-// Who sent a data channel message, from the host-signed admission of that channel.
+// Who sent a data channel message (chat or whiteboard), from the host-signed admission
+// of that channel.
 export interface ChatSender {
   peer: string;
   name: string;
@@ -66,6 +67,7 @@ export class Mesh {
   onControlReady?: (peer: string) => void;
   onChat?: (sender: ChatSender, message: unknown) => void;
   onChatDelete?: (token: string, from: string) => void;
+  onWhiteboard?: (sender: ChatSender, message: Record<string, unknown>) => void;
   revoked = new Set<string>();
   constructor(
     private invite: Invite,
@@ -399,6 +401,20 @@ export class Mesh {
           );
         if (m.type === 'chat-delete' && typeof m.token === 'string' && m.token.length < 8000)
           this.onChatDelete?.(m.token, peer.admission.peer);
+        // Whiteboard messages; the sender is the channel's admitted peer, never a field.
+        if (
+          typeof m.type === 'string' &&
+          m.type.startsWith('wb-') &&
+          !this.revoked.has(peer.admission.peer)
+        )
+          this.onWhiteboard?.(
+            {
+              peer: peer.admission.peer,
+              name: peer.admission.name,
+              role: peer.admission.role,
+            },
+            m,
+          );
         if (m.type === 'leave') {
           this.departed.add(`${peer.admission.peer}:${peer.admission.session}`);
           this.remove(peer.admission.peer);
@@ -437,7 +453,25 @@ export class Mesh {
       ([id, peer]) => !this.revoked.has(id) && peer.channel?.readyState === 'open',
     ).length;
   }
-  // Chat and chat deletions go directly to every connected participant, never via the server.
+  // Participants with an open, authenticated data channel, as their admission names them.
+  openPeers(): ChatSender[] {
+    return [...this.peers]
+      .filter(([id, peer]) => !this.revoked.has(id) && peer.channel?.readyState === 'open')
+      .map(([id, peer]) => ({ peer: id, name: peer.admission.name, role: peer.admission.role }));
+  }
+  // One participant only, for example a whiteboard snapshot it asked for.
+  sendTo(id: string, message: object): boolean {
+    const peer = this.peers.get(id);
+    if (!peer || this.revoked.has(id) || peer.channel?.readyState !== 'open') return false;
+    try {
+      peer.channel.send(JSON.stringify(message));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  // Chat, chat deletions and whiteboard strokes go directly to every connected
+  // participant, never via the server.
   broadcast(message: object, except?: string): number {
     const data = JSON.stringify(message);
     let sent = 0;

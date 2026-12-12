@@ -35,6 +35,10 @@ const paths: Record<string, string> = {
   chat: 'M21 12a8 8 0 01-11.6 7.1L3 21l1.9-6.4A8 8 0 1121 12zM8 12h.01M12 12h.01M16 12h.01',
   send: 'M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z',
   trash: 'M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3',
+  whiteboard: 'M3 4h18v12H3zM12 16v3M8 21l4-2 4 2M7 12l3-3 2 2 4-4',
+  pen: 'M4 20l1-4L16 5l3 3L8 19l-4 1zM14 7l3 3',
+  eraser: 'M8 20h12M4 15l9-10 7 7-8 8H8l-4-5zM9 9l7 7',
+  undo: 'M9 14L4 9l5-5M4 9h10a6 6 0 010 12h-3',
 };
 </script>
 <template>

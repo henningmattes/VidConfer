@@ -1248,3 +1248,234 @@
     padding: 3px;
   }
 }
+.shared-stage.has-whiteboard {
+  height: 62%;
+}
+.whiteboard {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  min-height: 0;
+  padding: 8px 10px 10px;
+  border: 1px solid #a3b79317;
+  border-radius: 13px;
+  background: #1b3025;
+}
+.whiteboard.wide {
+  grid-column: span 2;
+}
+.whiteboard label {
+  margin: 0;
+  font-weight: 500;
+}
+.whiteboard-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 26px;
+}
+.whiteboard-head h2 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 570;
+  white-space: nowrap;
+}
+.whiteboard-hint {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 10px;
+  color: #a9bf98;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.whiteboard-close {
+  width: 28px;
+  height: 28px;
+  color: #c9d7bc;
+}
+.whiteboard-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+.whiteboard-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.whiteboard-tool {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 4px 9px;
+  border: 1px solid #8ba57a40;
+  border-radius: 8px;
+  color: #d3dfc7;
+  background: #213a2c;
+  font-size: 10px;
+  white-space: nowrap;
+}
+.whiteboard-tool:hover:not(:disabled) {
+  background: #2b4633;
+}
+.whiteboard-tool[aria-pressed='true'] {
+  color: #1c2f17;
+  border-color: #b8d68f;
+  background: #b8d68f;
+}
+.whiteboard-tool:disabled {
+  opacity: 0.45;
+}
+.whiteboard-tool:focus-visible {
+  outline: 2px solid #d9eab8;
+  outline-offset: 2px;
+}
+.whiteboard-clear {
+  color: #f2cec1;
+  border-color: #c0807366;
+}
+.whiteboard-colors,
+.whiteboard-widths,
+.whiteboard-mode {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.whiteboard-colors:disabled,
+.whiteboard-widths:disabled {
+  opacity: 0.45;
+}
+.whiteboard-colors label,
+.whiteboard-widths label {
+  position: relative;
+}
+.whiteboard-colors input,
+.whiteboard-widths input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.whiteboard-colors:disabled input,
+.whiteboard-widths:disabled input {
+  cursor: not-allowed;
+}
+.whiteboard-swatch {
+  display: block;
+  width: 22px;
+  height: 22px;
+  border: 2px solid #e6ecdf40;
+  border-radius: 50%;
+}
+.whiteboard-colors input:checked + .whiteboard-swatch {
+  border-color: #f2f8ea;
+  box-shadow: 0 0 0 2px #7fa35a;
+}
+.whiteboard-colors input:focus-visible + .whiteboard-swatch,
+.whiteboard-widths input:focus-visible + span {
+  outline: 2px solid #d9eab8;
+  outline-offset: 2px;
+}
+.whiteboard-widths span {
+  display: block;
+  padding: 6px 9px;
+  border: 1px solid #8ba57a40;
+  border-radius: 8px;
+  font-size: 10px;
+  color: #d3dfc7;
+  background: #213a2c;
+}
+.whiteboard-widths input:checked + span {
+  color: #1c2f17;
+  background: #b8d68f;
+}
+.whiteboard-mode legend {
+  float: left;
+  margin-right: 7px;
+  padding: 0;
+  font-size: 10px;
+  color: #a9bf98;
+}
+.whiteboard-mode .chat-mode-options span {
+  padding: 7px 10px;
+  white-space: nowrap;
+}
+.whiteboard-surface {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+}
+.whiteboard-surface canvas {
+  display: block;
+  border-radius: 6px;
+  background: #ffffff;
+  box-shadow: 0 0 0 1px #0000002a;
+  touch-action: none;
+}
+.whiteboard-surface canvas.drawable {
+  cursor: crosshair;
+}
+.whiteboard-surface canvas.erasing {
+  cursor: cell;
+}
+@media (max-width: 900px) {
+  .whiteboard-tool span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+  .whiteboard-tool {
+    position: relative;
+    padding: 4px 7px;
+  }
+}
+@media (max-width: 600px) {
+  .shared-stage.has-whiteboard {
+    height: 60%;
+  }
+  .whiteboard {
+    padding: 6px;
+  }
+  .whiteboard.wide {
+    grid-column: auto;
+  }
+  .whiteboard-head {
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 2px 8px;
+  }
+  .whiteboard-hint {
+    order: 3;
+    flex-basis: 100%;
+    font-size: 9px;
+    white-space: normal;
+  }
+  .whiteboard-tools {
+    gap: 4px 8px;
+  }
+  .whiteboard-swatch {
+    width: 20px;
+    height: 20px;
+  }
+}

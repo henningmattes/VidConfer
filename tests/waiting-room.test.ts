@@ -209,7 +209,7 @@ test('a new room starts with a host-signed state that carries the waiting room t
   for (const waitingRoom of [true, false]) {
     const created = await prepareRoom(waitingRoom);
     const state = await verifyRoomState(created.stateToken, created.keys.publicKey, created.roomId);
-    assert.deepEqual(state, { ...initialState(), waitingRoom, chat: 'all' });
+    assert.deepEqual(state, { ...initialState(), waitingRoom, chat: 'all', whiteboard: 'all' });
     assert.deepEqual(state, created.state);
   }
   const created = await prepareRoom(true);
