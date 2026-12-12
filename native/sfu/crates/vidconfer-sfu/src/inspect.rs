@@ -97,7 +97,7 @@ const MAX_DELTA_SAMPLES: usize = 24;
 const MAX_SEEN_PER_PUBLISHER: usize = 400_000;
 
 struct TrackInspect {
-    publisher: u64,
+    publisher: String,
     mid: String,
     rid: Option<String>,
     kind: &'static str,
@@ -125,7 +125,7 @@ struct PublisherSeen {
 #[derive(Default)]
 pub struct Inspector {
     tracks: BTreeMap<String, TrackInspect>,
-    publishers: BTreeMap<u64, PublisherSeen>,
+    publishers: BTreeMap<String, PublisherSeen>,
 }
 
 fn hex(b: &[u8]) -> String {
@@ -139,15 +139,20 @@ fn hex(b: &[u8]) -> String {
 }
 
 impl Inspector {
-    pub fn observe(&mut self, publisher: u64, kind: MediaKind, data: &MediaData) {
+    /// `publisher` is the publishing peer's id (UUID string).
+    pub fn observe(&mut self, publisher: &str, kind: MediaKind, data: &MediaData) {
         let frame: &[u8] = &data.data;
         let rid = data.rid.map(|r| r.to_string());
         let key = format!("{publisher}/{}/{}", data.mid, rid.as_deref().unwrap_or("-"));
         let t = self.tracks.entry(key).or_insert_with(|| TrackInspect {
-            publisher,
+            publisher: publisher.to_string(),
             mid: data.mid.to_string(),
             rid: rid.clone(),
-            kind: if kind == MediaKind::Audio { "audio" } else { "video" },
+            kind: if kind == MediaKind::Audio {
+                "audio"
+            } else {
+                "video"
+            },
             frames: 0,
             keyframes: 0,
             bytes: 0,
@@ -179,7 +184,7 @@ impl Inspector {
                 *t.kids.entry(h.kid).or_default() += 1;
                 t.min_ctr = Some(t.min_ctr.map_or(h.ctr, |m| m.min(h.ctr)));
                 t.max_ctr = Some(t.max_ctr.map_or(h.ctr, |m| m.max(h.ctr)));
-                let p = self.publishers.entry(publisher).or_default();
+                let p = self.publishers.entry(publisher.to_string()).or_default();
                 if p.seen.len() < MAX_SEEN_PER_PUBLISHER {
                     if !p.seen.insert((h.kid, h.ctr)) {
                         p.duplicates += 1;
@@ -266,12 +271,20 @@ mod tests {
         // KID 3, CTR 5 fit into the config byte.
         assert_eq!(
             parse_sframe_header(&[0x35]),
-            Some(SframeHeader { kid: 3, ctr: 5, len: 1 })
+            Some(SframeHeader {
+                kid: 3,
+                ctr: 5,
+                len: 1
+            })
         );
         // X=1, KLEN=2 (K=1), KID=0x0102; Y=1, CLEN=1 (C=0), CTR=0x0a.
         assert_eq!(
             parse_sframe_header(&[0x98, 0x01, 0x02, 0x0a]),
-            Some(SframeHeader { kid: 0x0102, ctr: 0x0a, len: 4 })
+            Some(SframeHeader {
+                kid: 0x0102,
+                ctr: 0x0a,
+                len: 4
+            })
         );
         // Truncated extended field.
         assert_eq!(parse_sframe_header(&[0x98, 0x01]), None);
@@ -280,7 +293,9 @@ mod tests {
 
     #[test]
     fn prefix_follows_vp8_frame_tag() {
-        let key = [0x50u8, 0x2c, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02, 0x68, 0x01, 0xff, 0xff];
+        let key = [
+            0x50u8, 0x2c, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02, 0x68, 0x01, 0xff, 0xff,
+        ];
         let delta = [0x31u8, 0x0a, 0x00, 0xff, 0xff];
         assert_eq!(cleartext_prefix_len(MediaKind::Video, &key), 10);
         assert_eq!(cleartext_prefix_len(MediaKind::Video, &delta), 3);
