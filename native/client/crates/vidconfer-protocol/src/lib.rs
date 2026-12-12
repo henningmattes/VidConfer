@@ -82,6 +82,8 @@ pub enum Error {
     Mute,
     #[error("Die Stummschaltung gilt einem anderen Teilnehmer.")]
     MuteRecipient,
+    #[error("Besitz des Sitzungsschlüssels nicht nachgewiesen.")]
+    Possession,
     #[error("Nur STUN und das eigene TURN-Relay mit Zugangsdaten sind zugelassen.")]
     IceServers,
     #[error("JSON: {0}")]
@@ -625,6 +627,46 @@ pub fn verify_renewal_at(token: &str, admission: &Admission, now: i64) -> Result
         return Err(Error::Renewal);
     }
     Ok(())
+}
+
+/// `signPossession(identity, room, challenge)`: proof that this signalling connection holds
+/// the private session key it names, bound to the relay's random challenge for this one
+/// connection. Sent as `{type:'possession', proof}` right after `hello`; the relay accepts
+/// `ready` only for a certificate of exactly the proven key.
+pub fn sign_possession(identity: &PeerIdentity, room: &str, challenge: &str) -> Result<String> {
+    sign_possession_at(identity, room, challenge, now_s())
+}
+
+pub fn sign_possession_at(identity: &PeerIdentity, room: &str, challenge: &str, now: i64) -> Result<String> {
+    let payload = serde_json::json!({
+        "room": room,
+        "peer": identity.id,
+        "session": identity.session,
+        "key": identity.public_key,
+        "challenge": challenge,
+    });
+    jws::sign(object(payload), Purpose::Possession, MESSAGE_SECONDS, SignKey::Ecdsa(&identity.private_key), now)
+}
+
+/// `verifyPossession(token, expected)` (relay side, for tests and the cross-check): returns
+/// the proven public session key.
+pub fn verify_possession(token: &str, room: &str, peer: &str, session: &str, challenge: &str) -> Result<PublicJwk> {
+    let untrusted = jws::decode_unverified(token).map_err(|_| Error::Possession)?;
+    let key = PublicJwk::from_value(untrusted.get("key").unwrap_or(&Value::Null)).map_err(|_| Error::Possession)?;
+    let verifying = key.verifying_key().map_err(|_| Error::Possession)?;
+    let p = jws::verify(token, VerifyKey::Ecdsa(&verifying), Purpose::Possession, MESSAGE_SECONDS, None, now_s())
+        .map_err(|_| Error::Possession)?;
+    let challenge_ok = matches!(p.get("challenge"), Some(Value::String(c)) if is_token(c) && c == challenge);
+    if !str_eq(p.get("room"), room)
+        || !str_eq(p.get("peer"), peer)
+        || !str_eq(p.get("session"), session)
+        || !challenge_ok
+        || !types::is_public_key(p.get("key").unwrap_or(&Value::Null))
+    {
+        return Err(Error::Possession);
+    }
+    PublicJwk::from_value(&serde_json::json!({ "kty": "EC", "crv": "P-256", "x": key.x(), "y": key.y() }))
+        .map_err(|_| Error::Possession)
 }
 
 /// `signChatDeletion(invite, target)` (host side).

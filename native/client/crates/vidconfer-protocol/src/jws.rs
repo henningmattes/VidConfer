@@ -25,6 +25,7 @@ pub enum Purpose {
     Renew,
     ChatDelete,
     Mute,
+    Possession,
 }
 
 impl Purpose {
@@ -37,6 +38,7 @@ impl Purpose {
             Purpose::Renew => "VC-RENEW",
             Purpose::ChatDelete => "VC-CHAT-DELETE",
             Purpose::Mute => "VC-MUTE",
+            Purpose::Possession => "VC-POSSESSION",
         }
     }
     pub fn alg(self) -> &'static str {

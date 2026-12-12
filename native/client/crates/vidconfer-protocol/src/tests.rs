@@ -427,6 +427,30 @@ fn ice_servers_allow_only_stun_and_turn_with_credentials() {
 }
 
 #[test]
+fn possession_proof_binds_key_connection_and_identity() {
+    let f = fixture();
+    let room = &f.invite.room_id;
+    let challenge = random_secret();
+    let proof = sign_possession(&f.alice, room, &challenge).unwrap();
+    let key = verify_possession(&proof, room, &f.alice.id, &f.alice.session, &challenge).unwrap();
+    assert!(key.same_key(&f.alice.public_key));
+    // Another connection's challenge, another participant, session or room: rejected.
+    assert!(verify_possession(&proof, room, &f.alice.id, &f.alice.session, &random_secret()).is_err());
+    assert!(verify_possession(&proof, room, &f.bob.id, &f.alice.session, &challenge).is_err());
+    assert!(verify_possession(&proof, room, &f.alice.id, &f.bob.session, &challenge).is_err());
+    assert!(verify_possession(&proof, &uuid::Uuid::new_v4().to_string(), &f.alice.id, &f.alice.session, &challenge).is_err());
+    // The key named in the payload must have signed it.
+    let swapped = tamper(&proof, |p| p["key"] = serde_json::to_value(&f.bob.public_key).unwrap());
+    assert!(verify_possession(&swapped, room, &f.alice.id, &f.alice.session, &challenge).is_err());
+    // A renewal proof is no possession proof.
+    let renewal = sign_renewal(&f.alice, room).unwrap();
+    assert!(verify_possession(&renewal, room, &f.alice.id, &f.alice.session, &challenge).is_err());
+    let p = jws::decode_unverified(&proof).unwrap();
+    assert_eq!(p["aud"], "vidconfer-v1:VC-POSSESSION");
+    assert_eq!(p["exp"].as_i64().unwrap() - p["iat"].as_i64().unwrap(), 45);
+}
+
+#[test]
 fn clean_name_matches_typescript() {
     assert_eq!(clean_name("  Anna\u{0007} ", "Teilnehmer"), "Anna");
     assert_eq!(clean_name("\u{0000}\u{001f}", "Teilnehmer"), "Teilnehmer");

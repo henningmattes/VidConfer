@@ -1,0 +1,275 @@
+//! Core of the native VidConfer client for Windows.
+//!
+//! [`Engine`] owns the tokio runtime, libwebrtc's peer connection factory and the local media.
+//! It checks an invitation link, keeps the camera preview, starts a [`session::Session`] for a
+//! call and publishes everything the interface shows in a [`View`]. The egui application and
+//! the headless test client use exactly this API.
+//!
+//! Media encryption: like the browser in P2P mode, media is protected end to end by WebRTC
+//! DTLS-SRTP between the two devices. The DTLS fingerprints travel in signed SDP (VC-SIGNAL)
+//! and are bound to the host-admitted session keys; the relay and a TURN server only see
+//! encrypted packets. The browser's P2P mode uses no SFrame/insertable streams, so neither
+//! does this client.
+
+pub mod camera;
+#[cfg(test)]
+mod compat_tests;
+pub mod link;
+pub mod media;
+pub mod quality;
+pub mod session;
+pub mod synthetic;
+pub mod video;
+pub mod view;
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use libwebrtc::prelude::*;
+use tokio::sync::mpsc;
+
+pub use link::Link;
+pub use media::{LocalMedia, MediaOptions};
+pub use session::{Command, Outcome};
+pub use video::{VideoSlot, YuvFrame};
+pub use view::{ChatEntry, PeerStatus, PeerView, RoomInfo, Route, Stage, View};
+pub use vidconfer_protocol as protocol;
+
+pub type Repaint = Arc<dyn Fn() + Send + Sync>;
+
+/// The view plus the interface's repaint callback.
+pub struct Shared {
+    view: Mutex<View>,
+    pub repaint: Repaint,
+}
+
+impl Shared {
+    pub fn update(&self, f: impl FnOnce(&mut View)) {
+        f(&mut self.view.lock().unwrap());
+        (self.repaint)();
+    }
+    pub fn view(&self) -> MutexGuard<'_, View> {
+        self.view.lock().unwrap()
+    }
+}
+
+pub struct EngineOptions {
+    pub media: MediaOptions,
+    /// Camera processor (the place for a later background replacement).
+    pub processor: media::ProcessorFactory,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        EngineOptions { media: MediaOptions::default(), processor: Arc::new(|| Box::new(media::PassThrough)) }
+    }
+}
+
+struct Call {
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+pub struct Engine {
+    runtime: tokio::runtime::Runtime,
+    factory: PeerConnectionFactory,
+    media: Arc<LocalMedia>,
+    shared: Arc<Shared>,
+    link: Mutex<Option<Link>>,
+    call: Mutex<Option<Call>>,
+    /// Increases with every link check, so a late answer for an old link is ignored.
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl Engine {
+    pub fn new(options: EngineOptions, repaint: Repaint) -> Arc<Engine> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("vidconfer-core")
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let factory = PeerConnectionFactory::default();
+        let media = LocalMedia::new(
+            factory.clone(),
+            options.media,
+            runtime.handle().clone(),
+            repaint.clone(),
+            options.processor,
+        );
+        let shared = Arc::new(Shared { view: Mutex::new(View::default()), repaint });
+        let engine = Arc::new(Engine {
+            runtime,
+            factory,
+            media,
+            shared,
+            link: Mutex::new(None),
+            call: Mutex::new(None),
+            generation: Default::default(),
+        });
+        engine.refresh_devices();
+        engine
+    }
+
+    pub fn media(&self) -> &Arc<LocalMedia> {
+        &self.media
+    }
+
+    pub fn shared(&self) -> &Arc<Shared> {
+        &self.shared
+    }
+
+    pub fn view(&self) -> MutexGuard<'_, View> {
+        self.shared.view()
+    }
+
+    pub fn runtime(&self) -> &tokio::runtime::Handle {
+        self.runtime.handle()
+    }
+
+    /// Enumerates cameras and audio devices in the background.
+    pub fn refresh_devices(self: &Arc<Self>) {
+        let engine = self.clone();
+        self.runtime.spawn_blocking(move || {
+            let devices = engine.media.devices();
+            engine.shared.update(|v| v.devices = devices);
+        });
+    }
+
+    /// Checks an invitation link (`loadRoom`): parses it, asks the relay for the room and
+    /// continues with the preview. Errors stay on the start page.
+    pub fn open_link(self: &Arc<Self>, text: &str) {
+        let generation = self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let link = match link::parse_link(text) {
+            Ok(link) => link,
+            Err(error) => {
+                self.shared.update(|v| {
+                    v.stage = Stage::Start;
+                    v.error = error;
+                });
+                return;
+            }
+        };
+        self.shared.update(|v| {
+            v.stage = Stage::Checking;
+            v.error.clear();
+        });
+        let engine = self.clone();
+        self.runtime.spawn_blocking(move || {
+            let result = link::fetch_room(&link);
+            if engine.generation.load(std::sync::atomic::Ordering::Relaxed) != generation {
+                return;
+            }
+            match result {
+                Ok(room) => {
+                    *engine.link.lock().unwrap() = Some(link);
+                    engine.shared.update(|v| {
+                        v.room = Some(room);
+                        v.stage = Stage::Preview;
+                        v.error.clear();
+                    });
+                }
+                Err(error) => engine.shared.update(|v| {
+                    v.stage = Stage::Start;
+                    v.error = error;
+                }),
+            }
+        });
+    }
+
+    /// Back to the start page (another link).
+    pub fn reset(&self) {
+        self.leave();
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *self.link.lock().unwrap() = None;
+        self.shared.update(|v| {
+            v.stage = Stage::Start;
+            v.room = None;
+            v.error.clear();
+            v.reset_call();
+        });
+    }
+
+    /// `join()`: a fresh identity (key pair, peer and session id) for every join.
+    pub fn join(self: &Arc<Self>, name: &str, password: &str) {
+        self.join_as(vidconfer_protocol::create_identity(name), password);
+    }
+
+    /// Joins with a prepared identity (the headless client fixes the first block of its
+    /// random peer id to choose who makes the first offer).
+    pub fn join_as(self: &Arc<Self>, identity: vidconfer_protocol::PeerIdentity, password: &str) {
+        if self.call.lock().unwrap().is_some() {
+            return;
+        }
+        let Some(link) = self.link.lock().unwrap().clone() else { return };
+        let expires_at = self.view().room.as_ref().map(|r| r.expires_at).unwrap_or(0);
+        let (commands, receiver) = mpsc::unbounded_channel();
+        *self.call.lock().unwrap() = Some(Call { commands });
+        let display = identity.name.clone();
+        self.shared.update(|v| {
+            v.reset_call();
+            v.name = display;
+            v.stage = Stage::Call;
+            v.error.clear();
+            v.call_started = Some(Instant::now());
+        });
+        let session = session::Session::new(
+            session::SessionConfig { link, identity, password: password.to_owned(), expires_at },
+            self.factory.clone(),
+            self.media.clone(),
+            self.shared.clone(),
+            receiver,
+            self.runtime.handle().clone(),
+        );
+        let engine = self.clone();
+        self.runtime.spawn(async move {
+            let outcome = session.run().await;
+            engine.call.lock().unwrap().take();
+            engine.shared.update(|v| match outcome.rejected {
+                Some(error) => {
+                    v.stage = Stage::Preview;
+                    v.error = error;
+                    v.reset_call();
+                }
+                None => {
+                    v.stage = Stage::Left;
+                    v.left_reason = outcome.reason;
+                    v.peers.clear();
+                }
+            });
+        });
+    }
+
+    pub fn command(&self, command: Command) {
+        if let Some(call) = self.call.lock().unwrap().as_ref() {
+            let _ = call.commands.send(command);
+        }
+    }
+
+    pub fn in_call(&self) -> bool {
+        self.call.lock().unwrap().is_some()
+    }
+
+    pub fn leave(&self) {
+        self.command(Command::Leave);
+    }
+
+    pub fn set_microphone(&self, on: bool) {
+        self.media.set_microphone(on, None);
+    }
+
+    pub fn set_camera(&self, on: bool) {
+        self.media.set_camera(on, None);
+    }
+
+    /// Ends a running call (with its `leave` announcement) and stops all devices.
+    pub fn shutdown(&self) {
+        if self.in_call() {
+            self.leave();
+            let deadline = Instant::now() + std::time::Duration::from_millis(1500);
+            while self.in_call() && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        self.media.shutdown();
+    }
+}

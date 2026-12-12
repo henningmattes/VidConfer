@@ -1,0 +1,451 @@
+// Automated interop run: a browser host (Chromium via Playwright, the real web app) and the
+// native client's core (vidconfer-headless, synthetic camera and microphone) in one real
+// VidConfer room on the repository's own Node server.
+//
+//   node native/client/interop/run-interop.mjs [--rounds main,waiting] [--port 4412]
+//        [--headless-bin PATH] [--repo PATH] [--headed]
+//
+// Round "main" (native client makes the first offer, stays ~100 s so that its admission is
+// renewed): video and audio in both directions, chat in both directions, a host deletion of
+// the native client's message, microphone off/on seen by the browser, the host's mute request
+// carried out by the native client, departure.
+// Round "waiting" (browser makes the first offer): waiting room on, the host admits the native
+// client, media and chat flow.
+//
+// Starts the server of `--repo` (default: this repository; build it first or let the script
+// run `npm ci --ignore-scripts && npm run build`) on an unused port in 4410-4419 with its own
+// DATA_DIR and never reuses a server it did not start. Writes logs, reports and screenshots to
+// native/client/interop/artifacts and exits non-zero if any check fails.
+import { spawn, spawnSync } from 'node:child_process';
+import { createWriteStream, existsSync } from 'node:fs';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createConnection } from 'node:net';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { chromium } from '@playwright/test';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const workspace = resolve(here, '..');
+const option = (name, fallback) => {
+  const i = process.argv.indexOf(`--${name}`);
+  return i > 0 ? process.argv[i + 1] : fallback;
+};
+const repo = resolve(option('repo', resolve(workspace, '../..')));
+const artifacts = resolve(here, 'artifacts');
+const dataDir = resolve(here, 'server-data');
+const port = Number(option('port', '4412'));
+const rounds = option('rounds', 'main,waiting').split(',');
+const headed = process.argv.includes('--headed');
+if (!(port >= 4410 && port <= 4419)) throw new Error('Only ports 4410-4419 may be used.');
+const origin = `http://localhost:${port}`;
+const exe = process.platform === 'win32' ? '.exe' : '';
+const targetDir = process.env.CARGO_TARGET_DIR || resolve(workspace, 'target');
+const headlessBin =
+  (option('headless-bin') && resolve(option('headless-bin'))) ||
+  [
+    resolve(targetDir, `release/vidconfer-headless${exe}`),
+    resolve(targetDir, `debug/vidconfer-headless${exe}`),
+  ].find((p) => existsSync(p));
+if (!headlessBin)
+  throw new Error('Build the client first: cargo build --release -p vidconfer-core --bin vidconfer-headless');
+const NATIVE = 'Windows-Test';
+
+const log = (...a) => console.log(`[interop ${new Date().toISOString().slice(11, 23)}]`, ...a);
+const checks = [];
+const check = (name, ok, detail = '') => {
+  checks.push({ name, ok: !!ok, detail: String(detail) });
+  log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ` - ${detail}` : ''}`);
+};
+const soft = async (name, promise, detail = '') => {
+  try {
+    await promise;
+    check(name, true, detail);
+    return true;
+  } catch (error) {
+    check(name, false, `${detail} ${String(error?.message || error).split('\n')[0]}`);
+    return false;
+  }
+};
+
+function portInUse(p) {
+  return new Promise((done) => {
+    const socket = createConnection({ host: '127.0.0.1', port: p });
+    socket.once('connect', () => {
+      socket.destroy();
+      done(true);
+    });
+    socket.once('error', () => done(false));
+  });
+}
+
+async function startServer() {
+  if (await portInUse(port))
+    throw new Error(`Port ${port} is already in use; refusing to reuse a server this script did not start.`);
+  if (!existsSync(resolve(repo, 'dist/server/apps/server/index.js'))) {
+    log(`Building the app in ${repo} (npm ci --ignore-scripts, npm run build) …`);
+    const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+    for (const args of [['ci', '--ignore-scripts'], ['run', 'build']]) {
+      const r = spawnSync(npm, args, { cwd: repo, stdio: 'inherit', shell: process.platform === 'win32' });
+      if (r.status !== 0) throw new Error(`npm ${args.join(' ')} failed`);
+    }
+  }
+  await rm(dataDir, { recursive: true, force: true });
+  await mkdir(dataDir, { recursive: true });
+  const server = spawn(process.execPath, ['dist/server/apps/server/index.js'], {
+    cwd: repo,
+    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', ALLOWED_ORIGIN: origin, DATA_DIR: dataDir, STUN_URLS: '' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  process.once('exit', () => server.exitCode === null && server.kill());
+  let output = '';
+  server.stdout.on('data', (d) => (output += d));
+  server.stderr.on('data', (d) => (output += d));
+  for (let i = 0; i < 100; i++) {
+    if (server.exitCode !== null) throw new Error(`Server exited: ${output}`);
+    try {
+      if ((await fetch(`${origin}/api/health`)).ok) return { server, output: () => output };
+    } catch {
+      /* not up yet */
+    }
+    await sleep(200);
+  }
+  server.kill();
+  throw new Error('Server did not become healthy.');
+}
+
+// Keeps every RTCPeerConnection reachable for stats and replaces the camera with a moving
+// picture of a person (tests/fixtures/astronaut.png, public domain), so the browser's local
+// background replacement keeps a moving person the native side can see change.
+function instrument({ image }) {
+  const pcs = [];
+  window.__pcs = pcs;
+  const Native = window.RTCPeerConnection;
+  window.RTCPeerConnection = class extends Native {
+    constructor(config) {
+      super(config);
+      pcs.push(this);
+    }
+  };
+  const getUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+  navigator.mediaDevices.getUserMedia = async (constraints) => {
+    if (!constraints?.video) return getUserMedia(constraints);
+    const picture = new Image();
+    picture.src = image;
+    await picture.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = 1280;
+    canvas.height = 720;
+    const context = canvas.getContext('2d');
+    const stream = canvas.captureStream(20);
+    const start = performance.now();
+    const timer = setInterval(() => {
+      const t = (performance.now() - start) / 1000;
+      context.fillStyle = '#6d7f8c';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(picture, Math.sin(t * 1.5) * 220, 0, canvas.width, canvas.height);
+    }, 50);
+    stream.getVideoTracks().forEach((track) => track.addEventListener('ended', () => clearInterval(timer)));
+    return stream;
+  };
+}
+
+async function inboundStats(page) {
+  return page.evaluate(async () => {
+    const out = [];
+    for (const pc of window.__pcs) {
+      const report = await pc.getStats();
+      const codecs = new Map();
+      report.forEach((s) => s.type === 'codec' && codecs.set(s.id, s.mimeType));
+      report.forEach((s) => {
+        if (s.type === 'inbound-rtp')
+          out.push({
+            kind: s.kind,
+            codec: codecs.get(s.codecId),
+            framesDecoded: s.framesDecoded,
+            frameWidth: s.frameWidth,
+            frameHeight: s.frameHeight,
+            framesPerSecond: s.framesPerSecond,
+            totalSamplesReceived: s.totalSamplesReceived,
+            audioLevel: s.audioLevel,
+          });
+      });
+    }
+    return out;
+  });
+}
+
+const tileSelector = '.camera-gallery .video-tile:not(.is-self)';
+
+async function createRoom(page, waitingRoom) {
+  await page.goto(`${origin}/`);
+  await page.getByRole('button', { name: 'Konferenz starten', exact: true }).click();
+  if (waitingRoom) await page.locator('#room-waiting').check();
+  await page.getByRole('button', { name: 'Raum erstellen', exact: true }).click();
+  await page.locator('#display-name').waitFor();
+  const invite = await page.getByRole('textbox', { name: 'Einladungslink', exact: true }).inputValue();
+  await page.locator('#display-name').fill('Gastgeber');
+  await page.getByRole('button', { name: 'Kameravorschau einschalten', exact: true }).click();
+  await page.waitForFunction(
+    () => document.querySelector('.camera-notice')?.textContent?.includes('auf diesem Gerät ersetzt'),
+    undefined,
+    { timeout: 60_000 },
+  );
+  await page.getByTestId('join-button').click();
+  await page.locator('.call-toolbar').waitFor();
+  await page.getByRole('button', { name: 'Mikrofon einschalten', exact: true }).click();
+  return invite;
+}
+
+function startNative(round, args, invite) {
+  const reportPath = resolve(artifacts, `native-${round}.json`);
+  const child = spawn(headlessBin, ['--invite-stdin', '--name', NATIVE, '--report', reportPath, ...args], {
+    cwd: workspace,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let out = '';
+  child.stdout.on('data', (d) => (out += d));
+  const logFile = createWriteStream(resolve(artifacts, `native-${round}.log`));
+  child.stderr.on('data', (d) => logFile.write(d));
+  child.stdin.end(invite);
+  const exited = new Promise((done) => {
+    child.once('exit', (code) => done(code));
+    child.once('error', (error) => done(`spawn error: ${error.message}`));
+  });
+  return {
+    child,
+    started: Date.now(),
+    async finish(timeoutMs) {
+      const code = await Promise.race([exited, sleep(timeoutMs).then(() => 'timeout')]);
+      if (code === 'timeout') child.kill();
+      let report = {};
+      try {
+        report = JSON.parse(out);
+      } catch {
+        /* checked by the caller */
+      }
+      return { code, report };
+    },
+  };
+}
+
+async function checkBrowserMedia(page, round, native) {
+  const tile = page.locator(tileSelector).first();
+  await tile.waitFor({ timeout: 60_000 });
+  await page.locator(`${tileSelector}[data-status="connected"]`).first().waitFor({ timeout: 60_000 });
+  check(`${round}: browser shows the native participant as connected`, true, `${Date.now() - native.started} ms after start`);
+  const name = (await tile.locator('.tile-name').textContent())?.trim();
+  check(`${round}: name from the host-signed admission`, name === NATIVE, name);
+  await page.waitForFunction(
+    (selector) => {
+      const v = document.querySelector(`${selector} video`);
+      return v && v.videoWidth > 0 && v.currentTime > 0.5;
+    },
+    tileSelector,
+    { timeout: 30_000 },
+  );
+  const sample = () =>
+    tile.locator('video').evaluate((v) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = v.videoWidth;
+      canvas.height = v.videoHeight;
+      const c = canvas.getContext('2d');
+      c.drawImage(v, 0, 0);
+      const data = c.getImageData(0, 0, canvas.width, canvas.height).data;
+      let hash = 0;
+      for (let i = 0; i < data.length; i += 97) hash = (hash * 31 + data[i]) | 0;
+      return { width: v.videoWidth, height: v.videoHeight, currentTime: v.currentTime, frames: v.getVideoPlaybackQuality().totalVideoFrames, hash };
+    });
+  const first = await sample();
+  await sleep(3000);
+  const second = await sample();
+  check(`${round}: browser renders the native test pattern at 640x360`, first.width === 640 && first.height === 360, `${first.width}x${first.height}`);
+  check(
+    `${round}: native video is progressing in the browser`,
+    second.currentTime > first.currentTime + 2 && second.frames > first.frames + 10 && second.hash !== first.hash,
+    `frames ${first.frames} -> ${second.frames}`,
+  );
+  const stats = await inboundStats(page);
+  const video = stats.find((s) => s.kind === 'video' && s.framesDecoded > 0);
+  const audio = stats.find((s) => s.kind === 'audio');
+  check(`${round}: browser decodes native video (inbound-rtp)`, video?.framesDecoded > 20, video ? `${video.framesDecoded} frames, ${video.codec}` : 'none');
+  check(
+    `${round}: browser receives native audio`,
+    audio?.totalSamplesReceived > 48_000 && audio.audioLevel > 0.01,
+    audio ? `${audio.totalSamplesReceived} samples, level ${audio.audioLevel?.toFixed(3)}, ${audio.codec}` : 'none',
+  );
+  return { tile, stats };
+}
+
+function checkNativeReport(round, report, code, { minFrames = 50 } = {}) {
+  check(`${round}: native client exited successfully`, code === 0, `exit code ${code}`);
+  const remote = (report.remote || []).find((r) => r.name === 'Gastgeber') || {};
+  check(
+    `${round}: native client decoded the host's camera`,
+    remote.videoFrames >= minFrames && remote.videoChanges > 10,
+    `${remote.videoFrames} frames, ${remote.videoChanges} changes, ${remote.width}x${remote.height}`,
+  );
+  check(
+    `${round}: native client received the host's microphone`,
+    remote.audioFrames > 100 && remote.audioEnergy > 0,
+    `${remote.audioFrames} x 10 ms, energy ${remote.audioEnergy}`,
+  );
+  check(`${round}: no protocol errors in the native client`, (report.errors || []).length === 0, (report.errors || []).join(' | '));
+}
+
+async function roundMain(browser) {
+  const round = 'main';
+  log(`=== round ${round}: native client makes the first offer`);
+  const context = await browser.newContext({ permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 860 } });
+  await context.addInitScript(instrument, { image: personImage });
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on('pageerror', (e) => pageErrors.push(e.message));
+  const external = new Set();
+  context.on('request', (r) => {
+    const u = r.url();
+    if (!u.startsWith(origin) && !u.startsWith('blob:') && !u.startsWith('data:')) external.add(new URL(u).origin);
+  });
+  let native;
+  try {
+    const invite = await createRoom(page, false);
+    check(`${round}: guest invitation link created`, /#k=.+&a=.+&p=/.test(invite) && !/[#&]s=/.test(invite));
+    native = startNative(round, [
+      '--role', 'offerer', '--duration', '100', '--timeout', '90',
+      '--script', '2:chat=Hallo aus Windows,15:mic-off,25:mic-on',
+    ], invite);
+    const { tile } = await checkBrowserMedia(page, round, native);
+
+    // Chat: native -> browser, browser -> native, host deletes the native message.
+    await page.getByTestId('chat-toggle').click();
+    const fromNative = page.locator(`#chat-panel .chat-message:has-text("Hallo aus Windows")`);
+    await soft(`${round}: browser shows the native chat message with the admitted name`, fromNative.waitFor({ timeout: 30_000 }).then(async () => {
+      const meta = await fromNative.locator('.chat-meta strong').textContent();
+      if (!meta?.includes(NATIVE)) throw new Error(`sender shown as ${meta}`);
+    }));
+    await page.locator('#chat-input').fill('Hallo aus dem Browser');
+    await page.locator('#chat-input').press('Enter');
+    await page.getByRole('button', { name: `Nachricht von ${NATIVE} löschen`, exact: true }).click();
+    await soft(
+      `${round}: host deletion shown in the browser`,
+      page.locator('#chat-panel .chat-deleted').first().waitFor({ timeout: 10_000 }),
+    );
+    await page.getByRole('button', { name: 'Chat schließen', exact: true }).click();
+
+    // Microphone off and on again from the native side, seen in the participant list.
+    await page.getByRole('button', { name: /Teilnehmer/ }).first().click();
+    const row = page.locator('.participant-row[data-peer-id]').first();
+    await soft(`${round}: browser sees the native microphone switched off`, row.and(page.locator('[data-microphone-on="false"]')).waitFor({ timeout: 40_000 }));
+    await soft(`${round}: browser sees the native microphone on again`, row.and(page.locator('[data-microphone-on="true"]')).waitFor({ timeout: 30_000 }));
+
+    // The host asks the native client to switch its microphone off.
+    await tile.getByTestId('mute-trigger').click();
+    await page.getByTestId('mute-for-all').click();
+    await soft(`${round}: native client carried out the host's mute request`, row.and(page.locator('[data-microphone-on="false"]')).waitFor({ timeout: 15_000 }));
+    await page.screenshot({ path: resolve(artifacts, `host-${round}.png`) });
+
+    const { code, report } = await native.finish(200_000);
+    checkNativeReport(round, report, code);
+    const chat = report.chat || [];
+    const own = chat.find((e) => e.self && e.text === '' && e.deleted);
+    check(`${round}: native chat message sent`, (report.chatSent || []).includes('Hallo aus Windows'));
+    check(
+      `${round}: native client received the host's message with host badge and admitted name`,
+      chat.some((e) => !e.self && e.host && e.name === 'Gastgeber' && e.text === 'Hallo aus dem Browser'),
+      JSON.stringify(chat.map((e) => ({ name: e.name, host: e.host, text: e.text, deleted: e.deleted }))),
+    );
+    check(`${round}: native client applied the host-signed deletion`, !!own);
+    check(
+      `${round}: native client shows the mute notice and keeps the microphone off`,
+      (report.muteNotices || []).some((t) => t.startsWith('Der Gastgeber hat dein Mikrofon stummgeschaltet.')) &&
+        report.sent?.microphoneOn === false,
+      JSON.stringify(report.muteNotices),
+    );
+    check(`${round}: admission renewed during the call`, report.certificates >= 2, `${report.certificates} certificates`);
+    check(`${round}: one relay connection (no reconnect needed)`, report.relayConnections === 1, report.relayConnections);
+    await soft(
+      `${round}: browser removed the native participant after it left`,
+      page.locator(tileSelector).waitFor({ state: 'detached', timeout: 15_000 }),
+    );
+    check(`${round}: no page errors`, pageErrors.length === 0, pageErrors.join(' | '));
+    check(`${round}: no external requests`, external.size === 0, [...external].join(', '));
+    return report;
+  } finally {
+    if (native?.child.exitCode === null) native.child.kill();
+    await context.close();
+  }
+}
+
+async function roundWaiting(browser) {
+  const round = 'waiting';
+  log(`=== round ${round}: waiting room, browser makes the first offer`);
+  const context = await browser.newContext({ permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 860 } });
+  await context.addInitScript(instrument, { image: personImage });
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on('pageerror', (e) => pageErrors.push(e.message));
+  let native;
+  try {
+    const invite = await createRoom(page, true);
+    await page.getByRole('button', { name: /Teilnehmer/ }).first().click();
+    native = startNative(round, ['--role', 'answerer', '--duration', '15', '--timeout', '90', '--script', '1:chat=Aus dem Warteraum zurück'], invite);
+    const waiting = page.getByTestId('waiting-guest');
+    await soft(`${round}: host sees the native client in the waiting room`, waiting.filter({ hasText: NATIVE }).waitFor({ timeout: 30_000 }));
+    // Stay a few admission retries in the waiting room before admitting.
+    await sleep(6000);
+    check(`${round}: no media connection while waiting`, (await page.locator(tileSelector).count()) === 0);
+    await page.getByRole('button', { name: `${NATIVE} zulassen`, exact: true }).click();
+    await checkBrowserMedia(page, round, native);
+    await page.getByTestId('chat-toggle').click();
+    await soft(
+      `${round}: chat after admission`,
+      page.locator(`#chat-panel .chat-message:has-text("Aus dem Warteraum zurück")`).waitFor({ timeout: 30_000 }),
+    );
+    const { code, report } = await native.finish(120_000);
+    checkNativeReport(round, report, code, { minFrames: 30 });
+    check(`${round}: native client reported the waiting room`, report.waitingRoomSeen === true, (report.statuses || []).join(' | '));
+    check(`${round}: no page errors`, pageErrors.length === 0, pageErrors.join(' | '));
+    return report;
+  } finally {
+    if (native?.child.exitCode === null) native.child.kill();
+    await context.close();
+  }
+}
+
+await rm(artifacts, { recursive: true, force: true });
+await mkdir(artifacts, { recursive: true });
+const personImage = `data:image/png;base64,${(await readFile(resolve(repo, 'tests/fixtures/astronaut.png'))).toString('base64')}`;
+const { server, output } = await startServer();
+log(`server of ${repo} on ${origin} (pid ${server.pid}), native client: ${headlessBin}`);
+let browser;
+const reports = {};
+try {
+  browser = await chromium.launch({
+    headless: !headed,
+    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required'],
+  });
+  for (const round of rounds) {
+    if (round === 'main') reports.main = await roundMain(browser);
+    else if (round === 'waiting') reports.waiting = await roundWaiting(browser);
+    else throw new Error(`unknown round ${round}`);
+  }
+} catch (error) {
+  check('interop run completed', false, String(error?.stack || error));
+} finally {
+  await browser?.close();
+  server.kill();
+  await writeFile(resolve(artifacts, 'server.log'), output());
+}
+const ok = checks.every((c) => c.ok);
+const summary = {
+  ok,
+  passed: checks.filter((c) => c.ok).length,
+  failed: checks.filter((c) => !c.ok).length,
+  checks,
+  native: Object.fromEntries(
+    Object.entries(reports).map(([k, r]) => [k, { timeline: r?.timeline, remote: r?.remote, sent: r?.sent, certificates: r?.certificates }]),
+  ),
+};
+await writeFile(resolve(artifacts, 'summary.json'), JSON.stringify(summary, null, 2));
+log(`${summary.passed} passed, ${summary.failed} failed; details in ${resolve(artifacts, 'summary.json')}`);
+process.exit(ok ? 0 : 1);
