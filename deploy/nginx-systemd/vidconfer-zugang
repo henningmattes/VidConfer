@@ -29,9 +29,10 @@ case "${1:-}" in
     [ $# -ge 1 ] || usage
     for name in "$@"; do
       valid_name "$name"
-      read -rsp "Neues Passwort für $name: " first
+      echo "VidConfer-Anmeldung „$name“ (nur zum Anlegen von Räumen; das Linux-Passwort bleibt unverändert)."
+      read -rsp "Neues VidConfer-Passwort für $name: " first
       echo
-      read -rsp "Passwort wiederholen: " second
+      read -rsp "VidConfer-Passwort wiederholen: " second
       echo
       if [ "$first" != "$second" ] || [ ${#first} -lt 10 ]; then
         echo "Die Passwörter stimmen nicht überein oder sind kürzer als 10 Zeichen."
@@ -42,7 +43,8 @@ case "${1:-}" in
       tmp=$(write_without "$name")
       echo "${name}:${hash}" >>"$tmp"
       install_file "$tmp"
-      echo "Zugang für $name gesetzt."
+      origin=$(sed -n 's/^ALLOWED_ORIGIN=//p' /etc/vidconfer/vidconfer.env 2>/dev/null | head -n 1)
+      echo "VidConfer-Zugang für $name gesetzt. Anmelden unter ${origin:-https://<Domain>}/anmelden."
     done
     ;;
   liste)
