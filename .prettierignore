@@ -1,0 +1,14 @@
+node_modules
+dist
+apps/web/dist
+apps/web/public/models
+apps/web/public/runtime
+apps/web/public/legal
+assets/models
+licenses
+THIRD_PARTY_NOTICES.txt
+LICENSE
+package-lock.json
+artifacts
+test-results
+playwright-report

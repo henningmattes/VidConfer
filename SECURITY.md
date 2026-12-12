@@ -1,0 +1,48 @@
+# Sicherheit von VidConfer
+
+## Schutz und Vertrauensgrenzen
+
+VidConfer überträgt Audio, bearbeitetes Video und Bildschirmfreigaben direkt zwischen Teilnehmergeräten mit WebRTC-DTLS-SRTP. Die Implementierung verwendet keine SFU und keinen TURN-Medienrelay. Das Einladungspasswort dient als zusätzliche Zugangskontrolle beim eigenen Vermittlungsdienst und ersetzt keine kryptografische Teilnehmerauthentifizierung.
+
+Der Teilnehmerlink enthält im Fragment eine zufällige 256-Bit-Einladungsberechtigung, ein getrenntes Zugangstoken des Vermittlungsdienstes und den öffentlichen Gastgeber-Schlüssel. Der Gastgeberlink enthält zusätzlich die private Gastgeberberechtigung. Das Fragment wird bei einem gewöhnlichen HTTP-Aufruf nicht an den Webserver gesendet. Beim Kopieren einer Teilnehmer-Einladung werden Gastgeberrechte ausdrücklich nicht übernommen.
+
+Die Anwendung erzeugt pro Beitritt einen eigenen ECDSA-P-256-Schlüssel und eine zufällige Sitzungskennung. Der Gastgeber prüft einen kurzlebigen HS256-Einladungsnachweis und stellt anschließend ein ES256-signiertes Teilnehmerzertifikat für Raum, Teilnehmer, Sitzung, Anzeigename, Rolle, öffentlichen Schlüssel, Raumzustand und Raumablaufzeit aus. Das Zertifikat gilt höchstens fünf Minuten und wird bei verfügbarem Gastgeber erneuert. Anzeigenamen bestätigen keine reale Identität.
+
+Vor dem Erstellen einer Peer-Verbindung weist die Gegenstelle ihren privaten Sitzungsschlüssel durch eine ES256-signierte Nachricht nach. SDP einschließlich sämtlicher DTLS-Fingerprints und ICE-Nachrichten werden signiert und an Raum, beide Teilnehmer, beide Sitzungen, Zweck, Ablaufzeit und Sequenz gebunden. Versand, Verifikation und SDP-Verarbeitung werden geordnet. Der Browser bindet anschließend DTLS-SRTP an den authentifizierten Fingerprint. Nur bearbeitete Kameratracks mit internem Herkunftsnachweis werden an einen Sender übergeben.
+
+Die Implementierung verwendet JOSE/JWS/JWT und Web Crypto; sie erfindet keine eigenen Verschlüsselungsprimitive. **Diese anwendungsspezifische Kombination ist nicht unabhängig auditiert.** Automatisierte Tests ersetzen keine unabhängige Protokoll- und Implementierungsprüfung.
+
+## Erneuerung, Sperren und Entfernen
+
+Eine bestehende Medienverbindung kann bei Ausfall von Vermittlung oder Gastgeber weiterlaufen. Neue Verbindungen benötigen eine gültige Teilnahmeberechtigung. Abgelaufene Zertifikate dürfen nur zusammen mit einem frischen privaten Schlüsselbesitznachweis zur erneuten Genehmigung durch den verfügbaren Gastgeber verwendet werden; sie autorisieren selbst keine neue Peer-Verbindung.
+
+Beim Entfernen werden Teilnehmerkennung und Zertifikatsidentität über ihre feste Bindung an diese Kennung gesperrt, Zugangstoken und Einladungsgeheimnis erneuert und bestehende Verbindungen zu diesem Teilnehmer geschlossen. Gastgeberaktionen werden signiert und über Vermittlung sowie bereits authentifizierte verschlüsselte WebRTC-Datenkanäle verbreitet. Das neue Einladungsgeheimnis wird ausschließlich an verbleibende Teilnehmer über die verschlüsselten Datenkanäle gegeben. Der Vermittlungsdienst sieht dieses Geheimnis nicht.
+
+Alte Gastgeberlinks werden nach einer solchen Rotation bei HTTP- und WebSocket-Zugang abgewiesen. Aktuelle Gastgeberlinks stellen den vollständigen aktuellen Raumzustand wieder her. Widerrufe werden nicht durch einen gleich alten widersprüchlichen Zustand zurückgenommen; ausgehende Verwaltungsaktionen sind serialisiert.
+
+Ein böswilliger Vermittler kann Zustandsnachrichten unterdrücken, Teilnehmer isolieren und Verbindungen verhindern. Eine sofortige, weltweit konsistente Entfernung während einer Netzpartition wird nicht zugesagt. Kurzlebige Zertifikate und direkte Verbreitung von Gastgeberaktionen begrenzen diesen Fall, sind aber kein Konsensprotokoll. Neue Beitritte und Genehmigungen benötigen den verfügbaren Gastgeber.
+
+## Hintergrund- und Geräteschutz
+
+Die Kamerakette ist Kamera → lokales ONNX-Modell → Maske und Hintergrund → fertige Canvas-Videoquelle → WebRTC. Die ursprüngliche Kameraquelle wird weder an WebRTC noch an die sichtbare Vorschau gehängt. Bis zur Bereitschaft und bei Fehlern wird ein Platzhalter angezeigt beziehungsweise die Kamera ausgeschaltet. Ein Modellfehler führt nie zu einer Rückkehr zur unbearbeiteten Kamera.
+
+Auch bei verzögerten Kamera-/Mikrofon-/Fensterberechtigungen, Gerätewechsel und Verlassen müssen veraltete asynchrone Ergebnisse geschlossen und ihre Tracks gestoppt werden. Automatische Freistellung kann Konturfehler enthalten und ist keine mathematische Garantie, dass jeder Hintergrundpixel erkannt wird.
+
+## Server, Daten und Netzwerk
+
+- Der Server speichert nur Raumdaten, Ablaufzeit, öffentliche Gastgeber-Schlüssel, Zustand, gehashte Zugangstoken und gesalzene scrypt-Passworthashes.
+- Private Signaturschlüssel und das Einladungsgeheimnis verbleiben auf Endgeräten. Die Berechtigungen im Link sind selbst Geheimnisse und müssen entsprechend behandelt werden.
+- Keine Medienaufzeichnung, Cloud-Inferenz, Telemetrie, Fehlerberichterstattung, externen CDNs, Schrift- oder Modellabrufe im Teilnehmerbetrieb.
+- Origin-Prüfung für zustandsändernde HTTP-Anfragen und WebSockets, begrenzte Payloads, Backpressure, Authentifizierungsfristen, Teilnehmer-/Raumgrenzen und begrenzte Anmeldeversuche.
+- Keine Zugangslinks, Passwörter, Schlüssel, SDP-Inhalte oder ICE-Adressen in Anwendungslogs. Diagnosewerte im Browser bleiben lokal.
+- Eigener STUN ausschließlich für Verbindungshilfe. Direkte Verbindungen können anderen Teilnehmern die öffentliche IP-Adresse zeigen. STUN und Vermittlung sehen notwendige Netzwerkmetadaten.
+
+Ein kompromittierter Server, der veränderten Browsercode ausliefert, kann dessen Geheimnisse auslesen. Browser-E2EE schützt nicht automatisch gegen manipulierte Clientsoftware oder ein kompromittiertes Endgerät. Kontrollierte Releases, fixierte Abhängigkeiten, Hashnachweise und ein gesicherter Auslieferungsweg bleiben erforderlich. Betriebssystem- oder Browserfunktionen außerhalb der Anwendung liegen außerhalb ihrer Telemetriekontrolle.
+
+## Prüfung und Meldungen
+
+Tests umfassen manipulierte Fingerprints/ICE, falsche Schlüssel/Räume/Sitzungen/Zwecke, Ablaufzeiten, Teilnehmergrenzen, Passwortfehler, geschützte Kameraquellen, Modellausfälle, Fensterfreigaben und Wiederverbindung. Weitere Regressionen und der genaue Stand stehen in `docs/VERIFICATION.md`.
+
+Vor einer öffentlichen Produktivfreigabe sind eine unabhängige Prüfung dieser Vertrauensgrenzen und echte Geräte-/Netztests erforderlich. Das Projekt hat derzeit noch keine eingerichtete öffentliche Meldestelle. Nach Einrichtung des GitHub-Repositories sollte eine private Vulnerability-Reporting-Adresse ergänzt werden; keine Einladungslinks, Passwörter oder Schlüssel in öffentliche Issues schreiben.
+
+Standards: [JWS](https://www.rfc-editor.org/rfc/rfc7515), [JWT Best Practices](https://www.rfc-editor.org/rfc/rfc8725), [WebRTC-Sicherheitsarchitektur](https://www.rfc-editor.org/rfc/rfc8827).

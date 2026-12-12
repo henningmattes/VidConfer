@@ -1,0 +1,44 @@
+[
+  {
+    "file": "assets/models/selfie-segmentation.onnx",
+    "bytes": 462352,
+    "sha256": "3241ac4ad8aa35bdaf33946776db29f7c283a413aa0b0dacb9483594b4531aad",
+    "source": "https://huggingface.co/onnx-community/mediapipe_selfie_segmentation/resolve/be49485c8e027524be38591817fc5cd31bd9d00e/onnx/model.onnx"
+  },
+  {
+    "file": "licenses/models/upstream-preprocessor_config.json",
+    "bytes": 253,
+    "sha256": "2a2d5274a058cf201d12e917d7a5e21ac6c53e541e0c79856749c7ea2fe5b887",
+    "source": "https://huggingface.co/onnx-community/mediapipe_selfie_segmentation/resolve/be49485c8e027524be38591817fc5cd31bd9d00e/preprocessor_config.json"
+  },
+  {
+    "file": "licenses/models/upstream-config.json",
+    "bytes": 34,
+    "sha256": "5afaf993d2ee78cc7c052132dc087379b0318f5e8dea0c1339855822d79cf37b",
+    "source": "https://huggingface.co/onnx-community/mediapipe_selfie_segmentation/resolve/be49485c8e027524be38591817fc5cd31bd9d00e/config.json"
+  },
+  {
+    "file": "licenses/models/upstream-model-card.md",
+    "bytes": 1801,
+    "sha256": "ab1e7637b49b6d251a2fa5c05da1cdd4dd33845c70270d9d6f98c785b257bcaa",
+    "source": "https://huggingface.co/onnx-community/mediapipe_selfie_segmentation/resolve/be49485c8e027524be38591817fc5cd31bd9d00e/README.md"
+  },
+  {
+    "file": "licenses/models/Google-Selfie-Segmentation-Model-Card.pdf",
+    "bytes": 2286837,
+    "sha256": "ef2e8d350891ba71699ac1e079658e697fc8d48c0f9253922990e907ecdade60",
+    "source": "https://storage.googleapis.com/mediapipe-assets/Model%20Card%20MediaPipe%20Selfie%20Segmentation.pdf"
+  },
+  {
+    "file": "licenses/models/Apache-2.0.txt",
+    "bytes": 11358,
+    "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "source": "https://www.apache.org/licenses/LICENSE-2.0.txt"
+  },
+  {
+    "file": "licenses/models/MediaPipe-LICENSE.txt",
+    "bytes": 12331,
+    "sha256": "8707eef0533987efc5b155d64761eeb6e20793f50b9bd1a68dad1cf4719d0ed8",
+    "source": "https://raw.githubusercontent.com/google-ai-edge/mediapipe/4d7a6f5c053d1541f0cb501865e99a3b1761193c/LICENSE"
+  }
+]

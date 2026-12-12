@@ -1,0 +1,59 @@
+name: vidconfer
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    init: true
+    environment:
+      ALLOWED_ORIGIN: https://${VC_DOMAIN:?VC_DOMAIN muss in production.env gesetzt sein}
+      STUN_URLS: stun:${VC_DOMAIN}:3478
+      TRUST_PROXY: 'true'
+      MAX_ROOMS: '100'
+    volumes:
+      - room-data:/app/data
+    expose:
+      - '4310'
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+  https:
+    image: caddy:2.11.9-alpine@sha256:0bbb055bda6793c999bde78b1b5ce3e89f829fb031af2cf50056ea1246559fee
+    restart: unless-stopped
+    environment:
+      VC_DOMAIN: ${VC_DOMAIN}
+    ports:
+      - '80:80'
+      - '443:443'
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+      - caddy-config:/config
+    depends_on:
+      - app
+    security_opt:
+      - no-new-privileges:true
+  stun:
+    image: coturn/coturn:4.18.0-r0@sha256:bbefd3e1fdfdc0d58770fe01b581fd8b00d9f3a5580d00acb77cf719a6bc78e3
+    restart: unless-stopped
+    command: ['-c', '/etc/coturn/turnserver.conf']
+    ports:
+      - '3478:3478/udp'
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+volumes:
+  room-data:
+  certificates:
+  caddy-config:

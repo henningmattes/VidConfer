@@ -1,0 +1,13 @@
+{
+  "file": "astronaut.png",
+  "sha256": "88431cd9653ccd539741b555fb0a46b61558b301d4110412b5bc28b5e3ea6cb5",
+  "bytes": 791555,
+  "subject": "Eileen Collins, NASA astronaut",
+  "creator": "NASA",
+  "copyrightStatus": "public domain",
+  "licenseEvidence": "https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.astronaut",
+  "source": "https://raw.githubusercontent.com/scikit-image/scikit-image/v0.25.2/skimage/data/astronaut.png",
+  "upstreamTag": "v0.25.2",
+  "changes": "none",
+  "use": "local test fixture only; never fetched by the application at runtime"
+}

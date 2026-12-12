@@ -1,0 +1,47 @@
+{
+  "name": "vidconfer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "prepare:assets": "node scripts/prepare-assets.mjs",
+    "predev": "npm run prepare:assets",
+    "typecheck": "vue-tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.server.json",
+    "build:web": "node scripts/build-web.mjs",
+    "build:server": "tsc -p tsconfig.server.json",
+    "build": "npm run prepare:assets && npm run typecheck && npm run build:web && npm run build:server",
+    "start": "node dist/server/apps/server/index.js",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "test:e2e": "playwright test",
+    "test:load": "node --import tsx scripts/load-test.mjs",
+    "check": "npm run build && npm test && npm run test:e2e",
+    "licenses": "node scripts/licenses.mjs",
+    "package:release": "node scripts/package-release.mjs"
+  },
+  "dependencies": {
+    "@fastify/rate-limit": "11.2.2",
+    "@fastify/static": "10.1.10",
+    "@fastify/websocket": "11.3.7",
+    "fastify": "5.12.8",
+    "jose": "6.2.17",
+    "onnxruntime-web": "1.31.1",
+    "vue": "3.5.45",
+    "ws": "8.22.2"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.0",
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.0",
+    "@vitejs/plugin-vue": "6.0.10",
+    "prettier": "3.6.2",
+    "tsx": "^4.20.0",
+    "typescript": "~5.9.3",
+    "vite": "8.3.8",
+    "vue-tsc": "^3.1.0"
+  }
+}

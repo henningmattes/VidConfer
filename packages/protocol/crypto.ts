@@ -1,0 +1,362 @@
+import {
+  SignJWT,
+  jwtVerify,
+  decodeJwt,
+  generateKeyPair,
+  exportJWK,
+  importJWK,
+  base64url,
+  type JWK,
+  type JWTPayload,
+} from 'jose';
+import {
+  CERTIFICATE_SECONDS,
+  MESSAGE_SECONDS,
+  TOKEN,
+  UUID,
+  cleanName,
+  isPublicKey,
+  isRoomState,
+  type Admission,
+  type AdminCommand,
+  type Invite,
+  type PeerIdentity,
+  type RoomState,
+  type Signal,
+} from './index.ts';
+
+const now = () => Math.floor(Date.now() / 1000);
+const AUD = 'vidconfer-v1';
+export function randomSecret(): string {
+  return base64url.encode(crypto.getRandomValues(new Uint8Array(32)));
+}
+export async function secretHash(value: string): Promise<string> {
+  return base64url.encode(
+    new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))),
+  );
+}
+export async function createHostKeys(): Promise<{ publicKey: JWK; privateKey: JWK }> {
+  const keys = await generateKeyPair('ES256', { extractable: true });
+  return {
+    publicKey: await exportJWK(keys.publicKey),
+    privateKey: await exportJWK(keys.privateKey),
+  };
+}
+export async function createIdentity(name: string): Promise<PeerIdentity> {
+  const keys = await generateKeyPair('ES256', { extractable: true });
+  return {
+    id: crypto.randomUUID(),
+    session: crypto.randomUUID(),
+    name: cleanName(name),
+    publicKey: await exportJWK(keys.publicKey),
+    privateKey: keys.privateKey,
+  };
+}
+function jwt(payload: JWTPayload, typ: string, seconds: number) {
+  return new SignJWT(payload)
+    .setProtectedHeader({ alg: typ === 'VC-INVITE' ? 'HS256' : 'ES256', typ })
+    .setIssuer(AUD)
+    .setAudience(`${AUD}:${typ}`)
+    .setIssuedAt()
+    .setNotBefore(now() - 2)
+    .setExpirationTime(now() + seconds)
+    .setJti(crypto.randomUUID());
+}
+async function verify(
+  token: string,
+  key: CryptoKey | Uint8Array,
+  typ: string,
+  age: number,
+  historicalAt?: Date,
+): Promise<JWTPayload> {
+  if (typeof token !== 'string' || token.length > 100_000) throw new Error('Ungültige Signatur.');
+  const { payload, protectedHeader } = await jwtVerify(token, key, {
+    algorithms: [typ === 'VC-INVITE' ? 'HS256' : 'ES256'],
+    typ,
+    issuer: AUD,
+    audience: `${AUD}:${typ}`,
+    requiredClaims: ['iat', 'exp', 'nbf', 'jti'],
+    maxTokenAge: age,
+    clockTolerance: 3,
+    ...(historicalAt ? { currentDate: historicalAt } : {}),
+  });
+  if (
+    protectedHeader.jku ||
+    protectedHeader.x5u ||
+    protectedHeader.jwk ||
+    protectedHeader.crit ||
+    typeof payload.jti !== 'string' ||
+    !UUID.test(payload.jti) ||
+    typeof payload.exp !== 'number' ||
+    typeof payload.iat !== 'number' ||
+    payload.iat > now() + 3 ||
+    payload.exp - payload.iat > age + 3
+  )
+    throw new Error('Ungültiger Nachrichtentyp.');
+  return payload;
+}
+export async function invitationProof(invite: Invite, identity: PeerIdentity): Promise<string> {
+  return jwt(
+    {
+      room: invite.roomId,
+      peer: identity.id,
+      session: identity.session,
+      name: identity.name,
+      key: identity.publicKey,
+    },
+    'VC-INVITE',
+    MESSAGE_SECONDS,
+  ).sign(base64url.decode(invite.secret));
+}
+export async function verifyInvitationProof(
+  proof: string,
+  invite: Invite,
+): Promise<Pick<Admission, 'peer' | 'session' | 'name' | 'key'>> {
+  const p = await verify(proof, base64url.decode(invite.secret), 'VC-INVITE', MESSAGE_SECONDS);
+  if (
+    p.room !== invite.roomId ||
+    !UUID.test(String(p.peer)) ||
+    !UUID.test(String(p.session)) ||
+    !isPublicKey(p.key) ||
+    typeof p.name !== 'string' ||
+    p.name !== cleanName(p.name)
+  )
+    throw new Error('Einladung ungültig.');
+  return p as unknown as Pick<Admission, 'peer' | 'session' | 'name' | 'key'>;
+}
+export async function issueAdmission(
+  invite: Invite,
+  peer: Pick<Admission, 'peer' | 'session' | 'name' | 'key'>,
+  role: Admission['role'],
+  state: RoomState,
+  roomExpiry: number,
+): Promise<string> {
+  if (!invite.hostPrivate) throw new Error('Gastgeberberechtigung fehlt.');
+  return jwt(
+    { room: invite.roomId, ...peer, role, state, roomExpiresAt: roomExpiry },
+    'VC-ADMISSION',
+    Math.min(CERTIFICATE_SECONDS, Math.max(1, Math.floor(roomExpiry / 1000) - now())),
+  ).sign(await importJWK(invite.hostPrivate, 'ES256'));
+}
+async function admissionClaims(
+  certificate: string,
+  hostPublic: JWK,
+  room: string,
+  historicalAt?: Date,
+): Promise<Admission> {
+  if (!isPublicKey(hostPublic)) throw new Error('Ungültiger Gastgeber-Schlüssel.');
+  const p = await verify(
+    certificate,
+    (await importJWK(hostPublic, 'ES256')) as CryptoKey,
+    'VC-ADMISSION',
+    CERTIFICATE_SECONDS,
+    historicalAt,
+  );
+  if (
+    p.room !== room ||
+    !UUID.test(String(p.peer)) ||
+    !UUID.test(String(p.session)) ||
+    !isPublicKey(p.key) ||
+    typeof p.name !== 'string' ||
+    p.name !== cleanName(p.name) ||
+    !['host', 'guest'].includes(String(p.role)) ||
+    !isRoomState(p.state) ||
+    !Number.isSafeInteger(p.roomExpiresAt) ||
+    Number(p.roomExpiresAt) <= Date.now() - 3000 ||
+    Number(p.exp) * 1000 > Number(p.roomExpiresAt) + 3000
+  )
+    throw new Error('Teilnehmer nicht authentifiziert.');
+  return p as unknown as Admission;
+}
+export async function verifyAdmission(
+  certificate: string,
+  hostPublic: JWK,
+  room: string,
+): Promise<Admission> {
+  return admissionClaims(certificate, hostPublic, room);
+}
+// Historical certificates authorize ONLY a fresh host-side renewal together with
+// a fresh VC-RENEW possession proof and current revocation state. They never
+// authorize a new media connection. All signature/purpose/room checks remain on.
+export async function verifyRenewableAdmission(
+  certificate: string,
+  hostPublic: JWK,
+  room: string,
+): Promise<Admission> {
+  const untrusted = decodeJwt(certificate);
+  if (
+    !Number.isSafeInteger(untrusted.iat) ||
+    Number(untrusted.iat) > now() + 3 ||
+    Number(untrusted.iat) < now() - 86_400
+  )
+    throw new Error('Teilnahmeberechtigung nicht erneuerbar.');
+  return admissionClaims(
+    certificate,
+    hostPublic,
+    room,
+    new Date(Number(untrusted.iat) * 1000 + 1000),
+  );
+}
+export async function signSignal(identity: PeerIdentity, signal: Signal): Promise<string> {
+  return jwt(signal as unknown as JWTPayload, 'VC-SIGNAL', MESSAGE_SECONDS).sign(
+    identity.privateKey,
+  );
+}
+export async function verifySignal(
+  token: string,
+  admission: Admission,
+  recipient: PeerIdentity,
+  room: string,
+): Promise<Signal & { jti: string }> {
+  const p = await verify(
+    token,
+    (await importJWK(admission.key, 'ES256')) as CryptoKey,
+    'VC-SIGNAL',
+    MESSAGE_SECONDS,
+  );
+  if (
+    p.room !== room ||
+    p.from !== admission.peer ||
+    p.to !== recipient.id ||
+    p.fromSession !== admission.session ||
+    p.toSession !== recipient.session ||
+    !Number.isSafeInteger(p.sequence) ||
+    Number(p.sequence) < 1 ||
+    [p.description, p.candidate, p.hello === true].filter(Boolean).length !== 1
+  )
+    throw new Error('Signalisierung nicht authentifiziert.');
+  if (p.description) {
+    const d = p.description as RTCSessionDescriptionInit;
+    if (
+      !['offer', 'answer'].includes(d.type) ||
+      typeof d.sdp !== 'string' ||
+      d.sdp.length > 80_000 ||
+      !/^a=fingerprint:sha-256 [0-9A-F:]+\r?$/m.test(d.sdp)
+    )
+      throw new Error('DTLS-Fingerprint fehlt.');
+    if (
+      !Array.isArray(p.streams) ||
+      p.streams.length > 6 ||
+      !p.streams.every(
+        (s) =>
+          s &&
+          typeof s.id === 'string' &&
+          s.id.length < 200 &&
+          ['audio', 'camera', 'screen'].includes(s.kind) &&
+          typeof s.label === 'string' &&
+          typeof s.muted === 'boolean',
+      )
+    )
+      throw new Error('Ungültige Medienbeschreibung.');
+  }
+  if (
+    p.candidate &&
+    (typeof (p.candidate as RTCIceCandidateInit).candidate !== 'string' ||
+      String((p.candidate as RTCIceCandidateInit).candidate).length > 4096)
+  )
+    throw new Error('Ungültiger ICE-Kandidat.');
+  return p as unknown as Signal & { jti: string };
+}
+export async function signAdmin(invite: Invite, command: AdminCommand): Promise<string> {
+  if (!invite.hostPrivate) throw new Error('Gastgeberberechtigung fehlt.');
+  return jwt(command as unknown as JWTPayload, 'VC-ADMIN', MESSAGE_SECONDS).sign(
+    await importJWK(invite.hostPrivate, 'ES256'),
+  );
+}
+export async function verifyAdmin(
+  token: string,
+  hostPublic: JWK,
+  room: string,
+): Promise<AdminCommand> {
+  const p = await verify(
+    token,
+    (await importJWK(hostPublic, 'ES256')) as CryptoKey,
+    'VC-ADMIN',
+    MESSAGE_SECONDS,
+  );
+  if (
+    p.room !== room ||
+    !isRoomState(p) ||
+    !['state', 'lock', 'unlock', 'remove', 'end'].includes(String(p.action)) ||
+    (p.action === 'remove' &&
+      (!UUID.test(String(p.target)) ||
+        !TOKEN.test(String(p.accessToken)) ||
+        !TOKEN.test(String(p.secretHash))))
+  )
+    throw new Error('Gastgebernachricht nicht authentifiziert.');
+  return p as unknown as AdminCommand;
+}
+export async function signRenewal(identity: PeerIdentity, room: string): Promise<string> {
+  return jwt(
+    { room, peer: identity.id, session: identity.session },
+    'VC-RENEW',
+    MESSAGE_SECONDS,
+  ).sign(identity.privateKey);
+}
+export async function verifyRenewal(token: string, admission: Admission): Promise<void> {
+  const p = await verify(
+    token,
+    (await importJWK(admission.key, 'ES256')) as CryptoKey,
+    'VC-RENEW',
+    MESSAGE_SECONDS,
+  );
+  if (p.room !== admission.room || p.peer !== admission.peer || p.session !== admission.session)
+    throw new Error('Erneuerung nicht authentifiziert.');
+}
+export function inviteUrl(invite: Invite, origin: string, host = false): string {
+  const url = new URL(`/room/${invite.roomId}`, origin);
+  const params = new URLSearchParams({
+    k: invite.secret,
+    a: invite.accessToken,
+    p: base64url.encode(JSON.stringify(invite.hostPublic)),
+  });
+  if (host && invite.hostPrivate && invite.hostToken) {
+    params.set('h', invite.hostToken);
+    params.set('s', base64url.encode(JSON.stringify(invite.hostPrivate)));
+  }
+  url.hash = params.toString();
+  return url.href;
+}
+export function parseInvite(value: string): Invite {
+  const url = new URL(value);
+  const roomId = url.pathname.match(/^\/room\/([0-9a-f-]+)\/?$/i)?.[1];
+  const p = new URLSearchParams(url.hash.slice(1));
+  if (
+    !roomId ||
+    !UUID.test(roomId) ||
+    !TOKEN.test(p.get('k') || '') ||
+    !TOKEN.test(p.get('a') || '')
+  )
+    throw new Error('Dieser Einladungslink ist unvollständig oder ungültig.');
+  let hostPublic: JWK;
+  let hostPrivate: JWK | undefined;
+  try {
+    hostPublic = JSON.parse(
+      base64url.decode(p.get('p') || '').reduce((s, b) => s + String.fromCharCode(b), ''),
+    );
+    if (p.has('s'))
+      hostPrivate = JSON.parse(new TextDecoder().decode(base64url.decode(p.get('s')!)));
+  } catch {
+    throw new Error('Der Schlüssel im Einladungslink ist ungültig.');
+  }
+  if (
+    !isPublicKey(hostPublic) ||
+    (hostPrivate &&
+      (hostPrivate.kty !== 'EC' ||
+        hostPrivate.crv !== 'P-256' ||
+        !TOKEN.test(hostPrivate.d || '') ||
+        hostPrivate.x !== hostPublic.x ||
+        hostPrivate.y !== hostPublic.y)) ||
+    (p.has('h') && !TOKEN.test(p.get('h')!)) ||
+    !!hostPrivate !== p.has('h')
+  )
+    throw new Error('Gastgeber-Schlüssel ungültig.');
+  return {
+    roomId,
+    secret: p.get('k')!,
+    accessToken: p.get('a')!,
+    hostPublic,
+    hostToken: p.get('h') || undefined,
+    hostPrivate,
+  };
+}

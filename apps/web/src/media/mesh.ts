@@ -1,0 +1,533 @@
+import { verifyAdmission, signSignal, verifySignal } from '../../../../packages/protocol/crypto.ts';
+import {
+  cleanName,
+  type Admission,
+  type Invite,
+  type PeerIdentity,
+  type StreamInfo,
+} from '../../../../packages/protocol/index.ts';
+import type { LocalMedia } from './local.ts';
+import { isProtectedCameraTrack } from './camera.ts';
+
+export interface PeerView {
+  id: string;
+  name: string;
+  role: 'host' | 'guest';
+  status: 'authenticating' | 'connecting' | 'connected' | 'disconnected' | 'failed';
+  streams: { stream: MediaStream; info: StreamInfo }[];
+  microphoneOn: boolean;
+  cameraOn: boolean;
+}
+export interface NetworkStats {
+  uploadKbps: number;
+  downloadKbps: number;
+  roundTripMs: number;
+  connected: number;
+  total: number;
+}
+interface Peer {
+  admission: Admission;
+  certificate: string;
+  pc?: RTCPeerConnection;
+  channel?: RTCDataChannel;
+  authenticated: boolean;
+  outSequence: number;
+  inSequence: number;
+  sendQueue: Promise<void>;
+  receiveQueue: Promise<void>;
+  operationQueue: Promise<void>;
+  senders: Map<string, RTCRtpSender>;
+  remoteStreams: Map<string, MediaStream>;
+  infos: StreamInfo[];
+  candidates: RTCIceCandidateInit[];
+  makingOffer: boolean;
+  ignoreOffer: boolean;
+  settingAnswer: boolean;
+  status: PeerView['status'];
+  restartAttempts: number;
+  connectionTimer?: ReturnType<typeof setTimeout>;
+}
+export class Mesh {
+  private peers = new Map<string, Peer>();
+  private departed = new Set<string>();
+  private statsTimer: ReturnType<typeof setInterval>;
+  private previous = { sent: 0, received: 0, time: performance.now() };
+  onPeers?: (peers: PeerView[]) => void;
+  onStats?: (stats: NetworkStats) => void;
+  onError?: (message: string) => void;
+  onState?: (state: Admission['state']) => void;
+  onControl?: (token: string, secret?: string) => void;
+  onControlReady?: (peer: string) => void;
+  revoked = new Set<string>();
+  constructor(
+    private invite: Invite,
+    readonly identity: PeerIdentity,
+    private media: LocalMedia,
+    private iceServers: RTCIceServer[],
+    private relay: (to: string, token: string) => void,
+  ) {
+    if (iceServers.some((s) => [s.urls].flat().some((u) => !/^stuns?:/.test(u))))
+      throw new Error('Medienrelays sind nicht zugelassen.');
+    this.statsTimer = setInterval(() => {
+      void this.collectStats();
+    }, 5000);
+  }
+  private publish() {
+    const microphones =
+      Number(this.media.microphoneOn) +
+      [...this.peers.values()].filter((p) => p.infos.some((i) => i.kind === 'audio' && !i.muted))
+        .length;
+    if (this.media.camera.setParticipantCount(this.peers.size + 1, microphones))
+      for (const p of this.peers.values()) void this.quality(p);
+    this.onPeers?.(
+      [...this.peers].map(([id, p]) => ({
+        id,
+        name: p.admission.name,
+        role: p.admission.role,
+        status: p.status,
+        microphoneOn: p.infos.some((i) => i.kind === 'audio' && !i.muted),
+        cameraOn: p.infos.some((i) => i.kind === 'camera' && !i.muted),
+        streams: [...p.remoteStreams].map(([streamId, stream]) => ({
+          stream,
+          info: p.infos.find((i) => i.id === streamId) || {
+            id: streamId,
+            kind: stream.getAudioTracks().length ? 'audio' : 'camera',
+            label: 'Video',
+            muted: false,
+          },
+        })),
+      })),
+    );
+  }
+  async register(certificate: string): Promise<Peer | undefined> {
+    const admission = await verifyAdmission(
+      certificate,
+      this.invite.hostPublic,
+      this.invite.roomId,
+    );
+    if (
+      admission.peer === this.identity.id ||
+      this.revoked.has(admission.peer) ||
+      this.departed.has(`${admission.peer}:${admission.session}`) ||
+      admission.state.revoked.includes(this.identity.id)
+    )
+      return;
+    this.onState?.(admission.state);
+    let peer = this.peers.get(admission.peer);
+    if (
+      peer &&
+      (peer.admission.session !== admission.session ||
+        peer.admission.key.x !== admission.key.x ||
+        peer.admission.key.y !== admission.key.y)
+    ) {
+      this.remove(admission.peer);
+      peer = undefined;
+    }
+    if (peer) {
+      if (admission.iat >= peer.admission.iat) {
+        peer.admission = admission;
+        peer.certificate = certificate;
+      }
+      if (!peer.pc && !peer.authenticated) this.send(peer, { hello: true });
+      return peer;
+    }
+    peer = {
+      admission,
+      certificate,
+      authenticated: false,
+      outSequence: 0,
+      inSequence: 0,
+      sendQueue: Promise.resolve(),
+      receiveQueue: Promise.resolve(),
+      operationQueue: Promise.resolve(),
+      senders: new Map(),
+      remoteStreams: new Map(),
+      infos: [],
+      candidates: [],
+      makingOffer: false,
+      ignoreOffer: false,
+      settingAnswer: false,
+      status: 'authenticating',
+      restartAttempts: 0,
+    };
+    this.peers.set(admission.peer, peer);
+    this.publish();
+    this.send(peer, { hello: true });
+    return peer;
+  }
+  private send(peer: Peer, payload: Partial<Parameters<typeof signSignal>[1]>) {
+    peer.sendQueue = peer.sendQueue
+      .then(async () => {
+        const token = await signSignal(this.identity, {
+          ...payload,
+          room: this.invite.roomId,
+          from: this.identity.id,
+          to: peer.admission.peer,
+          fromSession: this.identity.session,
+          toSession: peer.admission.session,
+          sequence: ++peer.outSequence,
+        });
+        this.relay(peer.admission.peer, token);
+      })
+      .catch(() => this.onError?.('Eine Verbindungsnachricht konnte nicht signiert werden.'));
+  }
+  async receive(from: string, certificate: string, token: string) {
+    let peer = this.peers.get(from);
+    if (!peer) peer = await this.register(certificate);
+    if (!peer || peer.admission.peer !== from || this.revoked.has(from)) return;
+    const p = peer;
+    p.receiveQueue = p.receiveQueue
+      .then(async () => {
+        const message = await verifySignal(token, p.admission, this.identity, this.invite.roomId);
+        if (message.sequence <= p.inSequence) throw new Error('Wiederholte Nachricht.');
+        p.inSequence = message.sequence;
+        if (message.hello) {
+          if ((!p.pc || message.reset) && p.admission.exp <= Math.floor(Date.now() / 1000))
+            throw new Error('Die Teilnahmeberechtigung muss zuerst erneuert werden.');
+          if (message.reset) this.closeConnection(p);
+          if (!p.authenticated) {
+            p.authenticated = true;
+            this.send(p, { hello: true });
+            this.createConnection(p);
+          }
+          return;
+        }
+        if (!p.authenticated || !p.pc)
+          throw new Error('Gegenstelle hat den Schlüsselbesitz nicht nachgewiesen.');
+        p.operationQueue = p.operationQueue
+          .then(async () => {
+            const pc = p.pc!;
+            if (message.description) {
+              const description = message.description;
+              const readyForOffer =
+                !p.makingOffer && (pc.signalingState === 'stable' || p.settingAnswer);
+              const collision = description.type === 'offer' && !readyForOffer;
+              p.ignoreOffer = this.identity.id < p.admission.peer && collision;
+              if (p.ignoreOffer) return;
+              p.settingAnswer = description.type === 'answer';
+              try {
+                await pc.setRemoteDescription(description);
+              } finally {
+                p.settingAnswer = false;
+              }
+              p.infos = message.streams || [];
+              for (const candidate of p.candidates.splice(0)) await this.addCandidate(p, candidate);
+              if (description.type === 'offer') {
+                await pc.setLocalDescription();
+                this.send(p, {
+                  description: pc.localDescription!.toJSON(),
+                  streams: this.media.infos(),
+                });
+              }
+              this.publish();
+            } else if (message.candidate) {
+              if (!pc.remoteDescription) {
+                if (p.candidates.length < 64) p.candidates.push(message.candidate);
+              } else await this.addCandidate(p, message.candidate);
+            }
+          })
+          .catch(() => {
+            p.status = 'failed';
+            this.publish();
+            this.onError?.(
+              `Die direkte Verbindung zu ${p.admission.name} konnte nicht aufgebaut werden.`,
+            );
+          });
+        await p.operationQueue;
+      })
+      .catch(() =>
+        this.onError?.(
+          'Eine nicht authentifizierte oder wiederholte Verbindungsnachricht wurde abgewiesen.',
+        ),
+      );
+  }
+  private async addCandidate(peer: Peer, candidate: RTCIceCandidateInit) {
+    const pc = peer.pc;
+    if (!pc?.remoteDescription) return;
+    const ufrag =
+      candidate.usernameFragment || /(?:^|\s)ufrag\s+(\S+)/.exec(candidate.candidate || '')?.[1];
+    const current = [...(pc.remoteDescription.sdp || '').matchAll(/^a=ice-ufrag:([^\r\n]+)/gm)].map(
+      (m) => m[1],
+    );
+    // Glare rollback and ICE restart may leave signed candidates from a previous
+    // ICE generation in flight. They must not poison the accepted SDP exchange.
+    if (ufrag && !current.includes(ufrag)) return;
+    try {
+      await pc.addIceCandidate(candidate);
+    } catch {
+      if (!peer.ignoreOffer && pc.connectionState !== 'closed')
+        this.onError?.('Ein veralteter Verbindungskandidat wurde verworfen.');
+    }
+  }
+  private createConnection(peer: Peer) {
+    if (
+      !peer.authenticated ||
+      this.revoked.has(peer.admission.peer) ||
+      peer.admission.exp <= Math.floor(Date.now() / 1000)
+    )
+      throw new Error('Nicht authentifizierter Teilnehmer oder Teilnahmeberechtigung abgelaufen.');
+    if (peer.pc) return;
+    const pc = new RTCPeerConnection({
+      iceServers: this.iceServers,
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+      iceCandidatePoolSize: 0,
+    });
+    peer.pc = pc;
+    peer.status = 'connecting';
+    pc.onicecandidate = (event) => {
+      if (event.candidate) this.send(peer, { candidate: event.candidate.toJSON() });
+    };
+    pc.onnegotiationneeded = () => {
+      peer.operationQueue = peer.operationQueue
+        .then(async () => {
+          if (pc.signalingState !== 'stable' || pc.connectionState === 'closed') return;
+          // Deterministic initial offerer avoids rolling back newly added camera
+          // transceivers. Later simultaneous changes use perfect negotiation.
+          if (!pc.remoteDescription && this.identity.id > peer.admission.peer) return;
+          try {
+            peer.makingOffer = true;
+            await pc.setLocalDescription();
+            this.send(peer, {
+              description: pc.localDescription!.toJSON(),
+              streams: this.media.infos(),
+            });
+          } finally {
+            peer.makingOffer = false;
+          }
+        })
+        .catch(() => this.onError?.('Die Medienverbindung konnte nicht neu ausgehandelt werden.'));
+    };
+    pc.ontrack = (event) => {
+      const stream = event.streams[0] || new MediaStream([event.track]);
+      peer.remoteStreams.set(stream.id, stream);
+      event.track.onended = () => {
+        if (stream.getTracks().every((t) => t.readyState === 'ended'))
+          peer.remoteStreams.delete(stream.id);
+        this.publish();
+      };
+      this.publish();
+    };
+    pc.onconnectionstatechange = () => {
+      clearTimeout(peer.connectionTimer);
+      const state = pc.connectionState;
+      peer.status =
+        state === 'connected'
+          ? 'connected'
+          : state === 'failed'
+            ? 'failed'
+            : state === 'disconnected'
+              ? 'disconnected'
+              : 'connecting';
+      if (state === 'connected') {
+        peer.restartAttempts = 0;
+        void this.quality(peer);
+      }
+      if (state === 'failed' && peer.restartAttempts < 2) {
+        peer.restartAttempts++;
+        peer.connectionTimer = setTimeout(() => {
+          if (pc.connectionState === 'failed') pc.restartIce();
+        }, peer.restartAttempts * 1500);
+      }
+      if (state === 'disconnected')
+        peer.connectionTimer = setTimeout(() => {
+          if (pc.connectionState === 'disconnected') {
+            pc.restartIce();
+            peer.status = 'failed';
+            this.publish();
+          }
+        }, 8000);
+      this.publish();
+    };
+    pc.ondatachannel = (event) => this.setupChannel(peer, event.channel);
+    if (this.identity.id < peer.admission.peer)
+      this.setupChannel(peer, pc.createDataChannel('vidconfer-control', { ordered: true }));
+    this.syncPeer(peer);
+    this.publish();
+  }
+  private setupChannel(peer: Peer, channel: RTCDataChannel) {
+    if (channel.label !== 'vidconfer-control') {
+      channel.close();
+      return;
+    }
+    peer.channel = channel;
+    channel.onopen = () => {
+      this.sendMediaState(peer);
+      this.onControlReady?.(peer.admission.peer);
+    };
+    channel.onmessage = (event) => {
+      if (typeof event.data !== 'string' || event.data.length > 100_000) return;
+      try {
+        const m = JSON.parse(event.data);
+        if (
+          m.type === 'media' &&
+          Array.isArray(m.streams) &&
+          m.streams.length <= 6 &&
+          m.streams.every(
+            (s: StreamInfo) =>
+              typeof s.id === 'string' &&
+              s.id.length < 200 &&
+              ['camera', 'audio', 'screen'].includes(s.kind) &&
+              typeof s.label === 'string' &&
+              typeof s.muted === 'boolean',
+          )
+        ) {
+          peer.infos = m.streams.map((s: StreamInfo) => ({
+            ...s,
+            label: cleanName(s.label, 'Freigabe'),
+          }));
+          this.publish();
+        }
+        if (m.type === 'admin' && typeof m.token === 'string')
+          this.onControl?.(m.token, typeof m.secret === 'string' ? m.secret : undefined);
+        if (m.type === 'leave') {
+          this.departed.add(`${peer.admission.peer}:${peer.admission.session}`);
+          this.remove(peer.admission.peer);
+        }
+      } catch {
+        /* Invalid control messages never reach WebRTC or UI state. */
+      }
+    };
+  }
+  announceDeparture(): boolean {
+    let sent = false;
+    for (const p of this.peers.values())
+      if (p.channel?.readyState === 'open') {
+        p.channel.send(JSON.stringify({ type: 'leave' }));
+        sent = true;
+      }
+    return sent;
+  }
+  private sendMediaState(peer: Peer) {
+    if (peer.channel?.readyState === 'open')
+      peer.channel.send(JSON.stringify({ type: 'media', streams: this.media.infos() }));
+  }
+  sendControl(token: string, secret?: string, only?: string, except?: string) {
+    for (const [id, peer] of this.peers)
+      if (
+        (!only || id === only) &&
+        id !== except &&
+        !this.revoked.has(id) &&
+        peer.channel?.readyState === 'open'
+      )
+        peer.channel.send(JSON.stringify({ type: 'admin', token, secret }));
+  }
+  private syncPeer(peer: Peer) {
+    if (!peer.pc || !peer.authenticated) return;
+    const active = new Set<string>();
+    for (const source of this.media.streams.values())
+      for (const track of source.stream.getTracks()) {
+        if (track.readyState !== 'live') continue;
+        if (source.info.kind === 'camera' && !isProtectedCameraTrack(track))
+          throw new Error('Unbearbeitete Kamera wurde gesperrt.');
+        active.add(track.id);
+        if (!peer.senders.has(track.id))
+          peer.senders.set(track.id, peer.pc.addTrack(track, source.stream));
+      }
+    for (const [id, sender] of peer.senders)
+      if (!active.has(id)) {
+        peer.pc.removeTrack(sender);
+        peer.senders.delete(id);
+      }
+    this.sendMediaState(peer);
+    void this.quality(peer);
+  }
+  syncLocal() {
+    this.publish();
+    for (const p of this.peers.values()) this.syncPeer(p);
+  }
+  private async quality(peer: Peer) {
+    for (const sender of peer.senders.values()) {
+      if (!sender.track) continue;
+      const source = [...this.media.streams.values()].find((s) =>
+        s.stream.getTracks().includes(sender.track!),
+      );
+      const parameters = sender.getParameters();
+      if (!parameters.encodings?.length) continue;
+      for (const encoding of parameters.encodings) {
+        if (source?.info.kind === 'camera') {
+          encoding.maxBitrate = this.media.camera.bitrate;
+          encoding.maxFramerate = this.media.camera.frameRate;
+          encoding.scaleResolutionDownBy = 1;
+        } else if (source?.info.kind === 'screen') {
+          encoding.maxBitrate = 1_200_000;
+          encoding.maxFramerate = 10;
+        } else encoding.maxBitrate = 40_000;
+      }
+      try {
+        await sender.setParameters(parameters);
+      } catch {
+        /* Some browsers apply encoding controls only after negotiation; retry on connection and next media update. */
+      }
+    }
+  }
+  private closeConnection(peer: Peer) {
+    clearTimeout(peer.connectionTimer);
+    peer.channel?.close();
+    if (peer.pc) {
+      peer.pc.onconnectionstatechange = null;
+      peer.pc.onnegotiationneeded = null;
+      peer.pc.onicecandidate = null;
+      peer.pc.close();
+    }
+    peer.pc = undefined;
+    peer.channel = undefined;
+    peer.senders.clear();
+    peer.remoteStreams.clear();
+    peer.authenticated = false;
+    peer.candidates = [];
+  }
+  remove(id: string) {
+    const p = this.peers.get(id);
+    if (p) this.closeConnection(p);
+    this.peers.delete(id);
+    this.publish();
+  }
+  applyRevocations(revoked: string[]) {
+    this.revoked = new Set(revoked);
+    for (const id of revoked) this.remove(id);
+  }
+  retry() {
+    for (const p of this.peers.values()) {
+      if (p.status === 'failed' || p.status === 'disconnected') {
+        this.closeConnection(p);
+        this.send(p, { hello: true, reset: true });
+      }
+    }
+  }
+  private async collectStats() {
+    let sent = 0;
+    let received = 0;
+    let rtt = 0;
+    for (const p of this.peers.values()) {
+      if (!p.pc) continue;
+      try {
+        const report = await p.pc.getStats();
+        report.forEach((s) => {
+          if (s.type === 'outbound-rtp' && !s.isRemote) sent += s.bytesSent || 0;
+          if (s.type === 'inbound-rtp' && !s.isRemote) received += s.bytesReceived || 0;
+          if (s.type === 'candidate-pair' && s.state === 'succeeded')
+            rtt = Math.max(rtt, (s.currentRoundTripTime || 0) * 1000);
+        });
+      } catch {
+        /* A peer may leave during stats collection. */
+      }
+    }
+    const time = performance.now();
+    const seconds = Math.max(1, (time - this.previous.time) / 1000);
+    this.onStats?.({
+      uploadKbps: (Math.max(0, sent - this.previous.sent) * 8) / seconds / 1000,
+      downloadKbps: (Math.max(0, received - this.previous.received) * 8) / seconds / 1000,
+      roundTripMs: rtt,
+      connected: [...this.peers.values()].filter((p) => p.status === 'connected').length,
+      total: this.peers.size,
+    });
+    this.previous = { sent, received, time };
+  }
+  dispose() {
+    clearInterval(this.statsTimer);
+    for (const p of this.peers.values()) this.closeConnection(p);
+    this.peers.clear();
+    this.publish();
+  }
+}

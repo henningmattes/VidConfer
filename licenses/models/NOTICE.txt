@@ -1,0 +1,26 @@
+VidConfer bundles MediaPipe Selfie Segmentation model weights as an ONNX file.
+
+Original model: MediaPipe Selfie Segmentation, Google.
+Original model card identifies Tingbo Hou, Siargey Pisarchyk and Karthik
+Raveendran, Google, as model creators, dated May 6, 2021, and specifies
+Apache License, Version 2.0.
+
+ONNX distribution: onnx-community/mediapipe_selfie_segmentation on Hugging Face.
+The distribution's model card declares Apache-2.0. Exact revision:
+be49485c8e027524be38591817fc5cd31bd9d00e
+File: onnx/model.onnx
+SHA-256: 3241ac4ad8aa35bdaf33946776db29f7c283a413aa0b0dacb9483594b4531aad
+
+The downloaded ONNX file is redistributed without modifications by VidConfer.
+Preprocessing, local inference and compositing are VidConfer integration code.
+No MediaPipe runtime and no Transformers.js runtime are included by this model asset.
+
+License text: Apache-2.0.txt
+Upstream MediaPipe project license: MediaPipe-LICENSE.txt
+Original Google model card: Google-Selfie-Segmentation-Model-Card.pdf
+Pinned ONNX repository card: upstream-model-card.md
+Pinned processor settings: upstream-preprocessor_config.json
+
+Sources are listed in assets/models/source-files.json. Source URLs document
+development-time provenance; participant devices must use bundled same-origin
+assets rather than contacting those providers.

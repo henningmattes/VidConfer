@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "id": "mediapipe-selfie-segmentation-general-fp32",
+  "displayName": "Selfie Segmentation",
+  "file": "selfie-segmentation.onnx",
+  "bytes": 462352,
+  "sha256": "3241ac4ad8aa35bdaf33946776db29f7c283a413aa0b0dacb9483594b4531aad",
+  "license": "Apache-2.0",
+  "source": {
+    "repository": "https://huggingface.co/onnx-community/mediapipe_selfie_segmentation",
+    "revision": "be49485c8e027524be38591817fc5cd31bd9d00e",
+    "path": "onnx/model.onnx",
+    "url": "https://huggingface.co/onnx-community/mediapipe_selfie_segmentation/resolve/be49485c8e027524be38591817fc5cd31bd9d00e/onnx/model.onnx",
+    "originalProject": "MediaPipe Selfie Segmentation, Google",
+    "originalModelCard": "https://storage.googleapis.com/mediapipe-assets/Model%20Card%20MediaPipe%20Selfie%20Segmentation.pdf",
+    "changesToDownloadedModel": "none"
+  },
+  "input": {
+    "name": "pixel_values",
+    "type": "float32",
+    "shape": [1, 3, 256, 256],
+    "layout": "NCHW",
+    "channels": ["R", "G", "B"],
+    "resize": "bilinear-stretch-to-256x256",
+    "rescaleFactor": 0.00392156862745098,
+    "normalize": false,
+    "pad": false
+  },
+  "output": {
+    "name": "alphas",
+    "type": "float32",
+    "shape": [1, 1, 256, 256],
+    "layout": "NCHW",
+    "meaning": "per-pixel human foreground probability",
+    "range": [0, 1],
+    "applySigmoid": false
+  },
+  "onnx": {
+    "opset": 14,
+    "irVersion": 10,
+    "producer": "pytorch 2.5.1",
+    "operators": ["Add", "Concat", "Conv", "ConvTranspose", "HardSwish", "Mul", "ReduceMean", "Relu", "Resize", "Shape", "Sigmoid", "Slice"]
+  },
+  "distribution": {
+    "runtimeSource": "same-origin bundled assets only",
+    "externalFetchRequired": false,
+    "mediaPipeRuntimeRequired": false,
+    "transformersRuntimeRequired": false,
+    "licenseDirectory": "licenses/models"
+  },
+  "validation": {
+    "onnxFullChecker": true,
+    "cpuRuntime": "onnxruntime 1.31.1",
+    "cpuSmokeInference": true,
+    "humanSampleInference": true,
+    "browserWasmInference": true,
+    "browserValidation": "Chromium 158 on Windows, local WASM worker, human-mask and raw-track isolation browser integration tests; no real-device guarantee",
+    "detailsFile": "inspection.json"
+  }
+}

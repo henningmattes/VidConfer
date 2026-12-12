@@ -1,0 +1,12 @@
+VidConfer
+Copyright 2026 VidConfer contributors
+
+VidConfer is a self-hosted video conferencing application.
+Original project name: VidConfer.
+
+This distribution includes third-party software and a locally executed
+person-segmentation model. Their copyright and license notices are preserved
+in THIRD_PARTY_NOTICES.txt and licenses/.
+
+No trademark rights or mandatory user-interface attribution are granted or
+imposed by this NOTICE. See LICENSE for the Apache-2.0 terms.

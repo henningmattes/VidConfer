@@ -1,0 +1,117 @@
+# VidConfer
+
+Selbst hostbare Videokonferenzen mit Vue 3 und WebRTC: ohne Konten, mit Einladungslinks, optionalem Konferenzpasswort, lokaler Personenfreistellung und direkt verschlüsselten Medienverbindungen.
+
+Teilnehmer öffnen ausschließlich einen Link. Sie installieren weder Node.js noch Modelle oder Entwicklerwerkzeuge. Die Anwendung kann zusätzlich als PWA mit eigenem App-Symbol verwendet werden.
+
+## Lokal starten
+
+Voraussetzung für Entwicklung und den **Serverbetreiber**: Node.js 24 oder neuer, vorzugsweise eine unterstützte Node.js-LTS-Version, und npm.
+
+```sh
+npm ci --ignore-scripts
+npm run build
+npm start
+```
+
+Anschließend **http://localhost:4310** öffnen. Die gebauten Dateien liegen bereits unter `apps/web/dist` und `dist/server`, wenn das Projekt zuvor gebaut wurde; dann genügt `npm start`.
+
+Für die Entwicklung mit automatischem Neuladen:
+
+```sh
+npm run dev
+```
+
+Die Oberfläche öffnet man unter **http://localhost:5173**. Node.js vermittelt auf Port 4310. Produktionskamerazugriff benötigt HTTPS; localhost ist für lokale Browsertests erlaubt. Das Öffnen von `index.html` als lokale Datei ersetzt den Server nicht.
+
+## Eine Konferenz durchführen
+
+1. „Konferenz starten“ wählen, Titel und gegebenenfalls Passwort festlegen.
+2. Einladungslink kopieren und an Teilnehmer weitergeben. Den persönlichen Gastgeberlink privat sichern.
+3. Anzeigenamen eingeben, auf Wunsch Kamera und Mikrofon einschalten und „Jetzt beitreten“ wählen.
+4. Unter „Geräte & Hintergrund“ Kamera, Mikrofon, Hintergrundfarbe oder ein eigenes lokales Hintergrundbild wählen.
+5. Am Desktop über „Bildschirm teilen“ einen Monitor oder ein Fenster freigeben. „Weiteres Fenster“ fügt eine zweite gleichzeitige Freigabe hinzu.
+
+Der Gastgeber muss für neue Teilnahmen und die Erneuerung von Teilnahmeberechtigungen erreichbar sein. Bereits hergestellte Medienverbindungen laufen unabhängig von seiner Medienvermittlung weiter. Er kann den Raum sperren, Teilnehmer entfernen und die Konferenz für alle beenden.
+
+Beim Entfernen wird die Einladung erneuert. **Danach ist nur der aktuelle Gastgeberlink wiederherstellbar**; ein zuvor gesicherter alter Link wird abgewiesen. Den neuen Link erneut sichern. Bereits verbundene berechtigte Geräte erhalten die erneuerte Einladung über verschlüsselte Datenkanäle. Neueinladungen mit dem alten Link funktionieren nicht.
+
+## Enthaltene Funktionen
+
+- Vue 3, TypeScript und Vite; deutsche Oberfläche für Desktop und Mobilgeräte.
+- Räume mit Ablaufzeit von 15 Minuten bis 24 Stunden; keine Benutzerkonten.
+- Getrennte Teilnehmer- und Gastgeberlinks; Geheimnisse im URL-Fragment.
+- Optionales Passwort mit gesalzenem scrypt-Hash und begrenzten Versuchen.
+- Host-signierte Teilnehmerberechtigungen, signierte SDP-/ICE-Nachrichten und direkter WebRTC-DTLS-SRTP-Transport.
+- Galerie mit bis zu 30 Teilnehmern; keine automatische Begrenzung auf wenige sichtbare Kameras.
+- Niedrigere Videoauflösung und Bildrate bei ausgeschaltetem Mikrofon; höhere Qualitätsbudgets bei eingeschaltetem Mikrofon. Der Browser darf die tatsächliche Qualität anpassen.
+- Lokale Hintergrundverarbeitung mit ONNX Runtime Web/WASM und einem mitgelieferten Selfie-Segmentation-Modell. Keine MediaPipe-Laufzeit.
+- Übertragung ausschließlich des zusammengesetzten Kamerabildes oder eines Platzhalters. Ausfälle geben niemals den ursprünglichen Kamerastream frei.
+- Zwei parallele Desktop-Freigaben, Gerätewahl, Teilnehmerliste, Verbindungshinweise und ausschließlich lokal angezeigte Verbindungswerte.
+- PWA-Manifest, Icons, Service Worker und versionierter lokaler Cache; kein automatischer Clientwechsel während einer laufenden Konferenz.
+- SQLite-Raumablage, selbst gehostetes STUN, Docker-Compose-/HTTPS-Konfiguration, Lizenzinventar, automatisierte Prüfungen und Release-Paketierung.
+
+## Auf dem eigenen Server betreiben
+
+Die vorbereitete Compose-Konfiguration umfasst Anwendung, Caddy für HTTPS und coturn ausschließlich als STUN-Helfer. Die Container-Images sind mit Digest fixiert. Der Server führt keine Personenfreistellung aus und verteilt keine Audio-, Video- oder Bildschirmdaten.
+
+Auf einem Linux-Server mit Docker Compose:
+
+1. Domain mit korrektem A-/gegebenenfalls AAAA-Eintrag auf den Server richten.
+2. Eingehend TCP 80/443 und UDP 3478 freigeben. Keine TURN-Relay-Portbereiche öffnen.
+3. `deploy/production.env.example` nach `deploy/production.env` kopieren und `VC_DOMAIN` setzen.
+4. Starten:
+
+```sh
+docker compose --env-file deploy/production.env -f deploy/compose.yaml up --build -d
+```
+
+Danach `https://DEINE-DOMAIN` öffnen. Caddy verwaltet HTTPS-Zertifikate. Voraussetzung ist eine funktionierende öffentliche Domain mit erreichbarem Server; Zertifikatsausstellung benötigt die ACME-Zertifizierungsstelle. Das ist Infrastruktur des Betreibers, keine Telemetrie der Teilnehmeranwendung.
+
+Für einen bestehenden Reverse Proxy kann der Node-Dienst separat laufen. `.env.example` enthält die Optionen; eine lokale `.env` wird beim Serverstart geladen. `ALLOWED_ORIGIN` muss exakt zur öffentlichen HTTPS-Adresse passen, ohne abschließenden Schrägstrich. `STUN_URLS` enthält ausschließlich eigene `stun:`-/`stuns:`-Adressen. TURN wird von der Anwendung zurückgewiesen. `TRUST_PROXY` nur aktivieren, wenn ein eigener vorgeschalteter Proxy den alleinigen Zugriff auf den Backend-Port hat.
+
+Der Ordner beziehungsweise das Volume `data` enthält nur Raumzustände, Ablaufzeiten und gehashte Zugangsdaten. Abgelaufene Räume werden gelöscht. Keine privaten Teilnehmer- oder Gastgeber-Signaturschlüssel und keine Medien werden dort gespeichert. Für Backups die SQLite-Datei konsistent sichern, beispielsweise bei gestopptem Dienst einschließlich WAL-Datei oder über ein SQLite-Backup.
+
+## Prüfen
+
+```sh
+npm run build
+npm test
+npx playwright install chromium
+npm run test:e2e
+```
+
+Die Browserprüfungen verwenden getrennte Browser-Kontexte, synthetische Kamera-/Fensterquellen und das echte lokale ONNX-Modell. Das NASA-Personenbild unter `tests/fixtures` ist gemeinfrei und dient ausschließlich Tests. Private Kamera-IDs werden im Test mit an WebRTC übergebenen Tracks verglichen, um eine Weitergabe der unbearbeiteten Quelle zu erkennen.
+
+Der zusätzliche Belastungstest ist bewusst getrennt:
+
+```sh
+npm run test:load
+```
+
+Standard: 30 Browser-Kontexte, tatsächliche WebRTC-Verbindungen und lokale Freistellung mit 0 und 2 eingeschalteten Mikrofonen. Die Umgebungsvariablen `PARTICIPANTS`, `MICROPHONES` und `LOAD_WAIT_SECONDS` steuern Teilnehmerzahl, kommaseparierte Mikrofonprofile und Wartezeit. Für die vollständige Matrix `MICROPHONES=0,2,6,30` und für zwei zusätzliche synthetische Freigaben `LOAD_SCREENS=2` setzen. Ergebnisse und Screenshots landen in `artifacts/`. Ein einzelner Rechner mit künstlichen Quellen ersetzt keine echten Geräte oder verschiedene Internetanschlüsse.
+
+## Grenzen der bisherigen Abnahme
+
+Die Software ist auf ein vollständiges P2P-Netz mit maximal 30 Teilnehmern ausgelegt. Im lokalen Test liefen alle 30 Kameras und zwei Freigaben mit 0 oder 2 offenen Mikrofonen. Bei 6 offenen Mikrofonen stockten einzelne Bilder; bei 30 offenen Mikrofonen blieben Verbindungen unvollständig. Unter hoher Last reduziert die Anwendung die Bildraten bis auf 2 beziehungsweise 3 Bilder/s, ohne Kameras auszublenden oder Mikrofone zu sperren. Die genauen Profile stehen in `docs/ARCHITECTURE.md`.
+
+Eine allgemeine Zusage für 30 laufende Kameras einschließlich lokaler Freistellung auf Android, iPhone, iPad und allen Desktopgeräten ist **noch nicht durch echte Geräte- und WAN-Tests belegt**. Auch reale Auswahl-/Minimierabläufe zweier Fenster sind je Desktopbetriebssystem zu prüfen. Der vollständige nachgewiesene Stand steht in `docs/VERIFICATION.md`.
+
+Ohne TURN können Router, Mobilfunknetze und Firmenfirewalls direkte Verbindungen verhindern. Die Anwendung zeigt nicht erreichbare Gegenstellen an und führt keinen heimlichen Relay-Fallback ein. Eine PWA und eine native Verpackung beseitigen diese Netzwerkgrenze nicht. Separate native Desktop-/Mobilpakete sind nicht Bestandteil dieses Browser-Releases.
+
+Die Authentifizierung setzt etablierte JOSE-Verfahren und WebRTC ein, ist aber eine anwendungsspezifische Zusammenstellung, keine unabhängig auditierte Konferenzimplementierung. Vor einer Sicherheitszusage für produktiven öffentlichen Einsatz ist die in `SECURITY.md` beschriebene unabhängige Prüfung erforderlich.
+
+## Veröffentlichung und Lizenzen
+
+Eigener Code: **Apache-2.0** mit `NOTICE`. Diese Lizenz erlaubt auch kommerzielle Nutzung und verlangt den Erhalt einschlägiger Lizenz-/Herkunftshinweise bei Weitergabe. Sie erzwingt weder den Produktnamen einer Abspaltung noch eine sichtbare „Powered by“-Anzeige.
+
+Modellherkunft, exakte Revision und Prüfsumme sind unter `assets/models` und `licenses/models` dokumentiert. ONNX Runtime ist MIT-lizenziert; die verwendeten Modellgewichte sind unter Apache-2.0 dokumentiert. `THIRD_PARTY_NOTICES.txt` und `licenses/dependencies.json` erfassen die Laufzeitabhängigkeiten. Kein Modell wird zur Laufzeit bei Google oder Hugging Face nachgeladen.
+
+```sh
+npm run licenses
+npm run package:release
+```
+
+Die Paketierung setzt einen erfolgreichen Build voraus und erzeugt ein Serverarchiv mit SHA-256 unter `artifacts`. Das Archiv enthält fertige Server-/Browserdateien. Auf dem Server genügt nach Entpacken `npm ci --omit=dev --ignore-scripts` und `npm start`; ein eigener Build ist dort nicht erforderlich. Das Docker-Compose-Beispiel im Archiv ist eine Vorlage für die Quellcode-Variante und benötigt bei Verwendung des `build`-Eintrags den vollständigen Quellcode-Checkout.
+
+Es wurde noch kein öffentliches GitHub-Repository oder eine externe Instanz eingerichtet. Vor einer öffentlichen Veröffentlichung müssen Repository-Ziel, Rechteinhaberangabe, Markenrecherche und die offenen Abnahmeprüfungen abschließend festgehalten werden.

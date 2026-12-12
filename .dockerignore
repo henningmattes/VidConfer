@@ -1,0 +1,13 @@
+node_modules
+.git
+.env
+deploy/production.env
+data
+dist
+apps/web/dist
+apps/web/public/models
+apps/web/public/runtime
+apps/web/public/legal
+test-results
+playwright-report
+artifacts

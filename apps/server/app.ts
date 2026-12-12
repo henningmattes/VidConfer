@@ -1,0 +1,523 @@
+import Fastify from 'fastify';
+import websocket from '@fastify/websocket';
+import staticFiles from '@fastify/static';
+import rateLimit from '@fastify/rate-limit';
+import type WebSocket from 'ws';
+import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import {
+  MAX_PARTICIPANTS,
+  UUID,
+  cleanName,
+  isPublicKey,
+  type Admission,
+  type RoomInfo,
+  type ServerMessage,
+} from '../../packages/protocol/index.ts';
+import {
+  randomSecret,
+  verifyAdmission,
+  verifyRenewableAdmission,
+  verifyAdmin,
+  verifyRenewal,
+} from '../../packages/protocol/crypto.ts';
+import {
+  RoomStore,
+  checkPassword,
+  hashPassword,
+  hashToken,
+  matchesToken,
+  type StoredRoom,
+} from './store.ts';
+
+export interface ServerOptions {
+  database?: string;
+  origins?: string[];
+  iceServers?: RTCIceServer[];
+  staticDir?: string;
+  maxRooms?: number;
+  trustProxy?: boolean;
+  roomLifetimeMs?: number;
+}
+interface Client {
+  socket: WebSocket;
+  id: string;
+  session: string;
+  host: boolean;
+  room: string;
+  certificate?: string;
+  admission?: Admission;
+  ready: boolean;
+  lastSeen: number;
+  messages: number;
+  windowStart: number;
+}
+const ERROR_TEXT: Record<string, string> = {
+  auth: 'Der Link oder das Konferenzpasswort ist ungültig.',
+  locked: 'Die Konferenz ist für neue Teilnehmer gesperrt.',
+  full: 'Die Konferenz hat bereits 30 Teilnehmer.',
+  expired: 'Diese Konferenz ist beendet oder abgelaufen.',
+  protocol: 'Die Nachricht konnte nicht sicher verarbeitet werden.',
+  unavailable: 'Bitte versuche es in einem Moment erneut.',
+};
+
+export async function buildServer(options: ServerOptions = {}) {
+  const origins = options.origins || ['http://localhost:4310'];
+  if (!origins.length || origins.some((x) => new URL(x).origin !== x))
+    throw new Error('ALLOWED_ORIGIN muss exakte Ursprünge ohne Pfad enthalten.');
+  const iceServers = options.iceServers || [];
+  if (
+    iceServers.some(
+      (s) =>
+        ![].concat(s.urls as never).every((u) => /^stuns?:[^\s]+$/.test(String(u))) ||
+        s.username ||
+        s.credential,
+    )
+  )
+    throw new Error('Nur eigene STUN-URLs sind erlaubt; keine TURN-Relays.');
+  const app = Fastify({
+    logger: false,
+    trustProxy: options.trustProxy || false,
+    bodyLimit: 16_384,
+    requestTimeout: 15_000,
+  });
+  const store = new RoomStore(options.database || resolve('data/rooms.sqlite'));
+  const rooms = new Map<string, Map<string, Client>>();
+  const authAttempts = new Map<string, { count: number; until: number }>();
+  const send = (socket: WebSocket, message: ServerMessage) => {
+    if (socket.readyState === 1 && socket.bufferedAmount < 1_000_000)
+      socket.send(JSON.stringify(message));
+  };
+  const fail = (socket: WebSocket, code: string, close = true) => {
+    send(socket, { type: 'error', code, message: ERROR_TEXT[code] || ERROR_TEXT.protocol });
+    if (close) socket.close(1008, code);
+  };
+  const live = (id: string) => {
+    let peers = rooms.get(id);
+    if (!peers) {
+      peers = new Map();
+      rooms.set(id, peers);
+    }
+    return peers;
+  };
+  const broadcast = (id: string, message: ServerMessage, except?: string) =>
+    live(id).forEach((c) => {
+      if (c.id !== except) send(c.socket, message);
+    });
+  const roomInfo = (r: StoredRoom): RoomInfo => ({
+    id: r.id,
+    title: r.title,
+    expiresAt: r.expiresAt,
+    passwordRequired: !!r.passwordHash,
+    locked: r.state.locked,
+    version: r.state.version,
+    participants: live(r.id).size,
+  });
+
+  await app.register(rateLimit, {
+    global: false,
+    max: 100,
+    timeWindow: '1 minute',
+    errorResponseBuilder: () => ({
+      statusCode: 429,
+      error: 'Zu viele Versuche. Bitte kurz warten.',
+    }),
+  });
+  await app.register(websocket, { options: { maxPayload: 128_000, perMessageDeflate: false } });
+  app.addHook('onRequest', async (request, reply) => {
+    const origin = request.headers.origin;
+    if (origin && !origins.includes(origin))
+      return reply.code(403).send({ error: 'Dieser Ursprung ist nicht freigegeben.' });
+    if (
+      request.method !== 'GET' &&
+      request.method !== 'HEAD' &&
+      (!origin || !origins.includes(origin))
+    )
+      return reply.code(403).send({ error: 'Ein gültiger Ursprung ist erforderlich.' });
+  });
+  app.addHook('onSend', async (request, reply, payload) => {
+    reply.header('Referrer-Policy', 'no-referrer');
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('Cross-Origin-Opener-Policy', 'same-origin');
+    reply.header('Cross-Origin-Embedder-Policy', 'require-corp');
+    reply.header('Cross-Origin-Resource-Policy', 'same-origin');
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header(
+      'Permissions-Policy',
+      'camera=(self), microphone=(self), display-capture=(self), geolocation=(), payment=()',
+    );
+    reply.header(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    );
+    if (request.url.startsWith('/api/')) reply.header('Cache-Control', 'no-store');
+    return payload;
+  });
+  app.setErrorHandler((error, _request, reply) => {
+    const status = Number((error as { statusCode?: number }).statusCode) || 500;
+    reply
+      .code(status >= 400 && status <= 599 ? status : 500)
+      .send({ error: 'Die Anfrage konnte nicht verarbeitet werden.' });
+  });
+  app.get('/api/health', async () => ({ status: 'ok', version: '0.1.0' }));
+  app.get('/api/config', async () => ({
+    maxParticipants: MAX_PARTICIPANTS,
+    iceServers,
+    version: '0.1.0',
+  }));
+  app.post(
+    '/api/rooms',
+    { config: { rateLimit: { max: 6, timeWindow: '1 minute' } } },
+    async (request, reply) => {
+      const body = request.body as {
+        title?: unknown;
+        password?: unknown;
+        durationMinutes?: unknown;
+        hostPublic?: unknown;
+      } | null;
+      if (
+        !body ||
+        !isPublicKey(body.hostPublic) ||
+        (body.password !== undefined &&
+          (typeof body.password !== 'string' || body.password.length > 200))
+      )
+        return reply.code(400).send({ error: 'Ungültige Raumdaten.' });
+      if (store.count() >= (options.maxRooms || 100))
+        return reply
+          .code(503)
+          .send({ error: 'Zurzeit können keine weiteren Räume erstellt werden.' });
+      const duration = body.durationMinutes === undefined ? 120 : Number(body.durationMinutes);
+      if (!Number.isInteger(duration) || duration < 15 || duration > 1440)
+        return reply
+          .code(400)
+          .send({ error: 'Die Gültigkeit muss zwischen 15 Minuten und 24 Stunden liegen.' });
+      const accessToken = randomSecret();
+      const hostToken = randomSecret();
+      const room: StoredRoom = {
+        id: randomUUID(),
+        title: cleanName(body.title, 'Unsere Konferenz'),
+        expiresAt: Date.now() + (options.roomLifetimeMs || duration * 60_000),
+        hostPublic: body.hostPublic,
+        hostHash: hashToken(hostToken),
+        accessHash: hashToken(accessToken),
+        passwordHash: body.password ? await hashPassword(body.password as string) : null,
+        state: { version: 0, locked: false, ended: false, revoked: [] },
+      };
+      store.create(room);
+      return reply.code(201).send({ room: roomInfo(room), accessToken, hostToken });
+    },
+  );
+  app.get<{ Params: { id: string } }>('/api/rooms/:id', async (request, reply) => {
+    const room = UUID.test(request.params.id) ? store.get(request.params.id) : undefined;
+    const access = request.headers['x-room-access'];
+    const host = request.headers['x-host-access'];
+    if (
+      !room ||
+      room.state.ended ||
+      typeof access !== 'string' ||
+      !matchesToken(access, room.accessHash) ||
+      (host !== undefined && (typeof host !== 'string' || !matchesToken(host, room.hostHash)))
+    )
+      return reply
+        .code(404)
+        .send({
+          error:
+            'Diese Einladung ist ungültig, abgelaufen oder wurde erneuert. Bitte den aktuellen Link verwenden.',
+        });
+    return { ...roomInfo(room), ...(typeof host === 'string' ? { state: room.state } : {}) };
+  });
+
+  app.get<{ Params: { id: string } }>(
+    '/api/rooms/:id/socket',
+    { websocket: true },
+    (socket, request) => {
+      if (!request.headers.origin || !origins.includes(request.headers.origin)) {
+        socket.close(1008, 'origin');
+        return;
+      }
+      let client: Client | undefined;
+      let authenticating = false;
+      let chain = Promise.resolve();
+      const authTimeout = setTimeout(() => socket.close(1008, 'auth-timeout'), 8000);
+      socket.on('pong', () => {
+        if (client) client.lastSeen = Date.now();
+      });
+      socket.on('message', (raw) => {
+        if (Buffer.byteLength(raw as Buffer) > 128_000) {
+          socket.close(1009);
+          return;
+        }
+        chain = chain
+          .then(async () => {
+            let m: Record<string, unknown>;
+            try {
+              m = JSON.parse(raw.toString());
+            } catch {
+              fail(socket, 'protocol');
+              return;
+            }
+            if (!m || typeof m.type !== 'string') {
+              fail(socket, 'protocol');
+              return;
+            }
+            const room = store.get(request.params.id);
+            if (!room || room.state.ended) {
+              fail(socket, 'expired');
+              return;
+            }
+            if (!client) {
+              if (m.type !== 'auth' || authenticating) {
+                fail(socket, 'auth');
+                return;
+              }
+              authenticating = true;
+              const attempt = authAttempts.get(request.ip);
+              if (attempt && attempt.until > Date.now() && attempt.count >= 100) {
+                fail(socket, 'unavailable');
+                return;
+              }
+              authAttempts.set(request.ip, {
+                count: (attempt && attempt.until > Date.now() ? attempt.count : 0) + 1,
+                until: Date.now() + 60_000,
+              });
+              const host =
+                typeof m.hostToken === 'string' && matchesToken(m.hostToken, room.hostHash);
+              if (
+                !UUID.test(String(m.peer)) ||
+                !UUID.test(String(m.session)) ||
+                typeof m.accessToken !== 'string' ||
+                !matchesToken(m.accessToken, room.accessHash) ||
+                (!host &&
+                  !(await checkPassword(
+                    typeof m.password === 'string' && m.password.length <= 200 ? m.password : '',
+                    room.passwordHash,
+                  )))
+              ) {
+                fail(socket, 'auth');
+                return;
+              }
+              const peers = live(room.id);
+              if (room.state.revoked.includes(String(m.peer))) {
+                fail(socket, 'auth');
+                return;
+              }
+              let resume = false;
+              let resumeAdmission: Admission | undefined;
+              if (!host && typeof m.certificate === 'string' && typeof m.resume === 'string') {
+                try {
+                  const previous = await verifyRenewableAdmission(
+                    m.certificate,
+                    room.hostPublic,
+                    room.id,
+                  );
+                  if (
+                    previous.peer === m.peer &&
+                    previous.session === m.session &&
+                    previous.role === 'guest'
+                  ) {
+                    await verifyRenewal(m.resume, previous);
+                    resume = true;
+                    resumeAdmission = previous;
+                  }
+                } catch {
+                  /* A bad resume proof cannot bypass room locking. */
+                }
+              }
+              if (!host && room.state.locked && !resume) {
+                fail(socket, 'locked');
+                return;
+              }
+              const reservedHostSlot = !host && ![...peers.values()].some((p) => p.host) ? 1 : 0;
+              if (peers.size >= MAX_PARTICIPANTS - reservedHostSlot) {
+                fail(socket, 'full');
+                return;
+              }
+              if (peers.has(String(m.peer)) || (host && [...peers.values()].some((p) => p.host))) {
+                fail(socket, 'auth');
+                return;
+              }
+              clearTimeout(authTimeout);
+              client = {
+                socket,
+                id: String(m.peer),
+                session: String(m.session),
+                host,
+                room: room.id,
+                ready: false,
+                lastSeen: Date.now(),
+                messages: 0,
+                windowStart: Date.now(),
+                admission: resumeAdmission,
+                certificate: resumeAdmission ? (m.certificate as string) : undefined,
+              };
+              peers.set(client.id, client);
+              send(socket, {
+                type: 'hello',
+                hostPeer: [...peers.values()].find((p) => p.host && p.ready)?.id || null,
+                peers: [...peers.values()]
+                  .filter((p) => p.ready && p.certificate)
+                  .map((p) => ({ id: p.id, certificate: p.certificate! })),
+                iceServers,
+                expiresAt: room.expiresAt,
+              });
+              return;
+            }
+            if (Date.now() - client.windowStart > 10_000) {
+              client.windowStart = Date.now();
+              client.messages = 0;
+            }
+            if (++client.messages > 1200) {
+              fail(socket, 'unavailable');
+              return;
+            }
+            const peers = live(room.id);
+            if (m.type === 'ready' && typeof m.certificate === 'string') {
+              const admission = await verifyAdmission(m.certificate, room.hostPublic, room.id);
+              if (
+                admission.peer !== client.id ||
+                admission.session !== client.session ||
+                admission.role !== (client.host ? 'host' : 'guest') ||
+                room.state.revoked.includes(admission.peer)
+              ) {
+                fail(socket, 'auth');
+                return;
+              }
+              client.certificate = m.certificate;
+              client.admission = admission;
+              client.ready = true;
+              broadcast(
+                room.id,
+                { type: 'peer', id: client.id, certificate: m.certificate },
+                client.id,
+              );
+              if (client.host)
+                broadcast(room.id, { type: 'host-available', id: client.id }, client.id);
+            } else if (
+              m.type === 'admit' &&
+              typeof m.proof === 'string' &&
+              m.proof.length < 8000 &&
+              !client.host
+            ) {
+              const h = [...peers.values()].find((p) => p.host && p.ready);
+              if (h) send(h.socket, { type: 'admit', from: client.id, proof: m.proof });
+            } else if (
+              m.type === 'renew' &&
+              typeof m.token === 'string' &&
+              m.token.length < 8000 &&
+              client.admission &&
+              client.certificate &&
+              !client.host
+            ) {
+              const h = [...peers.values()].find((p) => p.host && p.ready);
+              if (h)
+                send(h.socket, {
+                  type: 'renew',
+                  from: client.id,
+                  token: m.token,
+                  certificate: client.certificate,
+                });
+            } else if (
+              m.type === 'certificate' &&
+              client.host &&
+              typeof m.to === 'string' &&
+              typeof m.certificate === 'string'
+            ) {
+              const target = peers.get(m.to);
+              if (target) send(target.socket, { type: 'certificate', certificate: m.certificate });
+            } else if (
+              m.type === 'signal' &&
+              client.ready &&
+              typeof m.to === 'string' &&
+              typeof m.token === 'string' &&
+              m.token.length < 110_000
+            ) {
+              const target = peers.get(m.to);
+              if (target?.ready && !room.state.revoked.includes(target.id))
+                send(target.socket, {
+                  type: 'signal',
+                  from: client.id,
+                  certificate: client.certificate!,
+                  token: m.token,
+                });
+            } else if (m.type === 'admin' && client.host && typeof m.token === 'string') {
+              const command = await verifyAdmin(m.token, room.hostPublic, room.id);
+              if (command.version !== room.state.version + 1 || command.target === client.id) {
+                fail(socket, 'protocol', false);
+                return;
+              }
+              room.state = {
+                version: command.version,
+                locked: command.locked,
+                ended: command.ended,
+                revoked: command.revoked,
+              };
+              if (command.action === 'remove' && command.accessToken)
+                room.accessHash = hashToken(command.accessToken);
+              store.update(room);
+              broadcast(room.id, { type: 'admin', token: m.token });
+              if (command.action === 'remove' && command.target)
+                peers.get(command.target)?.socket.close(1008, 'removed');
+              if (command.ended) for (const c of peers.values()) c.socket.close(1000, 'ended');
+            } else {
+              fail(socket, 'protocol', false);
+            }
+          })
+          .catch(() => fail(socket, 'protocol', false));
+      });
+      socket.on('close', () => {
+        clearTimeout(authTimeout);
+        if (!client) return;
+        const peers = rooms.get(client.room);
+        if (peers?.get(client.id) === client) {
+          peers.delete(client.id);
+          broadcast(client.room, { type: 'left', id: client.id });
+        }
+        if (!peers?.size) rooms.delete(client.room);
+      });
+      socket.on('error', () => {
+        socket.close();
+      });
+    },
+  );
+
+  const root = options.staticDir || resolve('apps/web/dist');
+  if (existsSync(root)) {
+    await app.register(staticFiles, { root, maxAge: 0, index: false, preCompressed: true });
+    app.get('/', async (_request, reply) => reply.type('text/html').sendFile('index.html'));
+    app.get<{ Params: { id: string } }>('/room/:id', async (request, reply) =>
+      UUID.test(request.params.id)
+        ? reply.type('text/html').sendFile('index.html')
+        : reply.code(404).send({ error: 'Nicht gefunden.' }),
+    );
+    app.setNotFoundHandler(async (request, reply) => {
+      if (
+        request.method === 'GET' &&
+        (request.url === '/' || /^\/room\/[0-9a-f-]+\/?$/.test(request.url))
+      )
+        return reply.type('text/html').sendFile('index.html');
+      return reply.code(404).send({ error: 'Nicht gefunden.' });
+    });
+  }
+  const heartbeat = setInterval(() => {
+    for (const [id, peers] of rooms) {
+      const room = store.get(id);
+      for (const c of peers.values()) {
+        if (!room || room.state.ended) {
+          send(c.socket, { type: 'ended' });
+          c.socket.close(1000, 'expired');
+        } else if (Date.now() - c.lastSeen > 90_000) c.socket.terminate();
+        else c.socket.ping();
+      }
+    }
+    for (const [ip, a] of authAttempts) if (a.until < Date.now()) authAttempts.delete(ip);
+    store.cleanup();
+  }, 30_000);
+  heartbeat.unref();
+  app.addHook('onClose', async () => {
+    clearInterval(heartbeat);
+    for (const peers of rooms.values()) for (const c of peers.values()) c.socket.terminate();
+    store.close();
+  });
+  return app;
+}

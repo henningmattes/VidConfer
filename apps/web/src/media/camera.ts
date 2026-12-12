@@ -1,0 +1,304 @@
+const protectedTracks = new WeakSet<MediaStreamTrack>();
+export const isProtectedCameraTrack = (track: MediaStreamTrack) => protectedTracks.has(track);
+export interface CameraStatus {
+  state: 'idle' | 'loading' | 'ready' | 'error';
+  message: string;
+  inferenceMs: number;
+  frames: number;
+}
+
+export class ProtectedCamera {
+  readonly stream: MediaStream;
+  private canvas = document.createElement('canvas');
+  private context: CanvasRenderingContext2D;
+  private video = document.createElement('video');
+  private raw?: MediaStream;
+  private worker?: Worker;
+  private workerReady?: Promise<void>;
+  private generation = 0;
+  private running = false;
+  private pending = false;
+  private timer?: ReturnType<typeof setTimeout>;
+  private watchdog?: ReturnType<typeof setTimeout>;
+  private highQuality = false;
+  private participants = 1;
+  private openMicrophones = 0;
+  private backgroundGeneration = 0;
+  private frames = 0;
+  private notifiedAt = 0;
+  private background = '#d9e4d9';
+  private backgroundFile?: Blob;
+  status: CameraStatus = {
+    state: 'idle',
+    message: 'Die Kamera ist ausgeschaltet.',
+    inferenceMs: 0,
+    frames: 0,
+  };
+  onStatus?: (status: CameraStatus) => void;
+  constructor() {
+    this.canvas.width = 320;
+    this.canvas.height = 180;
+    this.context = this.canvas.getContext('2d', { alpha: false })!;
+    this.placeholder();
+    this.stream =
+      typeof this.canvas.captureStream === 'function'
+        ? this.canvas.captureStream(20)
+        : new MediaStream();
+    this.stream.getVideoTracks().forEach((t) => {
+      protectedTracks.add(t);
+      t.enabled = false;
+    });
+    this.video.muted = true;
+    this.video.autoplay = true;
+    this.video.playsInline = true;
+  }
+  private update(state: CameraStatus['state'], message: string, inferenceMs = 0) {
+    const notify =
+      state !== this.status.state ||
+      state !== 'ready' ||
+      performance.now() - this.notifiedAt >= 1000;
+    this.status = { state, message, inferenceMs, frames: this.frames };
+    if (notify) {
+      this.notifiedAt = performance.now();
+      this.onStatus?.(this.status);
+    }
+  }
+  private placeholder() {
+    this.context.globalCompositeOperation = 'source-over';
+    this.context.fillStyle = '#183735';
+    this.context.fillRect(0, 0, this.canvas.width, this.canvas.height);
+    this.context.fillStyle = '#cee8be';
+    this.context.font = '500 28px system-ui';
+    this.context.textAlign = 'center';
+    this.context.fillText('Geschützte Kamera', this.canvas.width / 2, this.canvas.height / 2);
+  }
+  private prepare(): Promise<void> {
+    if (this.workerReady) return this.workerReady;
+    this.workerReady = new Promise((resolve, reject) => {
+      this.worker = new Worker(new URL('./segmentation.worker.ts', import.meta.url), {
+        type: 'module',
+      });
+      const startup = setTimeout(() => {
+        reject(
+          new Error('Das Laden des Hintergrundschutzes dauert zu lange. Bitte erneut versuchen.'),
+        );
+        this.fail('Der Hintergrundschutz ist noch nicht verfügbar.');
+      }, 45_000);
+      this.worker.onmessage = (event) => {
+        const m = event.data;
+        if (m.type === 'ready') {
+          clearTimeout(startup);
+          resolve();
+          void this.setBackground(this.background, this.backgroundFile);
+        }
+        if (m.type === 'fault') {
+          clearTimeout(startup);
+          reject(new Error(m.reason));
+          this.fail(m.reason);
+        }
+        if (m.type === 'frame') {
+          clearTimeout(this.watchdog);
+          this.pending = false;
+          if (this.running && m.generation === this.generation) {
+            this.context.globalCompositeOperation = 'source-over';
+            this.context.drawImage(m.image, 0, 0, this.canvas.width, this.canvas.height);
+            this.frames++;
+            this.update('ready', 'Hintergrund wird auf diesem Gerät ersetzt.', m.elapsed);
+          }
+          m.image.close();
+          if (this.running) this.schedule();
+        }
+      };
+      this.worker.onerror = () => {
+        clearTimeout(startup);
+        reject(new Error('Der Hintergrundschutz ist auf diesem Gerät nicht verfügbar.'));
+        this.fail('Der Hintergrundschutz ist auf diesem Gerät nicht verfügbar.');
+      };
+      this.worker.postMessage({ type: 'init' });
+    });
+    return this.workerReady;
+  }
+  async start(deviceId?: string): Promise<void> {
+    this.pause();
+    const generation = ++this.generation;
+    this.update('loading', 'Hintergrundschutz wird vorbereitet …');
+    try {
+      if (
+        !window.isSecureContext ||
+        !navigator.mediaDevices?.getUserMedia ||
+        !this.canvas.captureStream ||
+        !window.OffscreenCanvas
+      )
+        throw new Error(
+          'Für die geschützte Kamera wird ein aktueller Browser über HTTPS benötigt.',
+        );
+      await this.prepare();
+      if (generation !== this.generation) return;
+      const raw = await navigator.mediaDevices.getUserMedia({
+        video: {
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 20, max: 24 },
+          ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+        },
+        audio: false,
+      });
+      if (generation !== this.generation) {
+        raw.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      this.raw = raw;
+      this.video.srcObject = raw;
+      await this.video.play();
+      if (generation !== this.generation) {
+        raw.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      this.running = true;
+      this.stream.getVideoTracks().forEach((t) => {
+        t.enabled = true;
+      });
+      this.schedule();
+    } catch (error) {
+      if (generation === this.generation)
+        this.fail(
+          error instanceof Error && error.name === 'NotAllowedError'
+            ? 'Kamerazugriff wurde nicht erlaubt. Du kannst ohne Kamera beitreten.'
+            : error instanceof Error
+              ? error.message
+              : 'Die Kamera konnte nicht gestartet werden.',
+        );
+      throw error;
+    }
+  }
+  get frameRate() {
+    if (this.participants > 16 && this.openMicrophones > 12) return this.highQuality ? 3 : 2;
+    return this.highQuality
+      ? this.crowded
+        ? 6
+        : this.participants > 8
+          ? 12
+          : 20
+      : this.participants > 8
+        ? 5
+        : 8;
+  }
+  private get crowded() {
+    return this.participants > 16 && this.openMicrophones > 4;
+  }
+  get bitrate() {
+    if (this.participants > 16 && this.openMicrophones > 12)
+      return this.highQuality ? 120_000 : 40_000;
+    return this.highQuality ? (this.crowded ? 180_000 : 500_000) : this.crowded ? 60_000 : 100_000;
+  }
+  private get outputWidth() {
+    return this.highQuality ? (this.crowded ? 384 : this.participants > 8 ? 640 : 1280) : 320;
+  }
+  private schedule() {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(
+      () => {
+        void this.frame();
+      },
+      Math.round(1000 / this.frameRate),
+    );
+  }
+  private async frame() {
+    if (!this.running || this.pending || this.video.readyState < 2) {
+      if (this.running) this.schedule();
+      return;
+    }
+    this.pending = true;
+    const generation = this.generation;
+    try {
+      const width = this.canvas.width;
+      const height = this.canvas.height;
+      // Preserve at least the model's native spatial detail while producing the
+      // smaller composed output only once, before it reaches all RTP senders.
+      const scale = Math.min(
+        1,
+        Math.max(
+          Math.min(width / this.video.videoWidth, height / this.video.videoHeight),
+          256 / Math.min(this.video.videoWidth, this.video.videoHeight),
+        ),
+      );
+      const image = await createImageBitmap(this.video, {
+        resizeWidth: Math.max(1, Math.round(this.video.videoWidth * scale)),
+        resizeHeight: Math.max(1, Math.round(this.video.videoHeight * scale)),
+      });
+      if (!this.running || generation !== this.generation) {
+        image.close();
+        this.pending = false;
+        return;
+      }
+      this.watchdog = setTimeout(
+        () => this.fail('Der Hintergrundschutz reagiert nicht. Die Kamera wurde angehalten.'),
+        8000,
+      );
+      this.worker?.postMessage({ type: 'frame', image, generation, width, height }, [image]);
+    } catch {
+      this.fail('Das Kamerabild konnte nicht sicher verarbeitet werden.');
+    }
+  }
+  private fail(message: string) {
+    this.pause();
+    this.worker?.terminate();
+    this.worker = undefined;
+    this.workerReady = undefined;
+    this.update('error', message);
+  }
+  private resize() {
+    const width = this.outputWidth;
+    if (this.canvas.width !== width) {
+      this.canvas.width = width;
+      this.canvas.height = (width * 9) / 16;
+      this.placeholder();
+    }
+  }
+  setQuality(microphoneOn: boolean) {
+    this.highQuality = microphoneOn;
+    this.resize();
+  }
+  setParticipantCount(count: number, openMicrophones = 0): boolean {
+    const before = `${this.outputWidth}:${this.frameRate}:${this.bitrate}`;
+    this.participants = count;
+    this.openMicrophones = openMicrophones;
+    this.resize();
+    return before !== `${this.outputWidth}:${this.frameRate}:${this.bitrate}`;
+  }
+  async setBackground(color: string, file?: Blob) {
+    const generation = ++this.backgroundGeneration;
+    this.background = color;
+    this.backgroundFile = file;
+    const worker = this.worker;
+    if (!worker) return;
+    const image = file ? await createImageBitmap(file) : undefined;
+    if (generation !== this.backgroundGeneration || this.worker !== worker) {
+      image?.close();
+      return;
+    }
+    worker.postMessage({ type: 'background', color, image }, image ? [image] : []);
+  }
+  pause() {
+    this.generation++;
+    this.running = false;
+    this.pending = false;
+    clearTimeout(this.timer);
+    clearTimeout(this.watchdog);
+    this.raw?.getTracks().forEach((t) => t.stop());
+    this.raw = undefined;
+    this.video.pause();
+    this.video.srcObject = null;
+    this.placeholder();
+    this.stream.getVideoTracks().forEach((t) => {
+      t.enabled = false;
+    });
+    this.update('idle', 'Die Kamera ist ausgeschaltet.');
+  }
+  dispose() {
+    this.backgroundGeneration++;
+    this.pause();
+    this.stream.getTracks().forEach((t) => t.stop());
+    this.worker?.terminate();
+  }
+}
