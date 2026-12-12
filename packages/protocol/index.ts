@@ -5,6 +5,8 @@ export const CERTIFICATE_SECONDS = 300;
 export const MESSAGE_SECONDS = 45;
 // A host's request to switch a microphone off is acted on right away or not at all.
 export const MUTE_SECONDS = 15;
+// Admin commands the server missed that a returning host may hand over with `auth`.
+export const MAX_CATCH_UP = 50;
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 // Only real strings: `UUID.test(String(x))` would also accept `["<uuid>"]`.
@@ -111,6 +113,8 @@ export type ServerMessage =
       iceServers: RTCIceServer[];
       // Random value for this one connection; the client signs it with its session key.
       challenge: string;
+      // Version of the room state the server holds; absent from older servers.
+      version?: number;
     }
   | { type: 'admit'; from: string; proof: string }
   | { type: 'renew'; from: string; token: string; certificate: string }

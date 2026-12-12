@@ -7,6 +7,7 @@ import { resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import { createHmac, randomUUID } from 'node:crypto';
 import {
+  MAX_CATCH_UP,
   MAX_PARTICIPANTS,
   UUID,
   cleanName,
@@ -16,6 +17,7 @@ import {
   roomState,
   sameState,
   type Admission,
+  type AdminCommand,
   type RoomInfo,
   type RoomState,
   type ServerMessage,
@@ -78,6 +80,11 @@ interface Client {
   lastSeen: number;
   messages: number;
   windowStart: number;
+}
+interface SignedCommand {
+  command: AdminCommand;
+  token: string;
+  stateToken: string | null;
 }
 const ERROR_TEXT: Record<string, string> = {
   auth: 'Der Link oder das Konferenzpasswort ist ungültig.',
@@ -182,6 +189,65 @@ export async function buildServer(options: ServerOptions = {}) {
     version: r.state.version,
     participants: rooms.get(r.id)?.size ?? 0,
   });
+  // Current hosts also sign the bare state of each admin command, which the server may
+  // keep: unlike the command it never contains a readable access token. Older hosts send
+  // none; their states remain valid but are restored without signature.
+  const verifyCommand = async (
+    room: StoredRoom,
+    token: unknown,
+    state: unknown,
+  ): Promise<SignedCommand> => {
+    if (typeof token !== 'string') throw new Error('invalid');
+    const command = await verifyAdmin(token, room.hostPublic, room.id);
+    if (state === undefined) return { command, token, stateToken: null };
+    if (
+      typeof state !== 'string' ||
+      state.length > 110_000 ||
+      !sameState(await verifyRoomState(state, room.hostPublic, room.id), command)
+    )
+      throw new Error('invalid');
+    return { command, token, stateToken: state };
+  };
+  // Applies a verified admin command of the host `self` only if it is the next version
+  // of the stored state and keeps every earlier revocation: a command that arrives late
+  // or twice can neither admit a removed participant again nor replace a newer state.
+  // Reads the room afresh and never awaits, so two sockets cannot take the same version.
+  const applyAdmin = ({ command, token, stateToken }: SignedCommand, id: string, self: string) => {
+    const room = store.get(id);
+    if (
+      !room ||
+      room.state.ended ||
+      command.version !== room.state.version + 1 ||
+      command.target === self ||
+      room.state.revoked.some((peer) => !command.revoked.includes(peer))
+    )
+      return false;
+    room.state = roomState(command);
+    room.stateToken = stateToken;
+    const rotated = command.action === 'remove' && !!command.accessToken;
+    if (rotated) room.accessHash = hashToken(command.accessToken!);
+    store.update(room);
+    const peers = rooms.get(id) ?? new Map<string, Client>();
+    // A removal carries the new access token in readable form. Only the host and
+    // participants it has admitted and not revoked may receive it. A host-signed
+    // admission counts even before `ready`: a guest just admitted, or returning
+    // after a network drop with proof of its session key.
+    for (const c of peers.values())
+      if (!rotated || c.host || (c.admission && !room.state.revoked.includes(c.id)))
+        send(c.socket, { type: 'admin', token });
+    if (command.action === 'remove' && command.target) {
+      const target = peers.get(command.target);
+      if (target) fail(target.socket, 'removed');
+    }
+    // Sockets without an admission authenticated with the old access token.
+    // They must authenticate again with the current one.
+    if (rotated)
+      for (const c of peers.values())
+        if (!c.host && !c.admission && c.id !== command.target)
+          c.socket.close(RETRY_LATER, 'reauthenticate');
+    if (command.ended) for (const c of peers.values()) c.socket.close(1000, 'ended');
+    return true;
+  };
 
   const tooMany = 'Zu viele Versuche. Bitte kurz warten.';
   await app.register(rateLimit, {
@@ -392,6 +458,40 @@ export async function buildServer(options: ServerOptions = {}) {
               });
               const host =
                 typeof m.hostToken === 'string' && matchesToken(m.hostToken, room.hostHash);
+              // A host that changed the room while its connection was down hands over the
+              // signed commands the server missed, oldest first, before its access token is
+              // checked: a removal in between has rotated that token. Commands the server
+              // already has are skipped; the first one that does not fit ends the catch-up.
+              if (host && Array.isArray(m.admin) && m.admin.length <= MAX_CATCH_UP) {
+                const missed: SignedCommand[] = [];
+                try {
+                  for (const entry of m.admin as ({ token?: unknown; state?: unknown } | null)[])
+                    missed.push(await verifyCommand(room, entry?.token, entry?.state));
+                } catch {
+                  /* The commands before an invalid one still apply. */
+                }
+                // Only a link that knows the access token valid now may move it on: as
+                // `accessToken`, as `accessBase` (the token before its first missed
+                // command) or inside a missed removal the server has already applied. A
+                // host link from before a removal stays locked out, signed commands or not.
+                const accessHash = store.get(room.id)?.accessHash ?? '';
+                const offered = [
+                  m.accessToken,
+                  m.accessBase,
+                  ...missed.map((s) => s.command.accessToken),
+                ];
+                if (!offered.some((t) => typeof t === 'string' && matchesToken(t, accessHash)))
+                  missed.length = 0;
+                for (const signed of missed) {
+                  const known = store.get(room.id)?.state;
+                  const { version } = signed.command;
+                  if (known && version < known.version) continue;
+                  if (known && version === known.version && sameState(known, signed.command))
+                    continue;
+                  if (!applyAdmin(signed, room.id, String(m.peer))) break;
+                }
+                Object.assign(room, store.get(room.id));
+              }
               if (
                 !isUuid(m.peer) ||
                 !isUuid(m.session) ||
@@ -500,6 +600,8 @@ export async function buildServer(options: ServerOptions = {}) {
                 iceServers: relayFor(client.id, current.expiresAt),
                 expiresAt: current.expiresAt,
                 challenge: client.challenge,
+                // Tells a returning host which of its commands the server still lacks.
+                version: current.state.version,
               });
               return;
             }
@@ -633,49 +735,8 @@ export async function buildServer(options: ServerOptions = {}) {
                 else fail(target.socket, 'denied');
               }
             } else if (m.type === 'admin' && client.host && typeof m.token === 'string') {
-              const command = await verifyAdmin(m.token, room.hostPublic, room.id);
-              if (command.version !== room.state.version + 1 || command.target === client.id) {
-                fail(socket, 'protocol', false);
-                return;
-              }
-              // Current hosts also sign the bare state, which the server may keep: unlike
-              // the command it never contains a readable access token. Older hosts send
-              // none; their states remain valid but are restored without signature.
-              let stateToken: string | null = null;
-              if (m.state !== undefined) {
-                if (
-                  typeof m.state !== 'string' ||
-                  m.state.length > 110_000 ||
-                  !sameState(await verifyRoomState(m.state, room.hostPublic, room.id), command)
-                ) {
-                  fail(socket, 'protocol', false);
-                  return;
-                }
-                stateToken = m.state;
-              }
-              room.state = roomState(command);
-              room.stateToken = stateToken;
-              const rotated = command.action === 'remove' && !!command.accessToken;
-              if (rotated) room.accessHash = hashToken(command.accessToken!);
-              store.update(room);
-              // A removal carries the new access token in readable form. Only the host and
-              // participants it has admitted and not revoked may receive it. A host-signed
-              // admission counts even before `ready`: a guest just admitted, or returning
-              // after a network drop with proof of its session key.
-              for (const c of peers.values())
-                if (!rotated || c.host || (c.admission && !room.state.revoked.includes(c.id)))
-                  send(c.socket, { type: 'admin', token: m.token });
-              if (command.action === 'remove' && command.target) {
-                const target = peers.get(command.target);
-                if (target) fail(target.socket, 'removed');
-              }
-              // Sockets without an admission authenticated with the old access token.
-              // They must authenticate again with the current one.
-              if (rotated)
-                for (const c of peers.values())
-                  if (!c.host && !c.admission && c.id !== command.target)
-                    c.socket.close(RETRY_LATER, 'reauthenticate');
-              if (command.ended) for (const c of peers.values()) c.socket.close(1000, 'ended');
+              const signed = await verifyCommand(room, m.token, m.state);
+              if (!applyAdmin(signed, room.id, client.id)) fail(socket, 'protocol', false);
             } else {
               fail(socket, 'protocol', false);
             }

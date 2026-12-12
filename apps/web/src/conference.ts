@@ -26,6 +26,7 @@ import {
   verifyWhiteboardClear,
 } from '../../../packages/protocol/crypto.ts';
 import {
+  MAX_CATCH_UP,
   TOKEN,
   chatMode,
   initialState,
@@ -293,6 +294,21 @@ export class Conference {
   private expiryTimer?: ReturnType<typeof setTimeout>;
   private adminQueue = Promise.resolve();
   private outgoingAdminQueue = Promise.resolve();
+  // Host only: commands this tab signed that the server has not confirmed yet, oldest
+  // first. They stay in the tab's storage, like the room state, and reach the server
+  // with the next authentication or after its `hello`, so it never falls behind.
+  private unsynced: AdminCommand[] = [];
+  // The access token the server held before the first of them. With it the server can
+  // tell this link from one that is outdated by a removal.
+  private accessBase = '';
+  // Signatures of unconfirmed commands, reused while they are fresh.
+  private signedCommands = new WeakMap<
+    AdminCommand,
+    { token: string; state: string; at: number }
+  >();
+  // The newest version the current signaling connection has, from its `hello` on.
+  private flushed = 0;
+  private flushQueue = Promise.resolve();
   // Version of a state restored without host signature, until a signed newer one arrives.
   private unverifiedVersion?: number;
   private waitingRequests = new Map<string, { request: AdmissionRequest; since: number }>();
@@ -444,6 +460,7 @@ export class Conference {
         expiresAt: Math.min(result.room.expiresAt, Date.now() + durationMinutes * 60_000),
       };
       this.state.host = true;
+      this.unsynced = [];
       // The server keeps this signed state; this tab keeps its own copy as well.
       this.adoptState(state);
       history.pushState(null, '', inviteUrl(this.invite, location.origin, true));
@@ -476,6 +493,12 @@ export class Conference {
   private async loadRoom() {
     if (!this.invite) return;
     this.state.stage = 'loading';
+    if (this.invite.hostPrivate) {
+      // Commands this tab could not hand over before a reload. A removal among them has
+      // rotated the access token in this link, which the server accepts only afterwards.
+      this.unsynced = this.loadPending();
+      await this.deliverPending();
+    }
     this.state.room = await this.json(
       await fetch(`/api/rooms/${this.invite.roomId}`, {
         headers: {
@@ -496,6 +519,7 @@ export class Conference {
         /* A new host device starts from the server's version, without restoring admissions. */
       }
       if (saved) this.roomState = saved;
+      this.serverHas(this.state.room!.version);
       const restored = await resolveHostState(this.state.room!, this.invite, saved);
       this.applyState(restored.state || this.roomState, restored.verified);
     }
@@ -655,9 +679,7 @@ export class Conference {
   }
   private connect() {
     if (this.stopped || !this.invite || !this.identity) return;
-    const socket = new WebSocket(
-      `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/api/rooms/${this.invite.roomId}/socket`,
-    );
+    const socket = new WebSocket(this.socketUrl(this.invite.roomId));
     this.socket = socket;
     socket.onopen = async () => {
       if (!this.invite || !this.identity) return;
@@ -673,6 +695,7 @@ export class Conference {
           resume: this.certificate
             ? await signRenewal(this.identity, this.invite.roomId)
             : undefined,
+          ...(this.state.host ? await this.handover() : {}),
         }),
       );
     };
@@ -732,6 +755,8 @@ export class Conference {
       this.state.signalOnline = true;
       this.reconnectAttempts = 0;
       this.state.hostOnline = this.state.host || !!message.hostPeer;
+      // An older server without version gets only commands signed from now on.
+      if (this.state.host) void this.resumeAdmin(message.version ?? this.roomState.version);
       for (const peer of message.peers) this.pendingPeers.set(peer.id, peer.certificate);
       if (!this.mesh) {
         this.mesh = new Mesh(
@@ -852,7 +877,7 @@ export class Conference {
       if (peer?.status !== 'connected') this.mesh?.remove(message.id);
       this.state.hostOnline =
         this.state.host || this.state.peers.some((p) => p.role === 'host' && p.id !== message.id);
-    } else if (message.type === 'admin') await this.acceptAdmin(message.token);
+    } else if (message.type === 'admin') await this.acceptAdmin(message.token, undefined, true);
     else if (message.type === 'ended') this.leave('Die Konferenz ist abgelaufen.');
     else if (message.type === 'error') {
       if (message.code === 'expired')
@@ -1078,27 +1103,186 @@ export class Conference {
       newSecret = randomSecret();
       command.secretHash = await secretHash(newSecret);
     }
-    const token = await signAdmin(this.invite, command);
-    // The server keeps only this signed state for a later host recovery, never the
-    // command with its readable access token.
-    const state = await signRoomState(this.invite, command);
+    const { token } = await this.signCommand(command);
     // Exclude the removed endpoint before sharing updated invitation material.
     if (target) {
       this.mesh?.applyRevocations(command.revoked);
       this.issued.delete(target);
     }
     this.mesh?.sendControl(token, newSecret, undefined, target);
-    this.send({ type: 'admin', token, state });
+    // Kept until the server confirms it. Without signaling connection it follows later.
+    if (!this.unsynced.length) this.accessBase = this.invite.accessToken;
+    this.unsynced.push(command);
+    this.storePending();
+    await this.flushAdmin();
+    const sent = this.flushed >= command.version;
     await this.acceptAdmin(token, newSecret);
+    // Ending the room closes this tab's connection; an end the server has not received
+    // yet is handed over separately.
+    if (command.ended && !sent) void this.deliverPending();
   }
-  private acceptAdmin(token: string, secret?: string): Promise<void> {
-    const task = this.adminQueue.then(() => this.processAdmin(token, secret));
+  // The server keeps only the signed bare state for a later host recovery, never the
+  // command with its readable access token. Signatures are valid for 45 seconds, so a
+  // command handed over later is signed again with the same content.
+  private async signCommand(command: AdminCommand) {
+    const known = this.signedCommands.get(command);
+    if (known && Date.now() - known.at < 20_000) return known;
+    const signed = {
+      token: await signAdmin(this.invite!, command),
+      state: await signRoomState(this.invite!, command),
+      at: Date.now(),
+    };
+    this.signedCommands.set(command, signed);
+    return signed;
+  }
+  // A new signaling connection holds `version`, including whatever came with the
+  // authentication. Commands signed since then follow in order.
+  private resumeAdmin(version: number) {
+    this.flushed = version;
+    this.serverHas(version);
+    return this.flushAdmin();
+  }
+  // Sends the unconfirmed commands this signaling connection does not have yet, in order.
+  private flushAdmin(): Promise<void> {
+    const task = this.flushQueue.then(async () => {
+      const socket = this.socket;
+      for (const command of this.unsynced) {
+        if (!this.state.signalOnline || command.version <= this.flushed) continue;
+        const { token, state } = await this.signCommand(command);
+        // A new connection gets them after its own `hello`.
+        if (this.socket !== socket || !this.state.signalOnline) return;
+        this.send({ type: 'admin', token, state });
+        this.flushed = command.version;
+      }
+    });
+    // A failure leaves the command for the next authentication.
+    this.flushQueue = task.catch(() => {});
+    return this.flushQueue;
+  }
+  // Unconfirmed commands for an authentication, oldest first, as many as fit into it.
+  private async signPending() {
+    if (!this.unsynced.length || !this.invite?.hostPrivate) return undefined;
+    const entries: { token: string; state: string }[] = [];
+    let size = 0;
+    for (const command of this.unsynced.slice(0, MAX_CATCH_UP)) {
+      const { token, state } = await this.signCommand(command);
+      size += token.length + state.length;
+      if (size > 100_000) break;
+      entries.push({ token, state });
+    }
+    return entries;
+  }
+  // The part of an authentication that hands over unconfirmed commands, if any.
+  private async handover() {
+    const admin = await this.signPending();
+    return admin ? { admin, accessBase: this.accessBase } : {};
+  }
+  // The server holds `version`: commands up to it need not be handed over again.
+  private serverHas(version: number) {
+    const left = this.unsynced.filter((c) => c.version > version);
+    if (left.length === this.unsynced.length) return;
+    // A confirmed removal has moved the server's access token on.
+    for (const c of this.unsynced)
+      if (c.version <= version && c.action === 'remove' && c.accessToken)
+        this.accessBase = c.accessToken;
+    this.unsynced = left;
+    this.storePending();
+  }
+  private storePending() {
+    if (!this.invite) return;
+    const key = `vidconfer-pending:${this.invite.roomId}`;
+    try {
+      if (this.unsynced.length)
+        sessionStorage.setItem(
+          key,
+          JSON.stringify({ base: this.accessBase, commands: this.unsynced }),
+        );
+      else sessionStorage.removeItem(key);
+    } catch {
+      /* Without storage they are still handed over while this page stays open. */
+    }
+  }
+  private loadPending(): AdminCommand[] {
+    if (!this.invite) return [];
+    try {
+      const value = JSON.parse(
+        sessionStorage.getItem(`vidconfer-pending:${this.invite.roomId}`) || 'null',
+      );
+      if (!value || typeof value.base !== 'string' || !Array.isArray(value.commands)) return [];
+      this.accessBase = value.base;
+      return (value.commands as AdminCommand[])
+        .filter((c) => isRoomState(c) && c.room === this.invite!.roomId)
+        .sort((a, b) => a.version - b.version);
+    } catch {
+      return [];
+    }
+  }
+  // Hands the unconfirmed commands to the server over a short-lived connection: after
+  // the host ended the room without signaling connection, and before a reload restores
+  // the room. The server applies them during the authentication; the reply shows how far.
+  private deliverPending(): Promise<void> {
+    const invite = this.invite;
+    if (!invite?.hostToken || !invite.hostPrivate || !this.unsynced.length)
+      return Promise.resolve();
+    return new Promise((resolve) => {
+      let socket: WebSocket;
+      try {
+        socket = new WebSocket(this.socketUrl(invite.roomId));
+      } catch {
+        resolve();
+        return;
+      }
+      const finish = () => {
+        clearTimeout(timer);
+        socket.onclose = socket.onerror = socket.onmessage = null;
+        socket.close();
+        resolve();
+      };
+      const timer = setTimeout(finish, 8000);
+      socket.onopen = async () => {
+        try {
+          socket.send(
+            JSON.stringify({
+              type: 'auth',
+              peer: crypto.randomUUID(),
+              session: crypto.randomUUID(),
+              accessToken: invite.accessToken,
+              hostToken: invite.hostToken,
+              ...(await this.handover()),
+            }),
+          );
+        } catch {
+          finish();
+        }
+      };
+      socket.onmessage = (event) => {
+        try {
+          const message = JSON.parse(String(event.data)) as ServerMessage;
+          if (message.type === 'hello' && typeof message.version === 'number')
+            this.serverHas(message.version);
+          // An ended or expired room needs nothing more.
+          else if (message.type === 'error' && message.code === 'expired') this.serverHas(Infinity);
+        } catch {
+          /* Whatever is left follows with the next authentication. */
+        }
+        finish();
+      };
+      socket.onclose = socket.onerror = finish;
+    });
+  }
+  private socketUrl(roomId: string) {
+    return `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/api/rooms/${roomId}/socket`;
+  }
+  private acceptAdmin(token: string, secret?: string, fromServer = false): Promise<void> {
+    const task = this.adminQueue.then(() => this.processAdmin(token, secret, fromServer));
     this.adminQueue = task.catch(() => {});
     return task;
   }
-  private async processAdmin(token: string, secret?: string) {
+  private async processAdmin(token: string, secret?: string, fromServer = false) {
     if (!this.invite) return;
     const command = await verifyAdmin(token, this.invite.hostPublic, this.invite.roomId);
+    // The server passes on only commands it has applied.
+    if (fromServer && this.state.host) this.serverHas(command.version);
     if (!this.validateState(command)) return;
     const fresh = command.version > this.roomState.version;
     let secretChanged = false;
@@ -1884,6 +2068,7 @@ export class Conference {
     this.resetWhiteboard();
     this.resetMutes();
     this.issued.clear();
+    this.unsynced = [];
     this.joined = false;
     this.state.host = false;
     this.state.password = '';

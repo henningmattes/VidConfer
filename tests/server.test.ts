@@ -32,8 +32,8 @@ import {
 
 const origin = 'http://localhost:4310';
 const initial: RoomState = { version: 0, locked: false, ended: false, revoked: [] };
-async function fixture(password = '') {
-  const app = await buildServer({ database: ':memory:', origins: [origin] });
+async function fixture(password = '', database = ':memory:') {
+  const app = await buildServer({ database, origins: [origin] });
   const keys = await createHostKeys();
   const response = await app.inject({
     method: 'POST',
@@ -818,6 +818,253 @@ test('the server keeps only the host-signed room state and gives it only to the 
   } finally {
     sockets.forEach((s) => s.socket.terminate());
     await f.app.close();
+  }
+});
+const signed = async (f: Fixture, command: AdminCommand) => ({
+  token: await signAdmin(f.invite, command),
+  state: await signRoomState(f.invite, command),
+});
+test('a host that was offline hands over the missed commands, rotations included, when it returns', async () => {
+  const f = await fixture();
+  const sockets: ReturnType<typeof client>[] = [];
+  try {
+    const host = await createIdentity('Host');
+    const h1 = await connect(f, sockets, host, {}, true);
+    assert.equal((await h1.wait('hello')).version, 0);
+    await h1.ready(host, await admission(f, host, 'host'));
+    const stays = await createIdentity('Stays');
+    const s = await connect(f, sockets, stays);
+    await s.wait('hello');
+    await s.ready(stays, await admission(f, stays, 'guest'));
+    await h1.wait('peer');
+    const removed = await createIdentity('Removed');
+    const r = await connect(f, sockets, removed);
+    await r.wait('hello');
+    await r.ready(removed, await admission(f, removed, 'guest'));
+    await h1.wait('peer');
+    const lurker = await connect(f, sockets, await createIdentity('Lurker'));
+    await lurker.wait('hello');
+
+    // The host's signaling connection drops. Meanwhile it removes a participant, which
+    // rotates the access token in its link, and locks the room.
+    h1.socket.terminate();
+    await s.wait('left');
+    const room = f.invite.roomId;
+    const oldToken = f.invite.accessToken;
+    const removal: AdminCommand = {
+      ...initial,
+      room,
+      version: 1,
+      action: 'remove',
+      target: removed.id,
+      revoked: [removed.id],
+      accessToken: randomSecret(),
+      secretHash: await secretHash(randomSecret()),
+    };
+    const lock: AdminCommand = { ...removal, version: 2, action: 'lock', locked: true };
+    delete lock.target;
+    delete lock.accessToken;
+    delete lock.secretHash;
+    f.invite.accessToken = removal.accessToken!;
+    // The server, still at version 0, does not know the new token yet.
+    const early = await connect(f, sockets, host, {}, true);
+    assert.equal((await early.wait('error')).code, 'auth');
+    const missed = [await signed(f, removal), await signed(f, lock)];
+    // Nor does it take them from a link that cannot show the token the server holds.
+    const unanchored = await connect(f, sockets, host, { admin: missed }, true);
+    assert.equal((await unanchored.wait('error')).code, 'auth');
+    assert.equal((await hostInfo(f, oldToken)).state.version, 0);
+    // The host names the token from before its first missed command.
+    const h2 = await connect(f, sockets, host, { admin: missed, accessBase: oldToken }, true);
+    assert.equal((await h2.wait('hello')).version, 2);
+    // Passed on with the usual rules: the new token only to admitted participants.
+    assert.equal((await r.wait('error')).code, 'removed');
+    assert.equal(await lurker.closed, 1013);
+    assert.ok(!types(r).includes('admin'));
+    assert.ok(!types(lurker).includes('admin'));
+    await s.wait('admin');
+    await s.wait('admin');
+    const info = await hostInfo(f);
+    assert.equal(info.state.version, 2);
+    assert.equal(info.state.locked, true);
+    assert.deepEqual(info.state.revoked, [removed.id]);
+    assert.equal((await verifyRoomState(info.stateToken, f.invite.hostPublic, room)).locked, true);
+    const stale = await connect(f, sockets, await createIdentity('Stale'), {
+      accessToken: oldToken,
+    });
+    assert.equal((await stale.wait('error')).code, 'auth');
+
+    // Handed over twice: the server keeps its state and passes nothing on again.
+    h2.send({ type: 'admin', ...missed[1] });
+    assert.equal((await h2.wait('error')).code, 'protocol');
+    h2.socket.terminate();
+    await s.wait('left');
+    const h3 = await connect(f, sockets, host, { admin: missed }, true);
+    assert.equal((await h3.wait('hello')).version, 2);
+    await h3.ready(host, await admission(f, host, 'host'));
+    await s.wait('peer');
+    assert.equal(types(s).filter((t) => t === 'admin').length, 2);
+
+    // A host link from before the removal holds the host key, but not the current token:
+    // a removal it signs itself, with a token of its own choice, does not get it back in.
+    const takeover: AdminCommand = {
+      ...lock,
+      version: 3,
+      action: 'remove',
+      target: stays.id,
+      revoked: [removed.id, stays.id],
+      accessToken: randomSecret(),
+      secretHash: await secretHash(randomSecret()),
+    };
+    const outdated = await connect(
+      f,
+      sockets,
+      await createIdentity('Outdated host link'),
+      {
+        accessToken: takeover.accessToken,
+        accessBase: oldToken,
+        admin: [await signed(f, takeover)],
+      },
+      true,
+    );
+    assert.equal((await outdated.wait('error')).code, 'auth');
+    assert.equal((await hostInfo(f)).state.version, 2);
+    assert.equal(s.socket.readyState, WebSocket.OPEN);
+  } finally {
+    sockets.forEach((s) => s.socket.terminate());
+    await f.app.close();
+  }
+});
+test('commands handed over late or twice cannot readmit anyone or turn back a newer state', async () => {
+  const f = await fixture();
+  const sockets: ReturnType<typeof client>[] = [];
+  try {
+    const host = await createIdentity('Host');
+    const h1 = await connect(f, sockets, host, {}, true);
+    await h1.wait('hello');
+    const room = f.invite.roomId;
+    const target = crypto.randomUUID();
+    const removal: AdminCommand = {
+      ...initial,
+      room,
+      version: 1,
+      action: 'remove',
+      target,
+      revoked: [target],
+      accessToken: randomSecret(),
+      secretHash: await secretHash(randomSecret()),
+    };
+    h1.send({ type: 'admin', ...(await signed(f, removal)) });
+    await h1.wait('admin');
+    f.invite.accessToken = removal.accessToken!;
+    // Sees when the server has noticed that a host connection dropped.
+    const watcher = await createIdentity('Watcher');
+    const w = await connect(f, sockets, watcher);
+    await w.wait('hello');
+    await w.ready(watcher, await admission(f, watcher, 'guest'));
+    // Signed from a state before the removal, for example in another tab of the host link.
+    const forgetful: AdminCommand = { ...initial, room, version: 2, action: 'lock', locked: true };
+    h1.send({ type: 'admin', ...(await signed(f, forgetful)) });
+    assert.equal((await h1.wait('error')).code, 'protocol');
+    h1.socket.terminate();
+    await w.wait('left');
+    const h2 = await connect(f, sockets, host, { admin: [await signed(f, forgetful)] }, true);
+    assert.equal((await h2.wait('hello')).version, 1);
+    let info = await hostInfo(f);
+    assert.deepEqual(info.state.revoked, [target]);
+    assert.equal(info.state.locked, false);
+
+    // Another command of a version the server already has ends the catch-up: the next
+    // one is not applied either, although its version would fit.
+    const lock: AdminCommand = { ...forgetful, revoked: [target] };
+    h2.send({ type: 'admin', ...(await signed(f, lock)) });
+    await h2.wait('admin');
+    const fork: AdminCommand = { ...lock, action: 'chat', locked: false, chat: 'host' };
+    const next: AdminCommand = { ...fork, version: 3, action: 'whiteboard', whiteboard: 'off' };
+    h2.socket.terminate();
+    await w.wait('left');
+    const h3 = await connect(
+      f,
+      sockets,
+      host,
+      { admin: [await signed(f, fork), await signed(f, next)] },
+      true,
+    );
+    assert.equal((await h3.wait('hello')).version, 2);
+    info = await hostInfo(f);
+    assert.equal(info.state.locked, true);
+    assert.equal(info.state.chat, undefined);
+    assert.equal(info.state.whiteboard, undefined);
+
+    // Invalid or foreign handovers change nothing; without the host token none is read.
+    const other = await createHostKeys();
+    const foreign = { ...f.invite, hostPrivate: other.privateKey };
+    const unlock: AdminCommand = { ...lock, version: 3, action: 'unlock', locked: false };
+    h3.socket.terminate();
+    await w.wait('left');
+    const h4 = await connect(
+      f,
+      sockets,
+      host,
+      {
+        admin: [
+          { token: await signAdmin(foreign, unlock), state: await signRoomState(foreign, unlock) },
+        ],
+      },
+      true,
+    );
+    assert.equal((await h4.wait('hello')).version, 2);
+    const guest = await connect(f, sockets, await createIdentity('Guest'), {
+      admin: [await signed(f, unlock)],
+    });
+    assert.equal((await guest.wait('error')).code, 'locked');
+    assert.equal((await hostInfo(f)).state.locked, true);
+  } finally {
+    sockets.forEach((s) => s.socket.terminate());
+    await f.app.close();
+  }
+});
+test('after a server restart a returning host hands over what it missed, an end included', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vidconfer-catch-up-'));
+  const database = join(dir, 'rooms.sqlite');
+  let f = await fixture('', database);
+  const sockets: ReturnType<typeof client>[] = [];
+  try {
+    const host = await createIdentity('Host');
+    const h = await connect(f, sockets, host, {}, true);
+    await h.wait('hello');
+    h.socket.terminate();
+    await f.app.close();
+    const app = await buildServer({ database, origins: [origin] });
+    f = { ...f, app, address: await app.listen({ port: 0, host: '127.0.0.1' }) };
+    const guest = await createIdentity('Guest');
+    const g = await connect(f, sockets, guest);
+    await g.wait('hello');
+    await g.ready(guest, await admission(f, guest, 'guest'));
+    // Meanwhile the host locked the room and ended it. Its tab has left the room and
+    // hands both over with a short connection of its own.
+    const room = f.invite.roomId;
+    const lock: AdminCommand = { ...initial, room, version: 1, action: 'lock', locked: true };
+    const end: AdminCommand = { ...lock, version: 2, action: 'end', ended: true };
+    const handover = await connect(
+      f,
+      sockets,
+      await createIdentity('Host tab'),
+      { admin: [await signed(f, lock), await signed(f, end)] },
+      true,
+    );
+    assert.equal((await handover.wait('error')).code, 'expired');
+    assert.equal(await g.closed, 1000);
+    assert.equal(types(g).filter((t) => t === 'admin').length, 2);
+    const gone = await f.app.inject({
+      url: `/api/rooms/${room}`,
+      headers: { 'x-room-access': f.invite.accessToken, 'x-host-access': f.invite.hostToken! },
+    });
+    assert.equal(gone.statusCode, 404);
+  } finally {
+    sockets.forEach((s) => s.socket.terminate());
+    await f.app.close();
+    await rm(dir, { recursive: true, force: true });
   }
 });
 test('waiting-room notices and denials pass only from the host socket to guests it has not admitted', async () => {

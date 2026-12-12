@@ -37,6 +37,9 @@ async function hostConference(waitingRoom: boolean) {
   c.state.host = true;
   c.state.room = room({ ...initialState(), version: 1 }, invite.roomId);
   c.stopped = false;
+  // Connected to the server, which holds the same version.
+  c.state.signalOnline = true;
+  c.flushed = 1;
   c.roomState = { ...initialState(), version: 1, waitingRoom };
   c.syncSettings();
   const sent: any[] = [];
