@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>VidConfer SFU-Prototyp</title>
+    <style>
+      body { font-family: system-ui, sans-serif; margin: 1rem; background: #111; color: #eee; }
+      header { display: flex; gap: 1rem; align-items: baseline; flex-wrap: wrap; }
+      #status { font-weight: 600; }
+      #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 0.75rem; margin-top: 1rem; }
+      .tile { background: #222; border-radius: 6px; padding: 0.4rem; }
+      .tile video { width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 4px; }
+      .tile .meta { font-size: 0.8rem; display: flex; justify-content: space-between; gap: 0.5rem; }
+      .tile button { font-size: 0.75rem; }
+      .local video { outline: 2px solid #4a8; }
+      code { color: #9cf; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1 style="font-size: 1.1rem; margin: 0">SFU-Prototyp (SFrame E2EE)</h1>
+      <span>Status: <span id="status">init</span></span>
+      <span>Raum: <code id="room"></code></span>
+      <span>KID: <code id="kid"></code></span>
+      <span>Modus: <code id="mode"></code></span>
+    </header>
+    <p style="font-size: 0.85rem; opacity: 0.8">
+      Aufruf: <code>/?room=demo&amp;name=anna#key=&lt;32 Hex-Zeichen&gt;</code>. Der Schlüssel steht im Fragment und
+      erreicht den Server nie. Fester Testschlüssel, keine Schlüsselverteilung.
+    </p>
+    <div id="grid"></div>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
