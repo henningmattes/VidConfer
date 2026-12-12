@@ -25,6 +25,11 @@ cxx = "=1.0.198"
 ureq = { version = "=2.12.1", default-features = false, features = ["native-tls", "json"] }
 native-tls = "=0.2.14"
 url = "=2.5.9"
+# Background replacement: the selfie segmentation model runs in pure Rust (no C++ runtime,
+# links with the static CRT), own background pictures are decoded with `image`.
+tract-onnx = { version = "=0.23.11", default-features = false }
+sha2 = "=0.10.9"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "=0.62.2", features = [

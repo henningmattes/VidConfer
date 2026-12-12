@@ -11,6 +11,7 @@
 //! encrypted packets. The browser's P2P mode uses no SFrame/insertable streams, so neither
 //! does this client.
 
+pub mod background;
 pub mod camera;
 #[cfg(test)]
 mod compat_tests;
@@ -56,13 +57,15 @@ impl Shared {
 
 pub struct EngineOptions {
     pub media: MediaOptions,
-    /// Camera processor (the place for a later background replacement).
+    /// Camera processor, used when `background` is not set.
     pub processor: media::ProcessorFactory,
+    /// Background replacement; its processor then handles every camera frame.
+    pub background: Option<Arc<background::Background>>,
 }
 
 impl Default for EngineOptions {
     fn default() -> Self {
-        EngineOptions { media: MediaOptions::default(), processor: Arc::new(|| Box::new(media::PassThrough)) }
+        EngineOptions { media: MediaOptions::default(), processor: Arc::new(|| Box::new(media::PassThrough)), background: None }
     }
 }
 
@@ -74,6 +77,7 @@ pub struct Engine {
     runtime: tokio::runtime::Runtime,
     factory: PeerConnectionFactory,
     media: Arc<LocalMedia>,
+    background: Option<Arc<background::Background>>,
     shared: Arc<Shared>,
     link: Mutex<Option<Link>>,
     call: Mutex<Option<Call>>,
@@ -90,18 +94,20 @@ impl Engine {
             .build()
             .expect("tokio runtime");
         let factory = PeerConnectionFactory::default();
-        let media = LocalMedia::new(
-            factory.clone(),
-            options.media,
-            runtime.handle().clone(),
-            repaint.clone(),
-            options.processor,
-        );
+        let processor = match &options.background {
+            Some(background) => {
+                background.set_on_change(repaint.clone());
+                background.processor_factory()
+            }
+            None => options.processor,
+        };
+        let media = LocalMedia::new(factory.clone(), options.media, runtime.handle().clone(), repaint.clone(), processor);
         let shared = Arc::new(Shared { view: Mutex::new(View::default()), repaint });
         let engine = Arc::new(Engine {
             runtime,
             factory,
             media,
+            background: options.background,
             shared,
             link: Mutex::new(None),
             call: Mutex::new(None),
@@ -113,6 +119,11 @@ impl Engine {
 
     pub fn media(&self) -> &Arc<LocalMedia> {
         &self.media
+    }
+
+    /// The background replacement, if the engine was created with one.
+    pub fn background(&self) -> Option<&Arc<background::Background>> {
+        self.background.as_ref()
     }
 
     pub fn shared(&self) -> &Arc<Shared> {
