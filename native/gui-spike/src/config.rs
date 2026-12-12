@@ -91,6 +91,11 @@ pub struct Config {
     /// Start synthetic sources (tests switch them off for determinism).
     pub sources: bool,
     pub bench: Option<Bench>,
+    /// Save a PNG of the window after `screenshot_after` seconds, then close.
+    pub screenshot: Option<PathBuf>,
+    pub screenshot_after: f32,
+    /// Open the "Für alle beenden" dialog at start (for screenshots).
+    pub open_dialog: bool,
 }
 
 impl Default for Config {
@@ -113,6 +118,9 @@ impl Default for Config {
             force_accesskit: false,
             sources: true,
             bench: None,
+            screenshot: None,
+            screenshot_after: 4.0,
+            open_dialog: false,
         }
     }
 }
@@ -136,6 +144,8 @@ vidconfer-gui-spike [Optionen]
   --warmup SEK            Wartezeit vor dem Messfenster (Standard: 8)
   --report DATEI          JSON-Bericht (Standard: bench.json)
   --label TEXT            Bezeichnung des Laufs im Bericht
+  --screenshot DATEI.png  Nach --screenshot-after Sekunden (Standard: 4) Bild speichern und beenden
+  --dialog                Dialog „Konferenz für alle beenden?“ beim Start öffnen
 ";
 
 impl Config {
@@ -178,6 +188,9 @@ impl Config {
                 "--warmup" => warmup = num(&value("--warmup")?)?,
                 "--report" => report = PathBuf::from(value("--report")?),
                 "--label" => label = value("--label")?,
+                "--screenshot" => cfg.screenshot = Some(PathBuf::from(value("--screenshot")?)),
+                "--screenshot-after" => cfg.screenshot_after = num(&value("--screenshot-after")?)?,
+                "--dialog" => cfg.open_dialog = true,
                 "-h" | "--help" => return Err(USAGE.to_owned()),
                 other => return Err(format!("unbekannte Option {other}\n\n{USAGE}")),
             }

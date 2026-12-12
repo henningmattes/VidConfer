@@ -7,6 +7,7 @@ pub mod convert;
 pub mod cpu_video;
 pub mod gpu_video;
 pub mod icons;
+pub mod png;
 pub mod stats;
 pub mod synth;
 pub mod theme;

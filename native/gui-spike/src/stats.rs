@@ -144,6 +144,27 @@ pub fn process_sample() -> ProcessSample {
     ProcessSample::default()
 }
 
+/// (idle, busy) CPU time of the whole machine, summed over all logical CPUs.
+#[cfg(windows)]
+pub fn system_times() -> (Duration, Duration) {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    let ft = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut idle, mut kernel, mut user) = (zero, zero, zero);
+    // SAFETY: valid out pointers. Kernel time includes idle time.
+    unsafe {
+        GetSystemTimes(&mut idle, &mut kernel, &mut user);
+    }
+    let (idle, total) = (ft(idle), ft(kernel) + ft(user));
+    (Duration::from_nanos(idle * 100), Duration::from_nanos(total.saturating_sub(idle) * 100))
+}
+
+#[cfg(not(windows))]
+pub fn system_times() -> (Duration, Duration) {
+    (Duration::ZERO, Duration::ZERO)
+}
+
 /// Everything the bench report contains besides the frame series.
 #[derive(Clone, Debug, Default)]
 pub struct ReportMeta {
@@ -165,6 +186,8 @@ pub struct ReportMeta {
     pub accesskit: bool,
     pub duration_s: f64,
     pub cpu_time_s: f64,
+    /// Load of the whole machine during the window (all processes, all logical CPUs).
+    pub system_cpu_pct: f64,
     pub working_set_mb: Summary,
     pub private_mb: Summary,
     pub peak_working_set_mb: f64,
@@ -204,6 +227,7 @@ pub fn report_json(meta: &ReportMeta, stats: &FrameStats) -> String {
         "  \"process_cpu_pct_of_machine\": {:.2},",
         cpu_pct_core / meta.logical_cpus.max(1) as f64
     );
+    let _ = writeln!(s, "  \"system_cpu_pct_all_processes\": {:.1},", meta.system_cpu_pct);
     let _ = writeln!(s, "  \"working_set_mb\": {},", meta.working_set_mb.json());
     let _ = writeln!(s, "  \"private_mb\": {},", meta.private_mb.json());
     let _ = writeln!(s, "  \"peak_working_set_mb\": {:.1},", meta.peak_working_set_mb);

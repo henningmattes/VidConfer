@@ -92,6 +92,7 @@ struct BenchRun {
     cfg: Bench,
     since: Option<Instant>,
     cpu0: ProcessSample,
+    sys0: (Duration, Duration),
     totals0: HubTotals,
     tex_alloc0: u64,
     ws_mb: Vec<f32>,
@@ -130,6 +131,8 @@ pub struct SpikeApp {
     bench: Option<BenchRun>,
     size_fixed: bool,
     frame_no: u64,
+    screenshot_requested: bool,
+    screenshot_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SpikeApp {
@@ -220,6 +223,7 @@ impl SpikeApp {
             cfg: b,
             since: None,
             cpu0: ProcessSample::default(),
+            sys0: (Duration::ZERO, Duration::ZERO),
             totals0: HubTotals::default(),
             tex_alloc0: 0,
             ws_mb: Vec::new(),
@@ -265,7 +269,17 @@ impl SpikeApp {
             bench,
             size_fixed: false,
             frame_no: 0,
+            screenshot_requested: false,
+            screenshot_done: Default::default(),
         }
+        .with_start_dialog()
+    }
+
+    fn with_start_dialog(mut self) -> Self {
+        if self.cfg.open_dialog {
+            self.open_dialog(Dialog::EndForAll, Id::unique("start"));
+        }
+        self
     }
 
     pub fn render_path(&self) -> RenderPath {
@@ -442,7 +456,9 @@ impl SpikeApp {
             info_rect,
             egui::Label::new(RichText::new(info).size(10.0).color(MUTED)).selectable(false),
         );
-        painter.circle_filled(pos2(r.rect.left() - 8.0, r.rect.center().y), 2.5, STATUS_DOT);
+        // `ui.put` centres the label; the dot goes in front of the actual text.
+        let text_w = painter.layout_no_wrap(format!("{elapsed}  |  {count} Teilnehmer"), font(10.0), MUTED).size().x;
+        painter.circle_filled(pos2(r.rect.center().x - text_w / 2.0 - 8.0, r.rect.center().y), 2.5, STATUS_DOT);
 
         // Security badge.
         let badge_text = "Direkt & verschlüsselt";
@@ -588,12 +604,12 @@ impl SpikeApp {
                 .fill(LEAVE)
                 .corner_radius(10.0)
                 .min_size(vec2(118.0, 39.0));
-                if ui.add(leave).clicked() {
+                if button(ui, leave, 10.0).clicked() {
                     self.notify("Prototyp: Verlassen ist hier ohne Funktion.");
                 }
                 let end = egui::Button::new(RichText::new("Für alle beenden").size(9.0).color(END_ROOM))
                     .frame(false);
-                let r = ui.add(end);
+                let r = button(ui, end, 4.0);
                 if r.clicked() {
                     self.open_dialog(Dialog::EndForAll, r.id);
                 }
@@ -640,7 +656,7 @@ impl SpikeApp {
             .stroke(egui::Stroke::new(1.0, PRIMARY_BORDER))
             .corner_radius(11.0)
             .min_size(vec2(ui.available_width(), 40.0));
-        if ui.add(invite).clicked() {
+        if button(ui, invite, 11.0).clicked() {
             self.notify("Einladungslink kopiert.");
         }
         let lock_text = if self.locked { "Raum wieder öffnen" } else { "Raum für neue Teilnehmer sperren" };
@@ -649,7 +665,7 @@ impl SpikeApp {
             .stroke(egui::Stroke::new(1.0, quiet_panel_border()))
             .corner_radius(11.0)
             .min_size(vec2(ui.available_width(), 36.0));
-        if ui.add(lock).clicked() {
+        if button(ui, lock, 11.0).clicked() {
             self.locked = !self.locked;
             self.notify(if self.locked { "Der Raum ist für neue Teilnehmer gesperrt." } else { "Der Raum ist wieder offen." });
         }
@@ -735,14 +751,18 @@ impl SpikeApp {
             if n > 0 { Icon::Screen } else { Icon::Video },
             SHARED_HEADER,
         );
-        ui.put(
-            Rect::from_min_size(pos2(header.left() + 23.0, header.top()), vec2(200.0, 22.0)),
-            egui::Label::new(RichText::new(title).size(10.0).color(SHARED_HEADER)).selectable(false),
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(Rect::from_min_size(pos2(header.left() + 23.0, header.top()), vec2(200.0, 22.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| ui.add(egui::Label::new(RichText::new(title).size(10.0).color(SHARED_HEADER)).selectable(false)),
         );
         if self.focus_tile.is_some() {
             let r = Rect::from_min_size(pos2(header.right() - 150.0, header.top()), vec2(150.0, 22.0));
             let b = egui::Button::new(RichText::new("Großansicht schließen").size(9.0).color(SHARED_HEADER)).frame(false);
-            if ui.put(r, b).clicked() {
+            let resp = ui.put(r, b);
+            focus_ring(ui.painter(), &resp, resp.rect, 4.0);
+            if resp.clicked() {
                 self.focus_tile = None;
             }
         }
@@ -844,11 +864,12 @@ impl SpikeApp {
         );
         p.rect_filled(name_rect, 5.0, name_bg());
         p.galley(name_rect.min + pad, g, NAME_TEXT);
-        if is_self && !compact {
-            let r = p.text(pos2(rect.left() + m + 6.0, rect.top() + m + 3.0), Align2::LEFT_TOP, "Du", font(9.0), SELF_TEXT);
-            let badge = r.expand2(vec2(6.0, 3.0));
+        if is_self {
+            let size = if compact { 8.0 } else { 9.0 };
+            let g = p.layout_no_wrap("Du".into(), font(size), SELF_TEXT);
+            let badge = Rect::from_min_size(pos2(rect.left() + m, rect.top() + m), g.size() + vec2(10.0, 5.0));
             p.rect(badge, 5.0, self_bg(), egui::Stroke::new(1.0, self_border()), StrokeKind::Inside);
-            p.text(pos2(rect.left() + m + 6.0, rect.top() + m + 3.0), Align2::LEFT_TOP, "Du", font(9.0), SELF_TEXT);
+            p.galley(badge.min + vec2(5.0, 2.5), g, SELF_TEXT);
         }
         if resp.hovered() || resp.has_focus() {
             let s = if compact { 20.0 } else { 28.0 };
@@ -889,7 +910,9 @@ impl SpikeApp {
                 .fill(stop_bg())
                 .stroke(egui::Stroke::new(1.0, stop_border()))
                 .corner_radius(6.0);
-            if ui.put(r, b).clicked() {
+            let resp = ui.put(r, b);
+            focus_ring(ui.painter(), &resp, resp.rect.expand(1.0), 7.0);
+            if resp.clicked() {
                 self.set_share(share, false);
             }
         }
@@ -999,7 +1022,7 @@ impl SpikeApp {
                         .fill(LEAVE)
                         .corner_radius(11.0)
                         .min_size(vec2(0.0, 44.0));
-                    if ui.add(ok).clicked() {
+                    if button(ui, ok, 11.0).clicked() {
                         action = Some(true);
                     }
                     let cancel = egui::Button::new(RichText::new("Abbrechen").size(13.0).color(QUIET_TEXT))
@@ -1007,7 +1030,7 @@ impl SpikeApp {
                         .stroke(egui::Stroke::new(1.0, LINE))
                         .corner_radius(11.0)
                         .min_size(vec2(0.0, 44.0));
-                    let c = ui.add(cancel);
+                    let c = button(ui, cancel, 11.0);
                     if just_opened {
                         // Safe default focus, as with the browser's <dialog>.
                         c.request_focus();
@@ -1110,16 +1133,39 @@ impl SpikeApp {
     // -----------------------------------------------------------------------------------------
     // Measurement
 
+    fn screenshot(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.cfg.screenshot.clone() else { return };
+        ctx.request_repaint_after(Duration::from_millis(250));
+        if !self.screenshot_requested && self.started.elapsed().as_secs_f32() >= self.cfg.screenshot_after {
+            self.screenshot_requested = true;
+            let done = self.screenshot_done.clone();
+            let repaint = ctx.clone();
+            ctx.request_screenshot(move |image| {
+                let [w, h] = image.resolution();
+                match crate::png::write_rgba(&path, w as u32, h as u32, image.as_raw()) {
+                    Ok(()) => eprintln!("Bildschirmfoto: {} ({w}x{h})", path.display()),
+                    Err(e) => eprintln!("Bildschirmfoto fehlgeschlagen: {e}"),
+                }
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                repaint.request_repaint();
+            });
+        }
+        if self.screenshot_done.load(std::sync::atomic::Ordering::Relaxed) && self.bench.is_none() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
     fn fix_window_size(&mut self, ctx: &egui::Context) {
         let Some([w, h]) = self.cfg.window_px else { return };
         if self.size_fixed || self.frame_no < 3 {
             return;
         }
-        let (inner, native) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().native_pixels_per_point));
-        if let (Some(inner), Some(native)) = (inner, native) {
-            let px = inner.size() * native;
+        // Viewport sizes are in egui points, which include the zoom factor.
+        let ppp = ctx.pixels_per_point();
+        if let Some(inner) = ctx.input(|i| i.viewport().inner_rect) {
+            let px = inner.size() * ppp;
             if (px.x - w as f32).abs() > 1.0 || (px.y - h as f32).abs() > 1.0 {
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(w as f32, h as f32) / native));
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(w as f32, h as f32) / ppp));
             }
             self.size_fixed = true;
         }
@@ -1133,6 +1179,7 @@ impl SpikeApp {
                 None if self.started.elapsed().as_secs_f32() >= b.cfg.warmup_s => {
                     b.since = Some(Instant::now());
                     b.cpu0 = stats::process_sample();
+                    b.sys0 = stats::system_times();
                     b.totals0 = self.hub.as_ref().map(VideoHub::totals).unwrap_or_default();
                     b.tex_alloc0 = gpu_allocations(frame);
                     b.last_sample = Instant::now();
@@ -1160,6 +1207,9 @@ impl SpikeApp {
         b.done = true;
         let duration = since.elapsed().as_secs_f64();
         let cpu1 = stats::process_sample();
+        let (idle1, busy1) = stats::system_times();
+        let (idle, busy) = ((idle1 - b.sys0.0).as_secs_f64(), (busy1 - b.sys0.1).as_secs_f64());
+        let system_cpu_pct = if idle + busy > 0.0 { busy / (idle + busy) * 100.0 } else { 0.0 };
         let totals = self.hub.as_ref().map(VideoHub::totals).unwrap_or_default();
         let produced = totals.produced - b.totals0.produced;
         let per_frame = |ns: u64| if produced == 0 { 0.0 } else { ns as f64 / produced as f64 / 1e6 };
@@ -1185,6 +1235,7 @@ impl SpikeApp {
             accesskit: self.cfg.force_accesskit,
             duration_s: duration,
             cpu_time_s: (cpu1.cpu_time - b.cpu0.cpu_time).as_secs_f64(),
+            system_cpu_pct,
             working_set_mb: Summary::of(&b.ws_mb),
             private_mb: Summary::of(&b.private_mb),
             peak_working_set_mb: cpu1.peak_working_set as f64 / 1e6,
@@ -1227,6 +1278,7 @@ impl eframe::App for SpikeApp {
             self.stats.begin(frame.info().cpu_usage);
             self.bench_tick(&ctx, frame);
             self.fix_window_size(&ctx);
+            self.screenshot(&ctx);
         }
         if let Some(p) = self.pending_path.take() {
             self.apply_path(frame, p);
@@ -1367,6 +1419,14 @@ fn focus_ring(painter: &egui::Painter, resp: &Response, rect: Rect, radius: f32)
     if resp.has_focus() {
         painter.rect_stroke(rect, radius, focus_stroke(), StrokeKind::Outside);
     }
+}
+
+/// Adds a button and draws a visible keyboard focus ring: egui shows focus through the
+/// button's stroke, which an explicit `.stroke(..)` / `.frame(false)` overrides.
+fn button(ui: &mut Ui, button: egui::Button<'_>, radius: f32) -> Response {
+    let resp = ui.add(button);
+    focus_ring(ui.painter(), &resp, resp.rect.expand(1.0), radius);
+    resp
 }
 
 /// Toolbar button as in the web client: icon box with caption below.
