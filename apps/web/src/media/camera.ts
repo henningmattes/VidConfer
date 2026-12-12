@@ -2,6 +2,30 @@ const protectedTracks = new WeakSet<MediaStreamTrack>();
 const ORIGINAL_BACKGROUND =
   'Hintergrund wird nicht ersetzt: Andere sehen deinen echten Hintergrund.';
 export const isProtectedCameraTrack = (track: MediaStreamTrack) => protectedTracks.has(track);
+
+/**
+ * Size of the camera picture handed to the worker: at least the output size, and
+ * a short side of at least 360 px, so that the model's 256 px input can show the
+ * person region in full detail even for the smallest output.
+ */
+export function workerFrameSize(
+  videoWidth: number,
+  videoHeight: number,
+  width: number,
+  height: number,
+) {
+  const scale = Math.min(
+    1,
+    Math.max(
+      Math.min(width / videoWidth, height / videoHeight),
+      360 / Math.min(videoWidth, videoHeight),
+    ),
+  );
+  return {
+    width: Math.max(1, Math.round(videoWidth * scale)),
+    height: Math.max(1, Math.round(videoHeight * scale)),
+  };
+}
 export interface CameraStatus {
   state: 'idle' | 'loading' | 'ready' | 'error';
   message: string;
@@ -42,8 +66,8 @@ export class ProtectedCamera {
   };
   onStatus?: (status: CameraStatus) => void;
   constructor() {
-    this.canvas.width = 320;
-    this.canvas.height = 180;
+    this.canvas.width = this.outputWidth;
+    this.canvas.height = (this.outputWidth * 9) / 16;
     this.context = this.canvas.getContext('2d', { alpha: false })!;
     this.placeholder();
     this.stream =
@@ -201,10 +225,14 @@ export class ProtectedCamera {
   get bitrate() {
     if (this.participants > 16 && this.openMicrophones > 12)
       return this.highQuality ? 120_000 : 40_000;
-    return this.highQuality ? (this.crowded ? 180_000 : 500_000) : this.crowded ? 60_000 : 100_000;
+    if (this.highQuality) return this.crowded ? 180_000 : 500_000;
+    // Up to eight participants a muted camera gets 640 × 360. Below about 300 kbit/s
+    // Chromium starts the encoder at no more than 320 × 240, so the budget is 300 kbit/s.
+    return this.crowded ? 60_000 : this.participants > 8 ? 100_000 : 300_000;
   }
   private get outputWidth() {
-    return this.highQuality ? (this.crowded ? 384 : this.participants > 8 ? 640 : 1280) : 320;
+    if (this.highQuality) return this.crowded ? 384 : this.participants > 8 ? 640 : 1280;
+    return this.participants > 8 ? 320 : 640;
   }
   private schedule() {
     clearTimeout(this.timer);
@@ -238,18 +266,13 @@ export class ProtectedCamera {
     try {
       const width = this.canvas.width;
       const height = this.canvas.height;
-      // Preserve at least the model's native spatial detail while producing the
-      // smaller composed output only once, before it reaches all RTP senders.
-      const scale = Math.min(
-        1,
-        Math.max(
-          Math.min(width / this.video.videoWidth, height / this.video.videoHeight),
-          256 / Math.min(this.video.videoWidth, this.video.videoHeight),
-        ),
-      );
+      // Keep enough detail for the model while producing the smaller composed
+      // output only once, before it reaches all RTP senders.
+      const size = workerFrameSize(this.video.videoWidth, this.video.videoHeight, width, height);
       const image = await createImageBitmap(this.video, {
-        resizeWidth: Math.max(1, Math.round(this.video.videoWidth * scale)),
-        resizeHeight: Math.max(1, Math.round(this.video.videoHeight * scale)),
+        resizeWidth: size.width,
+        resizeHeight: size.height,
+        resizeQuality: 'medium',
       });
       if (!this.running || generation !== this.generation) {
         image.close();
