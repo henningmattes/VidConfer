@@ -108,6 +108,10 @@ const RECOVERY_ERROR =
   'Der aktuelle Gastgeberzustand konnte nicht wiederhergestellt werden. Bitte den neuesten Gastgeberlink verwenden.';
 const WAITING_TEXT = 'Du bist im Warteraum. Der Gastgeber lässt dich gleich herein.';
 const DENIED_TEXT = 'Der Gastgeber hat deine Teilnahme abgelehnt.';
+const INVITE_RENEWED_TEXT =
+  'Der Gastgeber hat den Einladungslink erneuert. Dieser Link gilt nicht mehr; bitte um den aktuellen Link.';
+const DENIED_RENEWED_TEXT =
+  'Abgelehnt. Der Einladungslink wurde erneuert: Der bisherige Link gilt nicht mehr. Wer noch nicht in der Konferenz ist, braucht den neuen Link unter „Einladen“.';
 const MAX_WAITING = 50;
 const LOCKED_TEXT =
   'Der Raum ist gesperrt. Wartende kommen erst herein, wenn du ihn wieder öffnest.';
@@ -218,6 +222,8 @@ export class Conference {
     startedAt: 0,
     guestLink: '',
     canInvite: true,
+    // When this device last took over a renewed invitation; older links no longer work.
+    inviteRenewedAt: 0,
     background: '#d9e4d9',
     devices: [] as MediaDeviceInfo[],
     network: {
@@ -278,6 +284,8 @@ export class Conference {
   private stopped = true;
   private joined = false;
   private reconnectAttempts = 0;
+  // The server closed this not yet admitted connection because the access token changed.
+  private reauthenticating = false;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private admissionTimer?: ReturnType<typeof setInterval>;
   private renewalTimer?: ReturnType<typeof setInterval>;
@@ -656,6 +664,7 @@ export class Conference {
       }
       this.stopped = false;
       this.joined = false;
+      this.reauthenticating = false;
       this.resetChat();
       this.resetWhiteboard();
       this.resetMutes();
@@ -718,6 +727,7 @@ export class Conference {
         this.leave(DENIED_TEXT);
         return;
       }
+      if (event.code === 1013 && event.reason === 'reauthenticate') this.reauthenticating = true;
       if (event.code === 1008) {
         this.state.status = 'Der Zugang wurde abgewiesen. Bitte Einladung und Passwort prüfen.';
         if (!this.joined) {
@@ -754,6 +764,7 @@ export class Conference {
       }
       this.state.signalOnline = true;
       this.reconnectAttempts = 0;
+      this.reauthenticating = false;
       this.state.hostOnline = this.state.host || !!message.hostPeer;
       // An older server without version gets only commands signed from now on.
       if (this.state.host) void this.resumeAdmin(message.version ?? this.roomState.version);
@@ -887,7 +898,11 @@ export class Conference {
       else if (message.code === 'denied') this.leave(DENIED_TEXT);
       // The server speaks a newer protocol than this page; only a reload helps.
       else if (message.code === 'outdated') this.leave(message.message);
-      else {
+      // Closed for a new access token and now refused: the invitation was renewed.
+      else if (message.code === 'auth' && this.reauthenticating && !this.state.authenticated) {
+        this.notify(INVITE_RENEWED_TEXT);
+        this.state.error = INVITE_RENEWED_TEXT;
+      } else {
         this.notify(message.message);
         if (!this.state.authenticated) this.state.error = message.message;
       }
@@ -1099,6 +1114,10 @@ export class Conference {
     if (action === 'remove' && target) {
       command.target = target;
       command.revoked.push(target);
+    }
+    // A removal and a renewal without removal (`rotate`) both replace the access token
+    // and the invitation secret, so the previous link stops working.
+    if ((action === 'remove' && target) || action === 'rotate') {
       command.accessToken = randomSecret();
       newSecret = randomSecret();
       command.secretHash = await secretHash(newSecret);
@@ -1181,9 +1200,9 @@ export class Conference {
   private serverHas(version: number) {
     const left = this.unsynced.filter((c) => c.version > version);
     if (left.length === this.unsynced.length) return;
-    // A confirmed removal has moved the server's access token on.
+    // A confirmed removal or renewal (`rotate`) has moved the server's access token on.
     for (const c of this.unsynced)
-      if (c.version <= version && c.action === 'remove' && c.accessToken)
+      if (c.version <= version && (c.action === 'remove' || c.action === 'rotate') && c.accessToken)
         this.accessBase = c.accessToken;
     this.unsynced = left;
     this.storePending();
@@ -1286,8 +1305,9 @@ export class Conference {
     if (!this.validateState(command)) return;
     const fresh = command.version > this.roomState.version;
     let secretChanged = false;
-    if (command.action === 'remove' && command.accessToken) {
+    if ((command.action === 'remove' || command.action === 'rotate') && command.accessToken) {
       this.invite.accessToken = command.accessToken;
+      if (fresh) this.state.inviteRenewedAt = Date.now();
       if (secret && TOKEN.test(secret) && (await secretHash(secret)) === command.secretHash) {
         secretChanged = this.invite.secret !== secret;
         this.invite.secret = secret;
@@ -1384,6 +1404,20 @@ export class Conference {
     this.denied.add(id);
     this.dropWaiting(id);
     this.send({ type: 'deny', to: id });
+  }
+  // Denies like `denyWaiting` and renews the invitation with a signed `rotate`: the old
+  // link stops working for everybody not admitted yet, other waiting guests included.
+  // Admitted participants stay and receive the new link over their data channels. The
+  // link is renewed even if the guest has left before the host confirmed.
+  async denyAndRenewInvite(id: string) {
+    if (!this.state.host || this.stopped) return;
+    this.denyWaiting(id);
+    try {
+      await this.queueAdmin('rotate');
+    } catch {
+      return; // The queue has already reported the failure.
+    }
+    if (!this.stopped) this.notify(DENIED_RENEWED_TEXT);
   }
   private resetChat() {
     this.state.chat = [];
@@ -2074,6 +2108,7 @@ export class Conference {
     this.state.password = '';
     this.state.room = undefined;
     this.state.error = '';
+    this.state.inviteRenewedAt = 0;
     this.state.stage = 'home';
     history.pushState(null, '', '/');
   }

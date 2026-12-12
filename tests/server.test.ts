@@ -198,7 +198,7 @@ test('wrong conference passwords are rejected before admission', async () => {
     await f.app.close();
   }
 });
-test('31st participant is rejected; pending unauthenticated-by-host guests count toward capacity', async () => {
+test('31st participant is rejected once the host and 29 admitted guests take every seat', async () => {
   const f = await fixture();
   const clients = [];
   try {
@@ -209,6 +209,17 @@ test('31st participant is rejected; pending unauthenticated-by-host guests count
       await c.open;
       c.send(auth(f.invite, p, '', i === 0));
       await c.wait('hello');
+      await c.ready(
+        p,
+        await issueAdmission(
+          f.invite,
+          { peer: p.id, session: p.session, name: p.name, key: p.publicKey },
+          i === 0 ? 'host' : 'guest',
+          initial,
+          f.room.expiresAt,
+        ),
+      );
+      if (i) await clients[0].wait('peer');
     }
     const extra = client(f.address, f.invite.roomId);
     clients.push(extra);
@@ -470,6 +481,12 @@ function admission(f: Fixture, identity: PeerIdentity, role: 'host' | 'guest') {
   );
 }
 const types = (c: ReturnType<typeof client>) => c.raw.map((m) => JSON.parse(m).type);
+// The close code, or -1 if the socket is still open after the wait.
+const closedWithin = (c: ReturnType<typeof client>, ms = 4000) =>
+  Promise.race([
+    c.closed,
+    new Promise<number>((resolve) => setTimeout(() => resolve(-1), ms).unref()),
+  ]);
 test('a proven reconnect replaces a half-open socket; unproven duplicates are asked to retry', async () => {
   const f = await fixture();
   const sockets: ReturnType<typeof client>[] = [];
@@ -619,7 +636,10 @@ test('a copied certificate admits no connection that cannot sign its challenge w
     await v.wait('hello');
     await v.ready(victim, victimCertificate);
     await h.wait('peer');
-    const copied = (await s.wait('peer')).certificate;
+    // The host's own `peer` may arrive first if its `ready` was handled after `s` joined.
+    let announced = await s.wait('peer');
+    while (announced.id !== victim.id) announced = await s.wait('peer');
+    const copied = announced.certificate;
     assert.equal(copied, victimCertificate);
     const victimProof = await signPossession(victim, f.invite.roomId, v.challenge());
     // Its connection drops. Someone else with the link takes over its IDs.
@@ -935,6 +955,75 @@ test('a host that was offline hands over the missed commands, rotations included
     await f.app.close();
   }
 });
+test('a link renewal (`rotate`) made while the host was offline is handed over like a removal', async () => {
+  const f = await fixture();
+  const sockets: ReturnType<typeof client>[] = [];
+  try {
+    const host = await createIdentity('Host');
+    const h1 = await connect(f, sockets, host, {}, true);
+    await h1.wait('hello');
+    await h1.ready(host, await admission(f, host, 'host'));
+    const stays = await createIdentity('Stays');
+    const s = await connect(f, sockets, stays);
+    await s.wait('hello');
+    await s.ready(stays, await admission(f, stays, 'guest'));
+    await h1.wait('peer');
+    const waiting = await connect(f, sockets, await createIdentity('Waiting'));
+    await waiting.wait('hello');
+    h1.socket.terminate();
+    await s.wait('left');
+    const oldToken = f.invite.accessToken;
+    const renewal: AdminCommand = {
+      ...initial,
+      room: f.invite.roomId,
+      version: 1,
+      action: 'rotate',
+      accessToken: randomSecret(),
+      secretHash: await secretHash(randomSecret()),
+    };
+    f.invite.accessToken = renewal.accessToken!;
+    const missed = [await signed(f, renewal)];
+    // Without the token the server holds, nothing is taken over.
+    const unanchored = await connect(f, sockets, host, { admin: missed }, true);
+    assert.equal((await unanchored.wait('error')).code, 'auth');
+    assert.equal((await hostInfo(f, oldToken)).state.version, 0);
+    const h2 = await connect(f, sockets, host, { admin: missed, accessBase: oldToken }, true);
+    assert.equal((await h2.wait('hello')).version, 1);
+    // The usual rules: the new token only to admitted participants, the rest must sign in again.
+    await s.wait('admin');
+    assert.equal(await closedWithin(waiting), 1013);
+    assert.ok(!types(waiting).includes('admin'));
+    assert.deepEqual((await hostInfo(f)).state.revoked, []);
+    const stale = await connect(f, sockets, await createIdentity('Stale'), {
+      accessToken: oldToken,
+    });
+    assert.equal((await stale.wait('error')).code, 'auth');
+    // Handed over again, it is skipped: the renewal is in the server's token check.
+    h2.socket.terminate();
+    await s.wait('left');
+    const h3 = await connect(f, sockets, host, { admin: missed }, true);
+    assert.equal((await h3.wait('hello')).version, 1);
+    // A host link from before the renewal cannot renew the link to a token of its choice.
+    const takeover: AdminCommand = { ...renewal, version: 2, accessToken: randomSecret() };
+    const outdated = await connect(
+      f,
+      sockets,
+      await createIdentity('Outdated host link'),
+      {
+        accessToken: takeover.accessToken,
+        accessBase: oldToken,
+        admin: [await signed(f, takeover)],
+      },
+      true,
+    );
+    assert.equal((await outdated.wait('error')).code, 'auth');
+    assert.equal((await hostInfo(f)).state.version, 1);
+    assert.equal(s.socket.readyState, WebSocket.OPEN);
+  } finally {
+    sockets.forEach((s) => s.socket.terminate());
+    await f.app.close();
+  }
+});
 test('commands handed over late or twice cannot readmit anyone or turn back a newer state', async () => {
   const f = await fixture();
   const sockets: ReturnType<typeof client>[] = [];
@@ -1108,6 +1197,164 @@ test('waiting-room notices and denials pass only from the host socket to guests 
     assert.ok(!types(g).includes('waiting'));
     assert.deepEqual(errors(h), []);
     assert.equal(types(w).filter((t) => t === 'waiting').length, 1);
+  } finally {
+    sockets.forEach((s) => s.socket.terminate());
+    await f.app.close();
+  }
+});
+async function rotation(f: Fixture, version: number, extra: Partial<AdminCommand> = {}) {
+  const accessToken = randomSecret();
+  const command: AdminCommand = {
+    ...initial,
+    room: f.invite.roomId,
+    version,
+    action: 'rotate',
+    accessToken,
+    secretHash: await secretHash(randomSecret()),
+    ...extra,
+  };
+  return {
+    accessToken,
+    message: {
+      type: 'admin',
+      token: await signAdmin(f.invite, command),
+      state: await signRoomState(f.invite, command),
+    },
+  };
+}
+test('denying with a renewed link: everyone not admitted must use the new token, admitted guests stay', async () => {
+  const f = await fixture();
+  const sockets: ReturnType<typeof client>[] = [];
+  try {
+    const host = await createIdentity('Host');
+    const h = await connect(f, sockets, host, {}, true);
+    await h.wait('hello');
+    await h.ready(host, await admission(f, host, 'host'));
+    const stays = await createIdentity('Stays');
+    const s = await connect(f, sockets, stays);
+    await s.wait('hello');
+    await s.ready(stays, await admission(f, stays, 'guest'));
+    await h.wait('peer');
+    const deniedGuest = await createIdentity('Denied');
+    const d = await connect(f, sockets, deniedGuest);
+    await d.wait('hello');
+    const other = await createIdentity('Also waiting');
+    const w = await connect(f, sockets, other);
+    await w.wait('hello');
+
+    // Guests cannot renew the link, and a renewal names nobody and carries new credentials.
+    const forged = await rotation(f, 1);
+    s.send(forged.message);
+    assert.equal((await s.wait('error')).code, 'protocol');
+    h.send((await rotation(f, 1, { target: stays.id })).message);
+    assert.equal((await h.wait('error')).code, 'protocol');
+    h.send((await rotation(f, 1, { accessToken: undefined })).message);
+    assert.equal((await h.wait('error')).code, 'protocol');
+    h.send((await rotation(f, 1, { secretHash: 'kurz' })).message);
+    assert.equal((await h.wait('error')).code, 'protocol');
+    assert.equal((await hostInfo(f)).state.version, 0);
+
+    // "Ablehnen und Link erneuern": the unsigned denial, then the signed renewal.
+    const renewal = await rotation(f, 1);
+    h.send({ type: 'deny', to: deniedGuest.id });
+    h.send(renewal.message);
+    await h.wait('admin');
+    await s.wait('admin');
+    assert.equal((await d.wait('error')).code, 'denied');
+    assert.equal(await closedWithin(d), 1008);
+    assert.equal(await closedWithin(w), 1013);
+    assert.equal(w.reason(), 'reauthenticate');
+    assert.ok(!types(d).includes('admin'));
+    assert.ok(!types(w).includes('admin'));
+    assert.equal(s.socket.readyState, WebSocket.OPEN);
+    assert.equal(h.socket.readyState, WebSocket.OPEN);
+    // Nobody is removed; the stored state is the renewal's.
+    const info = await hostInfo(f, renewal.accessToken);
+    assert.equal(info.state.version, 1);
+    assert.deepEqual(info.state.revoked, []);
+    assert.ok(!JSON.stringify(decodeJwt(info.stateToken)).includes(renewal.accessToken));
+
+    // The old link fails over HTTP and WebSocket, also for a new session of the waiting guest.
+    assert.equal(
+      (
+        await f.app.inject({
+          url: `/api/rooms/${f.invite.roomId}`,
+          headers: { 'x-room-access': f.invite.accessToken },
+        })
+      ).statusCode,
+      404,
+    );
+    const again = await connect(f, sockets, other);
+    assert.equal((await again.wait('error')).code, 'auth');
+    const fresh = await connect(f, sockets, await createIdentity('Also waiting'));
+    assert.equal((await fresh.wait('error')).code, 'auth');
+    // The new link works, and a replayed renewal does not apply twice.
+    const current = await connect(f, sockets, await createIdentity('New'), {
+      accessToken: renewal.accessToken,
+    });
+    await current.wait('hello');
+    h.send(renewal.message);
+    assert.equal((await h.wait('error')).code, 'protocol');
+    assert.equal((await hostInfo(f, renewal.accessToken)).state.version, 1);
+  } finally {
+    sockets.forEach((s) => s.socket.terminate());
+    await f.app.close();
+  }
+});
+test('connections waiting for the host have their own allowance and never take a seat', async () => {
+  const f = await fixture();
+  const sockets: ReturnType<typeof client>[] = [];
+  try {
+    const host = await createIdentity('Host');
+    const h = await connect(f, sockets, host, {}, true);
+    await h.wait('hello');
+    await h.ready(host, await admission(f, host, 'host'));
+    // As many connections as the room has seats wait for the host's decision.
+    const pending: { identity: PeerIdentity; socket: ReturnType<typeof client> }[] = [];
+    for (let i = 0; i < 30; i++) {
+      const identity = await createIdentity(`Waiting ${i}`);
+      const socket = await connect(f, sockets, identity);
+      await socket.wait('hello');
+      pending.push({ identity, socket });
+    }
+    const overflow = await connect(f, sockets, await createIdentity('One too many'));
+    const error = await overflow.wait('error');
+    assert.equal(error.code, 'waiting-full');
+    assert.match(error.message, /Ein neuer Versuch folgt automatisch/);
+    assert.equal(await closedWithin(overflow), 1013);
+    // An admitted guest returning with proof of its session gets its seat all the same.
+    const returning = await createIdentity('Returning');
+    const back = await connect(f, sockets, returning, {
+      certificate: await admission(f, returning, 'guest'),
+      resume: await signRenewal(returning, f.invite.roomId),
+    });
+    await back.wait('hello');
+    // Waiting guests are admitted until the seats run out: host, returning guest, 28 more.
+    for (const { identity, socket } of pending.slice(0, 28)) {
+      await socket.ready(identity, await admission(f, identity, 'guest'));
+      await h.wait('peer');
+    }
+    // No seat left: neither a certificate from the host nor a `ready` admits anybody.
+    const [late, later] = pending.slice(28);
+    await late.socket.prove(late.identity);
+    // Messages are handled in order: the answer to this one shows the proof is through.
+    late.socket.send({ type: 'unknown' });
+    assert.equal((await late.socket.wait('error')).code, 'protocol');
+    h.send({
+      type: 'certificate',
+      to: late.identity.id,
+      certificate: await admission(f, late.identity, 'guest'),
+    });
+    assert.equal((await h.wait('error')).code, 'full');
+    assert.equal((await late.socket.wait('error')).code, 'full');
+    assert.equal(await closedWithin(late.socket), 1008);
+    assert.ok(!types(late.socket).includes('certificate'));
+    await later.socket.ready(later.identity, await admission(f, later.identity, 'guest'));
+    assert.equal((await later.socket.wait('error')).code, 'full');
+    assert.equal(h.socket.readyState, WebSocket.OPEN);
+    // With every seat taken, a newcomer is turned away at the door, not left waiting.
+    const door = await connect(f, sockets, await createIdentity('Door'));
+    assert.equal((await door.wait('error')).code, 'full');
   } finally {
     sockets.forEach((s) => s.socket.terminate());
     await f.app.close();

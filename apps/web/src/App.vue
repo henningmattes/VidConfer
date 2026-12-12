@@ -13,7 +13,16 @@ import { MAX_CHAT_TEXT } from '../../../packages/protocol/chat.ts';
 const conference = new Conference();
 const state = conference.state;
 const modal = ref<
-  '' | 'create' | 'settings' | 'invite' | 'about' | 'end' | 'remove' | 'network' | 'clear-board'
+  | ''
+  | 'create'
+  | 'settings'
+  | 'invite'
+  | 'about'
+  | 'end'
+  | 'remove'
+  | 'network'
+  | 'clear-board'
+  | 'deny-renew'
 >('');
 const title = ref('Unsere Konferenz');
 const roomPassword = ref('');
@@ -143,6 +152,16 @@ function chatKey(event: KeyboardEvent) {
 const audioBlocked = ref(false);
 const focusPeer = ref('');
 const removeTarget = ref('');
+const denyTarget = ref('');
+const denyName = computed(
+  () => state.waiting.find((guest) => guest.id === denyTarget.value)?.name || 'Der Gast',
+);
+// Renewing the link also turns away everyone else who is not admitted yet.
+const renewAffected = computed(() => {
+  const others = state.waiting.filter((guest) => guest.id !== denyTarget.value).length;
+  if (!others) return 'Alle anderen';
+  return `Alle anderen – auch ${others === 1 ? 'die weitere Person' : `die ${others} weiteren Personen`} im Warteraum –`;
+});
 const now = ref(Date.now());
 const gallery = ref<HTMLElement>();
 const gallerySize = ref({ width: 960, height: 600 });
@@ -377,6 +396,10 @@ async function endRoom() {
 async function removePeer() {
   modal.value = '';
   await conference.admin('remove', removeTarget.value);
+}
+async function denyAndRenew() {
+  modal.value = '';
+  await conference.denyAndRenewInvite(denyTarget.value);
 }
 function beforeUnload(event: BeforeUnloadEvent) {
   if (state.stage === 'call') {
@@ -942,7 +965,16 @@ onBeforeUnmount(() => {
                     :aria-label="`${guest.name} ablehnen`"
                     @click="conference.denyWaiting(guest.id)"
                   >
-                    Ablehnen
+                    Ablehnen</button
+                  ><button
+                    class="text-link waiting-renew"
+                    :aria-label="`${guest.name} ablehnen und Einladungslink erneuern`"
+                    @click="
+                      denyTarget = guest.id;
+                      modal = 'deny-renew';
+                    "
+                  >
+                    Ablehnen und Link erneuern …
                   </button>
                 </div>
               </li>
@@ -1429,6 +1461,9 @@ onBeforeUnmount(() => {
       >
         <Icon name="copy" :size="18" />Link kopieren
       </button>
+      <p v-if="state.inviteRenewedAt" class="form-hint" data-testid="invite-renewed">
+        Um {{ clock(state.inviteRenewedAt) }} Uhr erneuert. Ältere Links gelten nicht mehr.
+      </p>
       <p v-if="state.room?.passwordRequired" class="form-hint">
         Teile das Passwort am besten getrennt vom Link.
       </p>
@@ -1502,6 +1537,25 @@ onBeforeUnmount(() => {
       <div class="dialog-actions">
         <button class="button button-quiet" @click="modal = ''">Abbrechen</button
         ><button class="button button-leave" @click="removePeer">Teilnehmer entfernen</button>
+      </div></Dialog
+    >
+    <Dialog
+      v-if="modal === 'deny-renew'"
+      title="Ablehnen und Einladungslink erneuern?"
+      @close="modal = ''"
+      ><p class="dialog-description">
+        {{ denyName }} wird abgelehnt. Zugleich erhält die Konferenz einen neuen Einladungslink: Der
+        bisherige Link gilt danach nicht mehr, auch nicht für eine neue Anfrage.
+      </p>
+      <p class="dialog-description">
+        Wer schon in der Konferenz ist, bleibt verbunden. {{ renewAffected }} brauchen den neuen
+        Link. Du findest ihn unter „Einladen“; „Link kopieren“ liefert den neuen.
+      </p>
+      <div class="dialog-actions">
+        <button class="button button-quiet" @click="modal = ''">Abbrechen</button
+        ><button class="button button-leave" data-testid="confirm-deny-renew" @click="denyAndRenew">
+          Ablehnen und Link erneuern
+        </button>
       </div></Dialog
     >
     <Dialog v-if="modal === 'network'" title="Deine Verbindung" @close="modal = ''"

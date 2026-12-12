@@ -7,6 +7,7 @@ import {
   invitationProof,
   issueAdmission,
   randomSecret,
+  secretHash,
   signRenewal,
   signRoomState,
   verifyAdmin,
@@ -180,6 +181,79 @@ test('waiting room decisions: deny ends further requests, switching off admits w
     const eve = await createIdentity('Eve');
     await c.handle(await admit(invite, eve));
     assert.deepEqual(types(sent), [`certificate:${eve.id}`]);
+  } finally {
+    c.dispose();
+  }
+});
+
+test('denying with a renewed link signs a rotation and hands the new secret only to admitted peers', async () => {
+  const { c, invite, sent } = await hostConference(true);
+  const before = { secret: invite.secret, accessToken: invite.accessToken };
+  const controls: { token: string; secret?: string; except?: string }[] = [];
+  c.mesh = {
+    sendControl: (token: string, secret?: string, _only?: string, except?: string) =>
+      controls.push({ token, secret, except }),
+    applyRevocations: () => {},
+    announceDeparture: () => false,
+    dispose: () => {},
+  };
+  c.updateInviteLink = () => {};
+  try {
+    const [anna, bob] = await Promise.all(['Anna', 'Bob'].map(createIdentity));
+    for (const guest of [anna, bob]) await c.handle(await admit(invite, guest));
+    sent.length = 0;
+    await c.denyAndRenewInvite(bob.id);
+    // First the denial, then the signed renewal; nobody is removed or revoked.
+    assert.deepEqual(types(sent), [`deny:${bob.id}`, 'admin']);
+    const command = await verifyAdmin(sent[1].token, invite.hostPublic, invite.roomId);
+    assert.equal(command.action, 'rotate');
+    assert.equal(command.version, 2);
+    assert.equal(command.target, undefined);
+    assert.deepEqual(command.revoked, []);
+    assert.deepEqual(
+      await verifyRoomState(sent[1].state, invite.hostPublic, invite.roomId),
+      roomState(command),
+    );
+    // The host takes over the new link; the copy button hands it out.
+    assert.equal(invite.accessToken, command.accessToken);
+    assert.notEqual(invite.accessToken, before.accessToken);
+    assert.notEqual(invite.secret, before.secret);
+    assert.equal(command.secretHash, await secretHash(invite.secret));
+    assert.ok(!JSON.stringify(sent).includes(invite.secret));
+    assert.ok(controls.length > 0);
+    assert.ok(controls.every((m) => m.token === sent[1].token && m.secret === invite.secret));
+    assert.equal(c.state.canInvite, true);
+    assert.ok(c.state.inviteRenewedAt > 0);
+    assert.match(c.state.toast, /bisherige Link gilt nicht mehr/);
+    // Until the server confirms it, a later authentication names the token from before;
+    // once confirmed, the renewal's token is the server's.
+    assert.equal(c.accessBase, before.accessToken);
+    c.serverHas(command.version);
+    assert.equal(c.accessBase, command.accessToken);
+    // Bob stays denied; Anna is still waiting until her connection is closed.
+    sent.length = 0;
+    await c.handle(await admit(invite, bob));
+    assert.deepEqual(sent, []);
+    assert.deepEqual(
+      c.state.waiting.map((w: any) => w.name),
+      ['Anna'],
+    );
+    // A guest receiving the renewal without the secret keeps the token but cannot invite.
+    const guest = new Conference() as any;
+    guest.invite = { ...invite, secret: before.secret, accessToken: before.accessToken };
+    delete guest.invite.hostPrivate;
+    guest.roomState = { ...initialState(), version: 1, waitingRoom: true };
+    guest.updateInviteLink = () => {};
+    try {
+      await guest.acceptAdmin(controls[0].token);
+      assert.equal(guest.invite.accessToken, command.accessToken);
+      assert.equal(guest.state.canInvite, false);
+      await guest.acceptAdmin(controls[0].token, controls[0].secret);
+      assert.equal(guest.invite.secret, invite.secret);
+      assert.equal(guest.state.canInvite, true);
+    } finally {
+      guest.dispose();
+    }
   } finally {
     c.dispose();
   }

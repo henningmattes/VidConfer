@@ -297,6 +297,11 @@ export async function verifyAdmin(
       (!isUuid(p.target) ||
         !TOKEN.test(String(p.accessToken)) ||
         !TOKEN.test(String(p.secretHash)))) ||
+    // A renewal without removal names nobody, but renews like a removal.
+    (p.action === 'rotate' &&
+      (p.target !== undefined ||
+        !TOKEN.test(String(p.accessToken)) ||
+        !TOKEN.test(String(p.secretHash)))) ||
     (p.action === 'waiting-room' && typeof p.waitingRoom !== 'boolean') ||
     (p.action === 'chat' && !CHAT_MODES.includes(p.chat as never)) ||
     (p.action === 'whiteboard' && !WHITEBOARD_MODES.includes(p.whiteboard as never))

@@ -103,6 +103,92 @@ test('waiting room: the host admits and rejects, rejected guests stop retrying',
   }
 });
 
+test('"Ablehnen und Link erneuern": the old link fails, admitted guests stay, the new link works', async ({
+  browser,
+}) => {
+  const all = await contexts(browser, 5);
+  try {
+    const [host, erika, mallory, paula, newcomer] = await Promise.all(all.map((c) => c.newPage()));
+    const oldLink = await createRoom(host, '', true);
+    await join(host, 'Gastgeberin', false);
+    await openParticipants(host);
+    const waiting = host.getByTestId('waiting-guest');
+    await erika.goto(oldLink);
+    await join(erika, 'Erika', false);
+    await host.getByRole('button', { name: 'Erika zulassen', exact: true }).click();
+    await expect(host.locator(connected)).toHaveCount(1);
+    await expect(erika.locator(connected)).toHaveCount(1);
+    for (const [page, name] of [
+      [mallory, 'Mallory'],
+      [paula, 'Paula'],
+    ] as const) {
+      await page.goto(oldLink);
+      await join(page, name, false);
+      await expect(page.getByTestId('waiting-notice')).toBeVisible();
+    }
+    await expect(waiting).toHaveCount(2);
+
+    // The plain "Ablehnen" stays; the renewal asks first and names its consequences.
+    await expect(host.getByRole('button', { name: 'Mallory ablehnen', exact: true })).toBeVisible();
+    await host
+      .getByRole('button', { name: 'Mallory ablehnen und Einladungslink erneuern', exact: true })
+      .click();
+    const dialog = host.getByRole('dialog');
+    await expect(dialog).toContainText('Mallory wird abgelehnt');
+    await expect(dialog).toContainText('Der bisherige Link gilt danach nicht mehr');
+    await expect(dialog).toContainText('auch die weitere Person im Warteraum');
+    await expect(dialog).toContainText('„Link kopieren“ liefert den neuen');
+    await host.getByTestId('confirm-deny-renew').click();
+    await expect(host.locator('.toast')).toContainText('Der bisherige Link gilt nicht mehr');
+
+    await expect(mallory.getByRole('heading', { level: 1 })).toContainText(
+      'Der Gastgeber hat deine Teilnahme abgelehnt.',
+    );
+    // The other waiting guest is turned away with the old link and told why.
+    await expect(
+      paula.getByRole('alert').filter({ hasText: 'Einladungslink erneuert' }),
+    ).toBeVisible();
+    await expect(waiting).toHaveCount(0);
+    // Erika stays connected and receives the new link over her data channel.
+    await expect(host.locator(connected)).toHaveCount(1);
+    await expect(erika.locator(connected)).toHaveCount(1);
+    await host
+      .getByRole('contentinfo')
+      .getByRole('button', { name: 'Einladen', exact: true })
+      .click();
+    await expect(host.getByTestId('invite-renewed')).toContainText(
+      'Ältere Links gelten nicht mehr',
+    );
+    const newLink = await host.locator('#invitation').inputValue();
+    expect(newLink === oldLink).toBe(false);
+    const parts = new URLSearchParams(new URL(newLink).hash.slice(1));
+    const old = new URLSearchParams(new URL(oldLink).hash.slice(1));
+    expect(parts.get('a') === old.get('a') || parts.get('k') === old.get('k')).toBe(false);
+    expect(parts.has('h') || parts.has('s')).toBe(false);
+    await host.getByRole('button', { name: 'Schließen', exact: true }).click();
+    await erika.getByRole('button', { name: 'Einladen', exact: true }).click();
+    await expect(erika.getByRole('button', { name: 'Link kopieren', exact: true })).toBeEnabled();
+    await expect(erika.locator('#invitation')).toHaveValue(newLink);
+    await erika.getByRole('button', { name: 'Schließen', exact: true }).click();
+
+    // The old link no longer opens the room, not even as a new session.
+    const stale = await all[2].newPage();
+    await stale.goto(oldLink);
+    await expect(stale.locator('.invalid-invite')).toContainText('erneuert');
+    // The new link works: the newcomer waits and is admitted.
+    await newcomer.goto(newLink);
+    await join(newcomer, 'Neu', false);
+    await expect(newcomer.getByTestId('waiting-notice')).toBeVisible();
+    await expect(waiting).toHaveCount(1);
+    await host.getByRole('button', { name: 'Neu zulassen', exact: true }).click();
+    await expect(host.locator(connected)).toHaveCount(2);
+    await expect(erika.locator(connected)).toHaveCount(2);
+    await expect(newcomer.locator(connected)).toHaveCount(2);
+  } finally {
+    await Promise.all(all.map((c) => c.close()));
+  }
+});
+
 test('waiting room toggled during the call: on, "Alle zulassen", off admits, a lock admits nobody', async ({
   browser,
 }) => {

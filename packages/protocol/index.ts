@@ -84,6 +84,8 @@ export const ADMIN_ACTIONS = [
   'waiting-room',
   'chat',
   'whiteboard',
+  // Renews access token and invitation secret like `remove`, without removing anybody.
+  'rotate',
 ] as const;
 export interface AdminCommand extends RoomState {
   room: string;

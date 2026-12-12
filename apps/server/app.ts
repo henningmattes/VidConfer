@@ -90,6 +90,8 @@ const ERROR_TEXT: Record<string, string> = {
   auth: 'Der Link oder das Konferenzpasswort ist ungültig.',
   locked: 'Die Konferenz ist für neue Teilnehmer gesperrt.',
   full: 'Die Konferenz hat bereits 30 Teilnehmer.',
+  'waiting-full':
+    'Gerade warten zu viele Personen auf Einlass. Ein neuer Versuch folgt automatisch.',
   expired: 'Diese Konferenz ist beendet oder abgelaufen.',
   protocol: 'Die Nachricht konnte nicht sicher verarbeitet werden.',
   unavailable: 'Bitte versuche es in einem Moment erneut.',
@@ -105,6 +107,16 @@ const sameKey = (a: { x?: string; y?: string } | undefined, b: { x?: string; y?:
   !!a && a.x === b.x && a.y === b.y;
 // Close code for rejections the client should retry (RFC 6455: Try Again Later).
 const RETRY_LATER = 1013;
+// Seats: the host and every connection with a host-signed admission occupy one of the
+// MAX_PARTICIPANTS seats; one stays free for the host while it is away. Connections the
+// host has not admitted yet, waiting guests included, take no seat. They have their own
+// allowance of MAX_PENDING per room, as large as the room, so that everybody can arrive
+// at once, and cannot crowd out admitted participants.
+const MAX_PENDING = MAX_PARTICIPANTS;
+const admitted = (c: Client) => c.host || !!c.admission;
+const seatFree = (others: Client[], host = false) =>
+  others.filter(admitted).length <
+  MAX_PARTICIPANTS - (!host && !others.some((p) => p.host) ? 1 : 0);
 
 export async function buildServer(options: ServerOptions = {}) {
   const origins = options.origins || ['http://localhost:4310'];
@@ -224,11 +236,13 @@ export async function buildServer(options: ServerOptions = {}) {
       return false;
     room.state = roomState(command);
     room.stateToken = stateToken;
-    const rotated = command.action === 'remove' && !!command.accessToken;
+    // A removal and a renewal without removal (`rotate`) both renew the access token.
+    const rotated =
+      (command.action === 'remove' || command.action === 'rotate') && !!command.accessToken;
     if (rotated) room.accessHash = hashToken(command.accessToken!);
     store.update(room);
     const peers = rooms.get(id) ?? new Map<string, Client>();
-    // A removal carries the new access token in readable form. Only the host and
+    // Such a command carries the new access token in readable form. Only the host and
     // participants it has admitted and not revoked may receive it. A host-signed
     // admission counts even before `ready`: a guest just admitted, or returning
     // after a network drop with proof of its session key.
@@ -472,8 +486,9 @@ export async function buildServer(options: ServerOptions = {}) {
                 }
                 // Only a link that knows the access token valid now may move it on: as
                 // `accessToken`, as `accessBase` (the token before its first missed
-                // command) or inside a missed removal the server has already applied. A
-                // host link from before a removal stays locked out, signed commands or not.
+                // command) or inside a missed removal or renewal (`rotate`) the server has
+                // already applied. A host link from before a removal or renewal stays
+                // locked out, signed commands or not.
                 const accessHash = store.get(room.id)?.accessHash ?? '';
                 const offered = [
                   m.accessToken,
@@ -566,9 +581,16 @@ export async function buildServer(options: ServerOptions = {}) {
                 return;
               }
               const others = [...peers.values()].filter((p) => p !== replaced);
-              const reservedHostSlot = !host && !others.some((p) => p.host) ? 1 : 0;
-              if (others.length >= MAX_PARTICIPANTS - reservedHostSlot) {
+              if (!seatFree(others, host)) {
                 fail(socket, 'full');
+                return;
+              }
+              if (
+                !host &&
+                !resumeAdmission &&
+                others.filter((p) => !admitted(p)).length >= MAX_PENDING
+              ) {
+                fail(socket, 'waiting-full', RETRY_LATER);
                 return;
               }
               if (replaced) {
@@ -645,6 +667,10 @@ export async function buildServer(options: ServerOptions = {}) {
                 fail(socket, client.key ? 'auth' : 'outdated');
                 return;
               }
+              if (!admitted(client) && !seatFree([...peers.values()].filter((p) => p !== client))) {
+                fail(socket, 'full');
+                return;
+              }
               client.certificate = m.certificate;
               client.admission = admission;
               client.ready = true;
@@ -699,8 +725,19 @@ export async function buildServer(options: ServerOptions = {}) {
                     admission.role === (target.host ? 'host' : 'guest') &&
                     sameKey(target.key, admission.key) &&
                     !room.state.revoked.includes(admission.peer)
-                  )
+                  ) {
+                    // Admitting takes a seat. Without one the guest gets the same answer
+                    // as at the door, and the host learns why.
+                    if (
+                      !admitted(target) &&
+                      !seatFree([...peers.values()].filter((p) => p !== target))
+                    ) {
+                      fail(target.socket, 'full');
+                      fail(socket, 'full', false);
+                      return;
+                    }
                     target.admission = admission;
+                  }
                 } catch {
                   /* The guest verifies the certificate itself. */
                 }

@@ -712,9 +712,18 @@
 }
 .waiting-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   width: 100%;
   padding-left: 40px;
+}
+/* Rarer and with wider effect than "Ablehnen": on its own line, as a quiet link. */
+.waiting-actions .waiting-renew {
+  flex-basis: 100%;
+  padding: 2px 0;
+  font-size: 9px;
+  font-weight: 520;
+  color: #c9d7bc;
 }
 .waiting-actions .button,
 .waiting-room > .button {
