@@ -63,6 +63,8 @@ pub struct VidConferApp {
     /// Diagnostics (environment variables, see main.rs): join automatically with this name,
     /// write a screenshot after a delay and close.
     pub auto_join: Option<String>,
+    /// Diagnostics: open this side panel ("chat" or "participants") after joining.
+    pub open_panel: Option<String>,
     pub screenshot: Option<(std::path::PathBuf, Instant)>,
     screenshot_state: Arc<std::sync::atomic::AtomicU8>,
 }
@@ -113,6 +115,7 @@ impl VidConferApp {
             last_stage: Stage::Start,
             focus_input: true,
             auto_join: None,
+            open_panel: None,
             screenshot: None,
             screenshot_state: Default::default(),
         };
@@ -1060,6 +1063,13 @@ impl VidConferApp {
                 self.join(ctx);
             }
         }
+        if stage == Stage::Call {
+            match self.open_panel.take().as_deref() {
+                Some("chat") => self.chat_open = true,
+                Some("participants") => self.participants_open = true,
+                _ => {}
+            }
+        }
         let Some((path, at)) = self.screenshot.clone() else { return };
         ctx.request_repaint_after(Duration::from_millis(200));
         match self.screenshot_state.load(Ordering::Relaxed) {
@@ -1390,7 +1400,7 @@ fn participant_row(ui: &mut Ui, id: &str, name: &str, sub: &str, mic_on: bool, a
         if let Some((text, muted)) = action {
             let r = Rect::from_center_size(pos2(rect.right() - 14.0, cy), vec2(26.0, 26.0));
             let resp = ui.interact(r, Id::unique((id, "local-mute")), Sense::click());
-            let icon = if muted { Icon::SpeakerOff } else { Icon::Mic };
+            let icon = if muted { Icon::SpeakerOff } else { Icon::Speaker };
             if icon_button(ui, r, resp, icon, text, if muted { STOP_TEXT } else { REMOVE }).clicked() {
                 clicked = true;
             }

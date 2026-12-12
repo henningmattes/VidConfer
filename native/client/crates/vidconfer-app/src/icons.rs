@@ -26,6 +26,7 @@ pub enum Icon {
     Refresh,
     Clock,
     SpeakerOff,
+    Speaker,
 }
 
 /// Paints `icon` into `rect` (the 24x24 design grid is scaled to the rect).
@@ -158,6 +159,11 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Clock => {
             path(arc(12.0, 12.0, 9.0, 0.0, TAU), true);
             path(vec![p(12.0, 7.0), p(12.0, 12.0), p(15.5, 14.0)], false);
+        }
+        Icon::Speaker => {
+            path(vec![p(3.0, 9.0), p(7.0, 9.0), p(12.0, 5.0), p(12.0, 19.0), p(7.0, 15.0), p(3.0, 15.0)], true);
+            path(arc(13.0, 12.0, 4.0, -PI * 0.3, PI * 0.3), false);
+            path(arc(13.0, 12.0, 8.0, -PI * 0.3, PI * 0.3), false);
         }
         Icon::SpeakerOff => {
             path(vec![p(3.0, 9.0), p(7.0, 9.0), p(12.0, 5.0), p(12.0, 19.0), p(7.0, 15.0), p(3.0, 15.0)], true);
