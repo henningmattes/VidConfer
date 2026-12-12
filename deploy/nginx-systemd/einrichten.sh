@@ -88,7 +88,7 @@ restore_env() {
     sed -i '/^ORGANIZER_AUTH=/d' /etc/vidconfer/vidconfer.env
   fi
 }
-trap 'status=$?; [ "$status" -eq 0 ] || restore_env' EXIT
+trap 'status=$?; [ "$status" -eq 0 ] || restore_env; [ -z "$ENV_BACKUP" ] || rm -f "$ENV_BACKUP"' EXIT
 cat >/etc/vidconfer/vidconfer.env <<EOF
 NODE_ENV=production
 HOST=127.0.0.1
@@ -210,6 +210,7 @@ fi
 apply_site "$HERE/$SITE_TEMPLATE"
 # Release, settings and nginx site now match; the settings stay even if a later step fails.
 trap - EXIT
+[ -z "$ENV_BACKUP" ] || rm -f "$ENV_BACKUP"
 
 if [ "$TURN" -eq 1 ]; then
   step "STUN und TURN-Relay als Rückfallebene (coturn)"
