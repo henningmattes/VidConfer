@@ -14,6 +14,7 @@ pub mod chat;
 pub mod js;
 pub mod jws;
 mod types;
+pub mod whiteboard;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -78,6 +79,8 @@ pub enum Error {
     Renewal,
     #[error("Löschung nicht vom Gastgeber signiert.")]
     ChatDeletion,
+    #[error("Löschen des Whiteboards nicht vom Gastgeber signiert.")]
+    WhiteboardClear,
     #[error("Stummschaltung nicht vom Gastgeber signiert.")]
     Mute,
     #[error("Die Stummschaltung gilt einem anderen Teilnehmer.")]

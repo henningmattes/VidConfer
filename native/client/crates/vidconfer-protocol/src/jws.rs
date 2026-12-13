@@ -26,6 +26,7 @@ pub enum Purpose {
     ChatDelete,
     Mute,
     Possession,
+    WhiteboardClear,
 }
 
 impl Purpose {
@@ -39,6 +40,7 @@ impl Purpose {
             Purpose::ChatDelete => "VC-CHAT-DELETE",
             Purpose::Mute => "VC-MUTE",
             Purpose::Possession => "VC-POSSESSION",
+            Purpose::WhiteboardClear => "VC-WB-CLEAR",
         }
     }
     pub fn alg(self) -> &'static str {

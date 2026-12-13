@@ -5,11 +5,14 @@
 //
 // 1. TypeScript creates a room invitation, identities and valid as well as manipulated
 //    tokens (admissions, signals, renewals, admin commands with the newer room settings,
-//    chat deletions, mute requests) plus chat payloads and ICE server lists; the Rust
-//    example `crosscheck` must accept exactly the valid ones.
+//    chat deletions, mute requests, whiteboard clears) plus chat payloads, whiteboard
+//    messages and ICE server lists; the Rust example `crosscheck` must accept exactly the
+//    valid ones, and it must split whiteboard snapshots into exactly the same parts.
 // 2. Rust creates an identity, an invitation proof, a host-issued admission, signals, a
-//    renewal proof, admin commands, a chat deletion and mute requests; TypeScript must
-//    accept all of them.
+//    renewal proof, admin commands, a chat deletion, mute requests and a whiteboard clear;
+//    TypeScript must accept all of them.
+//
+// VIDCONFER_CROSSCHECK_RELEASE=1 builds the Rust helper with the release profile.
 import { spawnSync } from 'node:child_process';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +40,7 @@ import {
   signPossession,
   signRenewal,
   signSignal,
+  signWhiteboardClear,
   verifyAdmin,
   verifyAdmission,
   verifyChatDeletion,
@@ -45,8 +49,25 @@ import {
   verifyPossession,
   verifyRenewal,
   verifySignal,
+  verifyWhiteboardClear,
 } from '../../../packages/protocol/crypto.ts';
 import { parseChatPayload } from '../../../packages/protocol/chat.ts';
+import {
+  MAX_BOARD_STROKES,
+  MAX_CLEARED,
+  MAX_PART_POINTS,
+  MAX_SNAPSHOT_PARTS,
+  MAX_STROKE_POINTS,
+  WHITEBOARD_SCALE,
+  ownParts,
+  parseOwnPart,
+  parseSnapshotPart,
+  parseStrokePart,
+  parseStrokeRemoval,
+  parseSyncRequest,
+  parseWhiteboardClear,
+  snapshotParts,
+} from '../../../packages/protocol/whiteboard.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const workspace = resolve(here, '..');
@@ -63,10 +84,18 @@ function highS(token: string): boolean {
 function rust(request: object): any {
   const result = spawnSync(
     'cargo',
-    ['run', '-q', '-p', 'vidconfer-protocol', '--example', 'crosscheck'],
-    { cwd: workspace, input: JSON.stringify(request), encoding: 'utf8', shell: false },
+    [
+      'run',
+      '-q',
+      ...(process.env.VIDCONFER_CROSSCHECK_RELEASE === '1' ? ['--release'] : []),
+      '-p',
+      'vidconfer-protocol',
+      '--example',
+      'crosscheck',
+    ],
+    { cwd: workspace, input: JSON.stringify(request), encoding: 'utf8', shell: false, maxBuffer: 64 << 20 },
   );
-  if (result.status !== 0) throw new Error(`Rust crosscheck failed: ${result.stderr}`);
+  if (result.status !== 0) throw new Error(`Rust crosscheck failed: ${result.error ?? ''} ${result.stderr}`);
   return JSON.parse(result.stdout);
 }
 
@@ -227,6 +256,83 @@ const iceLists: [string, RTCIceServer[], boolean][] = [
   ['mixed schemes', [{ urls: ['stun:s.example.org', 'turn:t.example.org'], username: 'u', credential: 'c' }], false],
   ['other scheme', [{ urls: 'https://relay.example.org' }], false],
 ];
+// Whiteboard messages: [name, payload]; the expectation is TypeScript's own verdict.
+const uuid = () => crypto.randomUUID();
+const wbStroke = { type: 'wb-stroke', id: uuid(), part: 0, color: 2, width: 1, points: [0, 0, 5000, 2500, WHITEBOARD_SCALE, WHITEBOARD_SCALE] };
+const snapStroke = (points: number[] = [1, 2, 3, 4]) => ({ author: uuid(), id: uuid(), color: 4, width: 0, points });
+const ownStroke = (points: number[] = [9, 8, 7, 6], next = 0) => ({ id: uuid(), color: 3, width: 1, points, next });
+const wbSnapshot = { type: 'wb-snapshot', request: uuid(), part: 1, done: false, strokes: [snapStroke(), snapStroke([5, 5])], cleared: [uuid()] };
+const wbOwn = { type: 'wb-own', part: 0, done: true, strokes: [ownStroke(), ownStroke([1, 1, 2, 2], 4)], cleared: [] };
+const wbPayloads: [string, unknown][] = [
+  ['stroke ok', wbStroke],
+  ['stroke 64 points', { ...wbStroke, points: Array.from({ length: 2 * MAX_PART_POINTS }, (_, i) => i * 7) }],
+  ['stroke 65 points', { ...wbStroke, points: Array.from({ length: 2 * MAX_PART_POINTS + 2 }, () => 3) }],
+  ['stroke last part', { ...wbStroke, part: MAX_STROKE_POINTS - 1 }],
+  ['stroke part too high', { ...wbStroke, part: MAX_STROKE_POINTS }],
+  ['stroke float integer', JSON.parse(JSON.stringify(wbStroke).replace('"part":0', '"part":2.0'))],
+  ['stroke exponent coordinate', JSON.parse(JSON.stringify(wbStroke).replace('[0,0,', '[1e3,0,'))],
+  ['stroke fractional coordinate', { ...wbStroke, points: [0.5, 1] }],
+  ['stroke coordinate too large', { ...wbStroke, points: [1, WHITEBOARD_SCALE + 1] }],
+  ['stroke negative coordinate', { ...wbStroke, points: [-1, 1] }],
+  ['stroke odd points', { ...wbStroke, points: [1, 2, 3] }],
+  ['stroke no points', { ...wbStroke, points: [] }],
+  ['stroke text coordinate', { ...wbStroke, points: ['1', 2] }],
+  ['stroke with author', { ...wbStroke, author: uuid() }],
+  ['stroke with role', { ...wbStroke, role: 'host' }],
+  ['stroke colour 5', { ...wbStroke, color: 5 }],
+  ['stroke free colour', { ...wbStroke, color: '#ff0000' }],
+  ['stroke width 2', { ...wbStroke, width: 2 }],
+  ['stroke bad id', { ...wbStroke, id: 'strich' }],
+  ['stroke upper-case id', { ...wbStroke, id: wbStroke.id.toUpperCase() }],
+  ['remove ok', { type: 'wb-remove', id: uuid() }],
+  ['remove with author', { type: 'wb-remove', id: uuid(), author: uuid() }],
+  ['sync ok', { type: 'wb-sync', id: uuid() }],
+  ['sync with since', { type: 'wb-sync', id: uuid(), since: 0 }],
+  ['clear ok', { type: 'wb-clear', token: 'a.b.c' }],
+  ['clear token too long', { type: 'wb-clear', token: 'x'.repeat(8000) }],
+  ['clear token longest', { type: 'wb-clear', token: 'x'.repeat(7999) }],
+  ['clear token umlauts', { type: 'wb-clear', token: 'ä'.repeat(7999) }],
+  ['clear token emoji', { type: 'wb-clear', token: '😀'.repeat(4000) }],
+  ['snapshot ok', wbSnapshot],
+  ['snapshot long stroke', { ...wbSnapshot, strokes: [snapStroke(Array.from({ length: 2 * MAX_STROKE_POINTS }, () => 7))] }],
+  ['snapshot stroke too long', { ...wbSnapshot, strokes: [snapStroke(Array.from({ length: 2 * MAX_STROKE_POINTS + 2 }, () => 7))] }],
+  ['snapshot too many strokes', { ...wbSnapshot, strokes: Array.from({ length: MAX_BOARD_STROKES + 1 }, () => snapStroke([1, 1])) }],
+  ['snapshot part 31', { ...wbSnapshot, part: MAX_SNAPSHOT_PARTS - 1 }],
+  ['snapshot part 32', { ...wbSnapshot, part: MAX_SNAPSHOT_PARTS }],
+  ['snapshot done text', { ...wbSnapshot, done: 'true' }],
+  ['snapshot stroke with name', { ...wbSnapshot, strokes: [{ ...snapStroke(), name: 'Gastgeber' }] }],
+  ['snapshot 16 cleared', { ...wbSnapshot, cleared: Array.from({ length: MAX_CLEARED }, uuid) }],
+  ['snapshot 17 cleared', { ...wbSnapshot, cleared: Array.from({ length: MAX_CLEARED + 1 }, uuid) }],
+  ['snapshot without request', { ...wbSnapshot, request: undefined }],
+  ['own ok', wbOwn],
+  ['own with author', { ...wbOwn, author: uuid() }],
+  ['own stroke with author', { ...wbOwn, strokes: [{ ...ownStroke(), author: uuid() }] }],
+  ['own next too high', { ...wbOwn, strokes: [ownStroke([1, 1], MAX_STROKE_POINTS)] }],
+  ['own with request', { ...wbOwn, request: uuid() }],
+  ['unknown wb type', { type: 'wb-undo', id: uuid() }],
+];
+const wbParse = (payload: any) =>
+  ({
+    'wb-stroke': parseStrokePart,
+    'wb-remove': parseStrokeRemoval,
+    'wb-sync': parseSyncRequest,
+    'wb-clear': parseWhiteboardClear,
+    'wb-snapshot': parseSnapshotPart,
+    'wb-own': parseOwnPart,
+  })[payload?.type as string]?.(payload);
+const wbClear = await signWhiteboardClear(invite);
+// Snapshot splitting: a board at its point cap with five-digit coordinates, and many small
+// strokes; Rust must produce byte-identical parts.
+const fullBoard = Array.from({ length: 40 }, () => snapStroke(Array.from({ length: 2 * MAX_STROKE_POINTS }, (_, i) => (i * 37) % (WHITEBOARD_SCALE + 1))));
+const manySmall = Array.from({ length: MAX_BOARD_STROKES }, () => snapStroke([1, 2, 3, 4]));
+const clearedIds = Array.from({ length: 20 }, uuid);
+const ownFull = Array.from({ length: 40 }, (_, k) => ownStroke(Array.from({ length: 2 * MAX_STROKE_POINTS }, () => WHITEBOARD_SCALE), k % 3));
+const partCases = [
+  { name: 'wb parts full board', kind: 'wbParts', strokes: fullBoard, cleared: clearedIds, request: uuid(), own: false, expect: true },
+  { name: 'wb parts many small', kind: 'wbParts', strokes: manySmall, cleared: [], request: uuid(), own: false, expect: true },
+  { name: 'wb parts empty', kind: 'wbParts', strokes: [], cleared: [], request: uuid(), own: false, expect: true },
+  { name: 'wb own parts full', kind: 'wbParts', strokes: ownFull, cleared: clearedIds.slice(0, 3), own: true, expect: true },
+];
 const cases = [
   { name: 'proof ok', kind: 'invitationProof', token: await invitationProof(invite, alice), expect: true },
   {
@@ -351,6 +457,37 @@ const cases = [
   { name: 'admin token is no mute', kind: 'mute', token: await signAdmin(invite, lock), recipient, expect: false },
   ...chatPayloads.map(([name, payload, expect]) => ({ name: `chat payload ${name}`, kind: 'chatPayload', payload, expect })),
   ...iceLists.map(([name, servers, expect]) => ({ name: `ice servers ${name}`, kind: 'iceServers', servers, expect })),
+  ...wbPayloads.map(([name, payload]) => ({ name: `wb ${name}`, kind: 'wbMessage', payload, expect: !!wbParse(payload) })),
+  { name: 'wb clear token ok', kind: 'wbClear', token: wbClear, expect: true },
+  {
+    name: 'wb clear token other room',
+    kind: 'wbClear',
+    token: await signWhiteboardClear({ ...invite, roomId: uuid() }),
+    expect: false,
+  },
+  {
+    name: 'wb clear token other host',
+    kind: 'wbClear',
+    token: await signWhiteboardClear({ ...invite, hostPrivate: otherHost.privateKey }),
+    expect: false,
+  },
+  {
+    name: 'wb clear signed by a guest',
+    kind: 'wbClear',
+    token: await new SignJWT({ room: invite.roomId })
+      .setProtectedHeader({ alg: 'ES256', typ: 'VC-WB-CLEAR' })
+      .setIssuer('vidconfer-v1')
+      .setAudience('vidconfer-v1:VC-WB-CLEAR')
+      .setIssuedAt()
+      .setNotBefore(time - 2)
+      .setExpirationTime(time + 45)
+      .setJti(uuid())
+      .sign(bob.privateKey),
+    expect: false,
+  },
+  { name: 'chat deletion is no wb clear', kind: 'wbClear', token: deletion, expect: false },
+  { name: 'wb clear is no chat deletion', kind: 'chatDeletion', token: wbClear, expect: false },
+  ...partCases,
 ];
 const names = ['  Anna ', '\u0000', 'Zoë 😀', 'x'.repeat(80), '﻿BOM　', 'a\u0085'];
 
@@ -373,6 +510,20 @@ for (const [name, payload, expect] of chatPayloads) {
   assert.equal(!!ts, expect, `TypeScript chat payload ${name}`);
   const r = verified.results[cases.findIndex((c) => c.name === `chat payload ${name}`)];
   if (ts) assert.deepEqual(r.value, ts, `chat payload ${name} content`);
+}
+// Whiteboard messages: same verdicts (checked above) and the same parsed content.
+for (const [name, payload] of wbPayloads) {
+  const ts = wbParse(payload);
+  const r = verified.results[cases.findIndex((c) => c.name === `wb ${name}`)];
+  if (ts) assert.deepEqual(r.value, JSON.parse(JSON.stringify(ts)), `wb ${name} content`);
+}
+const tsClear = await verifyWhiteboardClear(wbClear, invite.hostPublic, invite.roomId);
+assert.deepEqual(verified.results[cases.findIndex((c) => c.name === 'wb clear token ok')].value, tsClear);
+for (const c of partCases) {
+  const ts = c.own ? ownParts(c.strokes as any, c.cleared) : snapshotParts(c.strokes as any, c.cleared, c.request!);
+  const r = verified.results[cases.findIndex((x) => x.name === c.name)];
+  assert.equal(JSON.stringify(r.value), JSON.stringify(ts), `${c.name}: identical parts`);
+  checked++;
 }
 const settings = verified.results[cases.findIndex((c) => c.name === 'admin chat mode')];
 assert.equal(settings.value.chat, 'host');
@@ -444,6 +595,9 @@ const proven = await verifyPossession(produced.possession, {
 });
 assert.deepEqual(proven, { kty: 'EC', crv: 'P-256', x: produced.identity.publicKey.x, y: produced.identity.publicKey.y });
 await assert.rejects(verifyPossession(produced.possession, { room: invite.roomId, peer: produced.identity.id, session: produced.identity.session, challenge: randomSecret() }));
+const rustClear = await verifyWhiteboardClear(produced.whiteboardClear, invite.hostPublic, invite.roomId);
+assert.match(rustClear.id, /^[0-9a-f-]{36}$/);
+await assert.rejects(verifyWhiteboardClear(produced.whiteboardClear, invite.hostPublic, crypto.randomUUID()));
 const rotated = await verifyAdmin(produced.rotate.token, invite.hostPublic, invite.roomId);
 assert.equal(rotated.action, 'rotate');
 assert.equal(rotated.accessToken, produced.rotate.command.accessToken);
@@ -458,7 +612,7 @@ console.log(
   JSON.stringify({
     ok: true,
     tsTokensCheckedByRust: cases.length,
-    rustTokensCheckedByTs: produced.signals.length + produced.admin.length + 8,
+    rustTokensCheckedByTs: produced.signals.length + produced.admin.length + 9,
     assertions: checked,
     highS: { typescript: tsHighS, rust: rustHighS, of: 32 },
   }),

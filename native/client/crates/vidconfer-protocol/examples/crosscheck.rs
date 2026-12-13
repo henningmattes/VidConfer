@@ -102,6 +102,11 @@ fn verify(request: &Value) -> Value {
             "iceServers" => check_ice_servers(&case["servers"])
                 .map(|s| serde_json::to_value(s).unwrap())
                 .map_err(|e| e.to_string()),
+            "wbMessage" => wb_message(&case["payload"]).ok_or_else(|| "invalid".to_owned()),
+            "wbClear" => whiteboard::verify_whiteboard_clear(token, &guest_invite.host_public, &room)
+                .map(|c| json!({ "id": c.id, "issuedAt": c.issued_at }))
+                .map_err(|e| e.to_string()),
+            "wbParts" => Ok(wb_parts(case)),
             other => panic!("unknown case kind {other}"),
         };
         results.push(match outcome {
@@ -247,10 +252,61 @@ fn produce(request: &Value) -> Value {
             session: recipient_session.to_owned(),
         }).unwrap(),
         "muteAll": sign_mute(&invite, &MuteTarget::All).unwrap(),
+        "whiteboardClear": whiteboard::sign_whiteboard_clear(&invite).unwrap(),
         "possession": sign_possession(&identity, &invite.room_id, request["challenge"].as_str().unwrap()).unwrap(),
         "rotate": { "command": rotate, "token": sign_admin(&invite, &rotate).unwrap() },
         "secretHash": { "input": new_secret, "hash": secret_hash(&new_secret) },
         "guestLink": invite_url(&invite, origin, false).unwrap(),
         "hostLink": invite_url(&invite, origin, true).unwrap(),
     })
+}
+
+/// Parses a whiteboard message like the receivers do; `None` if it is invalid.
+fn wb_message(payload: &Value) -> Option<Value> {
+    use whiteboard::*;
+    let value = match payload["type"].as_str()? {
+        "wb-stroke" => serde_json::to_value(parse_stroke_part(payload)?),
+        "wb-remove" => Ok(json!({ "type": "wb-remove", "id": parse_stroke_removal(payload)? })),
+        "wb-sync" => Ok(json!({ "type": "wb-sync", "id": parse_sync_request(payload)? })),
+        "wb-clear" => Ok(json!({ "type": "wb-clear", "token": parse_whiteboard_clear(payload)? })),
+        "wb-snapshot" => serde_json::to_value(parse_snapshot_part(payload)?),
+        "wb-own" => serde_json::to_value(parse_own_part(payload)?),
+        _ => return None,
+    };
+    value.ok()
+}
+
+/// `snapshotParts` or `ownParts` of the given strokes, for a byte-exact comparison.
+fn wb_parts(case: &Value) -> Value {
+    use whiteboard::*;
+    let points = |s: &Value| s["points"].as_array().unwrap().iter().map(|p| p.as_u64().unwrap() as u16).collect::<Vec<_>>();
+    let text = |s: &Value, k: &str| s[k].as_str().unwrap().to_owned();
+    let number = |s: &Value, k: &str| s[k].as_u64().unwrap();
+    let cleared: Vec<String> = case["cleared"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_owned()).collect();
+    let strokes = case["strokes"].as_array().unwrap();
+    if case["own"] == true {
+        let strokes: Vec<OwnStroke> = strokes
+            .iter()
+            .map(|s| OwnStroke {
+                id: text(s, "id"),
+                color: number(s, "color") as u8,
+                width: number(s, "width") as u8,
+                points: points(s),
+                next: number(s, "next") as u32,
+            })
+            .collect();
+        serde_json::to_value(own_parts(&strokes, &cleared)).unwrap()
+    } else {
+        let strokes: Vec<SnapshotStroke> = strokes
+            .iter()
+            .map(|s| SnapshotStroke {
+                author: text(s, "author"),
+                id: text(s, "id"),
+                color: number(s, "color") as u8,
+                width: number(s, "width") as u8,
+                points: points(s),
+            })
+            .collect();
+        serde_json::to_value(snapshot_parts(&strokes, &cleared, case["request"].as_str().unwrap())).unwrap()
+    }
 }
