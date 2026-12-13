@@ -259,27 +259,36 @@ async function checkBrowserMedia(page, round, native) {
       for (let i = 0; i < data.length; i += 97) hash = (hash * 31 + data[i]) | 0;
       return { width: v.videoWidth, height: v.videoHeight, currentTime: v.currentTime, frames: v.getVideoPlaybackQuality().totalVideoFrames, hash };
     });
+  let first = await sample();
+  await sleep(3000);
+  let second = await sample();
+  // Audio first: the main round's script switches the microphone off 15 s after the video.
+  const stats = await inboundStats(page);
+  const audio = stats.find((s) => s.kind === 'audio');
   // The encoder may start smaller while its bandwidth estimate ramps up (the "auto" profile
   // for a 640x360 pattern allows 300 kbit/s); wait up to 30 s for the full size.
-  const sizes = [];
-  let first = await sample();
-  for (const until = Date.now() + 30_000; !(first.width === 640 && first.height === 360) && Date.now() < until; ) {
-    if (sizes.at(-1) !== `${first.width}x${first.height}`) sizes.push(`${first.width}x${first.height}`);
+  const sizes = [`${first.width}x${first.height}`];
+  let waited = false;
+  for (const until = Date.now() + 30_000; !(second.width === 640 && second.height === 360) && Date.now() < until; ) {
+    if (sizes.at(-1) !== `${second.width}x${second.height}`) sizes.push(`${second.width}x${second.height}`);
     await sleep(500);
-    first = await sample();
+    second = await sample();
+    waited = true;
   }
-  sizes.push(`${first.width}x${first.height}`);
-  await sleep(3000);
-  const second = await sample();
-  check(`${round}: browser renders the native test pattern at 640x360`, first.width === 640 && first.height === 360, sizes.join(' -> '));
+  if (sizes.at(-1) !== `${second.width}x${second.height}`) sizes.push(`${second.width}x${second.height}`);
+  if (waited) {
+    // Progress over another 3 s at the final size.
+    first = second;
+    await sleep(3000);
+    second = await sample();
+  }
+  check(`${round}: browser renders the native test pattern at 640x360`, second.width === 640 && second.height === 360, sizes.join(' -> '));
   check(
     `${round}: native video is progressing in the browser`,
     second.currentTime > first.currentTime + 2 && second.frames > first.frames + 10 && second.hash !== first.hash,
     `frames ${first.frames} -> ${second.frames}`,
   );
-  const stats = await inboundStats(page);
-  const video = stats.find((s) => s.kind === 'video' && s.framesDecoded > 0);
-  const audio = stats.find((s) => s.kind === 'audio');
+  const video = (await inboundStats(page)).find((s) => s.kind === 'video' && s.framesDecoded > 0);
   check(`${round}: browser decodes native video (inbound-rtp)`, video?.framesDecoded > 20, video ? `${video.framesDecoded} frames, ${video.codec}` : 'none');
   check(
     `${round}: browser receives native audio`,
