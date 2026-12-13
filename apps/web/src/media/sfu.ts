@@ -268,6 +268,10 @@ export class SfuTransport implements Transport {
     this.revoked = new Set(revoked);
     for (const id of revoked) this.remove(id);
   }
+  // Host only: a new epoch although nobody joined or left, for a renewed invitation link.
+  rotateKeys() {
+    this.membershipChanged();
+  }
   // Host only: a new epoch for the current members, shortly after a change.
   private membershipChanged() {
     if (!this.host || this.disposed) return;

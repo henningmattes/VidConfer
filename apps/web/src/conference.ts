@@ -1262,6 +1262,8 @@ export class Conference {
     await this.flushAdmin();
     const sent = this.flushed >= command.version;
     await this.acceptAdmin(token, newSecret);
+    // Server mode: a renewed link also gets a new media key.
+    if (action === 'rotate' && this.mesh instanceof SfuTransport) this.mesh.rotateKeys();
     // Ending the room closes this tab's connection; an end the server has not received
     // yet is handed over separately.
     if (command.ended && !sent) void this.deliverPending();

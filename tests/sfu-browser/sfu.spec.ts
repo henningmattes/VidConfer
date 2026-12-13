@@ -278,3 +278,53 @@ test('removing a participant cuts its SFU session and subscriptions at once', as
     await Promise.all(people.map((p) => p.context.close()));
   }
 });
+
+test('the host switches a running P2P conference to the server mode and back', async ({
+  browser,
+}) => {
+  const people = await Promise.all([participant(browser), participant(browser)]);
+  const [host, anna] = people;
+  try {
+    await host.page.goto(`${ORIGIN}/`);
+    await host.page.getByRole('button', { name: 'Konferenz starten', exact: true }).click();
+    await expect(host.page.locator('#media-p2p')).toBeChecked();
+    await host.page.getByRole('button', { name: 'Raum erstellen', exact: true }).click();
+    await host.page.locator('#display-name').waitFor();
+    const link = await host.page
+      .getByRole('textbox', { name: 'Einladungslink', exact: true })
+      .inputValue();
+    await join(host.page, 'Gastgeberin', true);
+    await enter(anna.page, link, 'Anna');
+    for (const p of people) {
+      await expect(p.page.locator(`${remote}[data-status="connected"]`)).toHaveCount(1, {
+        timeout: 60_000,
+      });
+      await expect(p.page.locator('.security-badge')).toContainText('Direkt');
+    }
+    await host.page.locator('.security-badge').click();
+    await host.page.getByTestId('media-route-switch').click();
+    for (const p of people) {
+      await expect(p.page.locator('.security-badge')).toContainText('Über Server', {
+        timeout: 30_000,
+      });
+      await expect(p.page.locator(`${remote}[data-status="connected"]`)).toHaveCount(1, {
+        timeout: 60_000,
+      });
+    }
+    await expect
+      .poll(async () => (await received(anna.page)).video.filter((v) => v.decoded > 20).length, {
+        timeout: 60_000,
+      })
+      .toBeGreaterThanOrEqual(1);
+    expect((await sfuDebug('stats')).sessions).toBe(2);
+    // Back to direct connections: the SFU sessions end.
+    await host.page.getByTestId('media-route-switch').click();
+    await expect.poll(async () => (await sfuDebug('stats')).sessions).toBe(0);
+    for (const p of people)
+      await expect(p.page.locator(`${remote}[data-status="connected"]`)).toHaveCount(1, {
+        timeout: 60_000,
+      });
+  } finally {
+    await Promise.all(people.map((p) => p.context.close()));
+  }
+});
