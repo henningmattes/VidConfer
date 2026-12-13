@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use vidconfer_core::background::BackgroundChoice;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
@@ -12,6 +13,37 @@ pub struct Settings {
     pub camera: Option<String>,
     pub microphone: Option<String>,
     pub speaker: Option<String>,
+    /// The last background replacement: "blur", "color:#rrggbb" or "image" (with
+    /// `background_image`). "Nicht ersetzen" is never stored: like in the web app it lasts
+    /// until the conference is left.
+    pub background: Option<String>,
+    /// Path of the own background picture (a local file; the picture itself is not copied).
+    pub background_image: Option<String>,
+}
+
+impl Settings {
+    /// The stored replacement, or the web app's default ("Salbei").
+    pub fn background_choice(&self) -> BackgroundChoice {
+        match (self.background.as_deref(), &self.background_image) {
+            (Some("image"), Some(path)) if !path.is_empty() => BackgroundChoice::Image(path.into()),
+            (Some(spec), _) if spec != "image" => {
+                BackgroundChoice::parse(spec).ok().filter(|c| c.replaces()).unwrap_or_default()
+            }
+            _ => BackgroundChoice::default(),
+        }
+    }
+
+    /// Stores a replacement; "Nicht ersetzen" is ignored.
+    pub fn set_background(&mut self, choice: &BackgroundChoice) {
+        match choice {
+            BackgroundChoice::None => {}
+            BackgroundChoice::Image(path) => {
+                self.background = Some("image".into());
+                self.background_image = Some(path.to_string_lossy().into_owned());
+            }
+            other => self.background = Some(other.spec()),
+        }
+    }
 }
 
 fn path() -> Option<PathBuf> {
@@ -35,5 +67,29 @@ impl Settings {
         if let Ok(text) = serde_json::to_vec_pretty(self) {
             let _ = std::fs::write(path, text);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_background_replacement_is_stored_but_never_none() {
+        let mut settings: Settings = serde_json::from_str(r#"{"name":"Alex"}"#).unwrap();
+        assert_eq!(settings.background_choice(), BackgroundChoice::default());
+        settings.set_background(&BackgroundChoice::Blur);
+        settings.set_background(&BackgroundChoice::None);
+        assert_eq!(settings.background_choice(), BackgroundChoice::Blur);
+        settings.set_background(&BackgroundChoice::Image("C:\\Bilder\\Strand.jpg".into()));
+        let text = serde_json::to_string(&settings).unwrap();
+        assert!(text.contains(r#""background":"image""#) && text.contains("Strand.jpg"), "{text}");
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.background_choice(), BackgroundChoice::Image("C:\\Bilder\\Strand.jpg".into()));
+        settings.set_background(&BackgroundChoice::Color([0x26, 0x3e, 0x47]));
+        assert_eq!(settings.background.as_deref(), Some("color:#263e47"));
+        // Hand-edited nonsense falls back to the default.
+        settings.background = Some("none".into());
+        assert_eq!(settings.background_choice(), BackgroundChoice::default());
     }
 }

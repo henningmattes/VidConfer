@@ -215,6 +215,8 @@ pub struct Background {
     inner: Mutex<Inner>,
     options: BackgroundOptions,
     started: Instant,
+    /// Wall clock at creation (milliseconds since 1970), to relate the stats to other clocks.
+    created_epoch_ms: u64,
     pub stats: BackgroundStats,
     /// Called when the status changes (the interface repaints).
     on_change: Mutex<Option<crate::Repaint>>,
@@ -241,6 +243,7 @@ impl Background {
             }),
             options,
             started: Instant::now(),
+            created_epoch_ms: (crate::media::now_us() / 1000) as u64,
             stats: BackgroundStats::default(),
             on_change: Mutex::new(None),
         });
@@ -446,6 +449,7 @@ impl Background {
             "choice": status.choice.spec(),
             "state": format!("{:?}", status.state),
             "message": status.message,
+            "createdEpochMs": self.created_epoch_ms,
             "rawFrames": s.raw_frames.load(Ordering::Relaxed),
             "placeholderFrames": s.placeholder_frames.load(Ordering::Relaxed),
             "composedFrames": s.composed_frames.load(Ordering::Relaxed),

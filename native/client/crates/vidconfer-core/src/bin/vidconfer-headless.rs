@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use vidconfer_core::{Command, Engine, EngineOptions, MediaOptions, Stage, screen};
+use vidconfer_core::{Command, Engine, EngineOptions, MediaOptions, Stage, background, screen};
 
 const USAGE: &str = "\
 usage: vidconfer-headless [options] (--invite-stdin | --invite-file PATH | INVITE_URL)
@@ -42,6 +42,12 @@ usage: vidconfer-headless [options] (--invite-stdin | --invite-file PATH | INVIT
   --screen-test SECONDS  capture --screen-target (default monitor:0) with Windows Graphics
                          Capture without any call, report frames and size, send nothing, exit
   --list-sources         print the monitors and windows that could be shared, exit
+  --background SPEC      replace the camera background: none | blur | color:#rrggbb | image:PATH
+                         (without it the camera is sent unprocessed, as before);
+                         --script also knows background=SPEC
+  --model-delay SECONDS  hold the segmentation model back this long (loading phase)
+  --person PATH          draw this picture (e.g. tests/fixtures/astronaut.png) into the test
+                         pattern, bottom centre
 ";
 
 struct Args {
@@ -63,6 +69,17 @@ struct Args {
     screen_test: Option<u64>,
     screen_target: String,
     list_sources: bool,
+    background: Option<background::BackgroundChoice>,
+    model_delay: f64,
+    person: Option<String>,
+}
+
+/// The background replacement for `--background` (None: unprocessed camera).
+fn background_for(args: &Args) -> Option<Arc<background::Background>> {
+    let choice = args.background.clone()?;
+    let options =
+        background::BackgroundOptions { model_delay: Duration::from_secs_f64(args.model_delay), ..Default::default() };
+    Some(background::Background::with_options(choice, options))
 }
 
 fn on_off(value: &str) -> Result<bool, String> {
@@ -93,6 +110,9 @@ fn parse_args() -> Result<Args, String> {
         screen_test: None,
         screen_target: "monitor:0".into(),
         list_sources: false,
+        background: None,
+        model_delay: 0.0,
+        person: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -124,6 +144,9 @@ fn parse_args() -> Result<Args, String> {
             "--screen-test" => args.screen_test = Some(value()?.parse().map_err(|_| "bad --screen-test")?),
             "--screen-target" => args.screen_target = value()?,
             "--list-sources" => args.list_sources = true,
+            "--background" => args.background = Some(background::BackgroundChoice::parse(&value()?)?),
+            "--model-delay" => args.model_delay = value()?.parse().map_err(|_| "bad --model-delay")?,
+            "--person" => args.person = Some(value()?),
             "--size" => {
                 let v = value()?;
                 let (w, h) = v.split_once('x').ok_or("bad --size")?;
@@ -155,8 +178,8 @@ fn log(started: Instant, text: impl AsRef<str>) {
 }
 
 /// Opens the real camera through the same pipeline as a call, without joining anything.
-fn camera_test(seconds: u64) -> ExitCode {
-    let engine = Engine::new(EngineOptions::default(), Arc::new(|| {}));
+fn camera_test(seconds: u64, background: Option<Arc<background::Background>>) -> ExitCode {
+    let engine = Engine::new(EngineOptions { background, ..Default::default() }, Arc::new(|| {}));
     let cameras = vidconfer_core::camera::list_cameras();
     eprintln!("cameras: {:?}", cameras.iter().map(|c| &c.name).collect::<Vec<_>>());
     engine.set_camera(true);
@@ -171,6 +194,7 @@ fn camera_test(seconds: u64) -> ExitCode {
         "height": preview.height.load(Ordering::Relaxed),
         "sent": engine.media().counters.video_frames_sent.load(Ordering::Relaxed),
         "error": state.camera_error,
+        "background": engine.background().map(|b| b.report()),
         "audioDevices": {
             "available": state.audio_available,
             "microphones": engine.view().devices.microphones.iter().map(|d| d.name.clone()).collect::<Vec<_>>(),
@@ -276,7 +300,16 @@ fn main() -> ExitCode {
         }
     };
     if let Some(seconds) = args.camera_test {
-        return camera_test(seconds);
+        return camera_test(seconds, background_for(&args));
+    }
+    if let Some(path) = &args.person {
+        match background::picture::load_image(std::path::Path::new(path)) {
+            Ok(picture) => vidconfer_core::synthetic::set_overlay(Some(picture)),
+            Err(error) => {
+                eprintln!("error: --person: {error}");
+                return ExitCode::from(64);
+            }
+        }
     }
     if args.list_sources {
         return list_sources();
@@ -287,8 +320,10 @@ fn main() -> ExitCode {
     let started = Instant::now();
     let options = EngineOptions {
         media: MediaOptions { synthetic: true, synthetic_size: args.size, synthetic_fps: args.fps },
+        background: background_for(&args),
         ..Default::default()
     };
+    let mut background_switches: Vec<Value> = Vec::new();
     let engine = Engine::new(options, Arc::new(|| {}));
     engine.open_link(&args.invite);
     // Link check.
@@ -446,6 +481,19 @@ fn main() -> ExitCode {
                         other => {
                             if let Some(spec) = other.strip_prefix("share=") {
                                 start_share(spec, &mut own_shares);
+                            } else if let Some(spec) = other.strip_prefix("background=") {
+                                match (engine.background(), background::BackgroundChoice::parse(spec)) {
+                                    (Some(b), Ok(choice)) => {
+                                        b.set_choice(choice);
+                                        background_switches.push(json!({
+                                            "atMs": started.elapsed().as_millis() as u64,
+                                            "atEpochMs": vidconfer_core::media::now_us() / 1000,
+                                            "spec": spec,
+                                        }));
+                                    }
+                                    (None, _) => log(started, "background switch needs --background"),
+                                    (_, Err(error)) => log(started, error),
+                                }
                             } else if let Some(text) = other.strip_prefix("chat=") {
                                 chat_request += 1;
                                 pending_chat = Some((chat_request, text.to_owned(), Instant::now()));
@@ -516,6 +564,8 @@ fn main() -> ExitCode {
             "sharesAtEnd": engine.media().local_shares().len(),
         },
         "shareNotice": engine.media().take_share_notice(),
+        "background": engine.background().map(|b| b.report()),
+        "backgroundSwitches": background_switches,
         "remote": remote_report(&seen),
         "remoteScreens": screens_seen.iter().map(|s| json!({
             "peer": s.peer,
