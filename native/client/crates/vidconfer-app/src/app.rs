@@ -1080,6 +1080,8 @@ impl VidConferApp {
                 Some("participants") => self.participants_open = true,
                 Some("share") => self.open_share_picker(),
                 Some("whiteboard") => self.toggle_whiteboard(),
+                Some("devices") => self.open_dialog(Dialog::Devices),
+                Some("leave") => self.open_dialog(Dialog::Leave),
                 _ => {}
             }
             let (authenticated, connected) = {
