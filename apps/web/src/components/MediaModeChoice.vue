@@ -38,3 +38,25 @@ onMounted(async () => {
     </p>
   </fieldset>
 </template>
+<style scoped>
+/* Only layout; colours and type come from the shared tokens in styles/base.css. */
+.media-mode-choice {
+  margin: 14px 0 0;
+  padding: 0;
+  border: 0;
+  display: grid;
+  gap: 10px;
+}
+.media-mode-choice .checkbox-field {
+  margin: 0;
+}
+.media-mode-choice legend {
+  padding: 0;
+  margin-bottom: 7px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.media-mode-choice .form-hint {
+  margin: 0;
+}
+</style>

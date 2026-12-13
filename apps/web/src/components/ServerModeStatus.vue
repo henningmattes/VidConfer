@@ -66,3 +66,14 @@ const canSwitch = computed(() => state.host && props.conference.sfuOffered);
     </button>
   </section>
 </template>
+<style scoped>
+/* Only layout; colours and type come from the shared tokens in styles/base.css. */
+.media-route {
+  margin-bottom: 14px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.media-route .button {
+  margin-top: 8px;
+}
+</style>
