@@ -22,10 +22,10 @@ use crate::icons::{self, Icon};
 use crate::settings::Settings;
 use crate::theme::{self, *};
 
+mod background;
 mod share;
 
 const NOTE_PRIVACY: &str = "Kein Konto. Keine Telemetrie. Direkte Verbindungen.";
-const NOTE_BACKGROUND: &str = "Diese Windows-Version ersetzt den Hintergrund noch nicht: Die anderen sehen dein Kamerabild mit deinem echten Hintergrund.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dialog {
@@ -72,6 +72,7 @@ pub struct VidConferApp {
     /// Diagnostics: share this source once admitted (`monitor:N`, `window:TITLE`, `synthetic`).
     pub auto_share: Option<String>,
     share_ui: share::ShareUi,
+    background_ui: background::BackgroundUi,
 }
 
 impl VidConferApp {
@@ -125,6 +126,7 @@ impl VidConferApp {
             screenshot_state: Default::default(),
             auto_share: None,
             share_ui: Default::default(),
+            background_ui: Default::default(),
         };
         if let Some(link) = link.filter(|l| !l.trim().is_empty()) {
             app.link_input = link.trim().to_owned();
@@ -296,7 +298,7 @@ impl VidConferApp {
         let right = Rect::from_min_max(pos2(left.right() + 28.0, body.top()), body.max);
 
         // Camera preview with controls.
-        let tile = Rect::from_min_size(left.min, vec2(left.width(), (left.width() * 9.0 / 16.0).min(left.height() - 120.0)));
+        let tile = Rect::from_min_size(left.min, vec2(left.width(), (left.width() * 9.0 / 16.0).min(left.height() - 190.0)));
         let preview = self.engine.media().preview.clone();
         let name = if self.name_input.trim().is_empty() { "Deine Vorschau".to_owned() } else { self.name_input.trim().to_owned() };
         self.self_tile(&mut ui, tile, &preview, &name, media.camera_on, mic_on, false, "preview-tile");
@@ -334,12 +336,19 @@ impl VidConferApp {
                 }
             },
         );
-        let notice_rect = Rect::from_min_size(pos2(left.left(), controls.bottom() + 8.0), vec2(left.width(), 60.0));
+        let notice_rect = Rect::from_min_max(pos2(left.left(), controls.bottom() + 6.0), pos2(left.right(), left.bottom()));
         ui.scope_builder(UiBuilder::new().max_rect(notice_rect).id_salt("camera-notice"), |ui| {
             if !media.camera_error.is_empty() {
                 alert(ui, &media.camera_error);
-            } else {
-                note(ui, Icon::Info, NOTE_BACKGROUND);
+            }
+            if self.engine.background().is_some() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Dein Hintergrund").size(12.0).color(TEXT));
+                    ui.add_space(6.0);
+                    self.background_choices(ui, "preview", false);
+                });
+                ui.add_space(2.0);
+                self.background_notice(ui, false);
             }
             if !media.audio_available && !self.engine.media().synthetic() {
                 note(ui, Icon::MicOff, "Es wurde kein Audiogerät gefunden. Du kannst trotzdem teilnehmen, hörst und sprichst dann aber nicht.");
@@ -921,9 +930,8 @@ impl VidConferApp {
                             self.settings.speaker = speaker;
                             self.settings.save();
                         }
-                        ui.add_space(10.0);
-                        ui.label(RichText::new(NOTE_BACKGROUND).size(11.0).color(DIALOG_TEXT));
-                        ui.add_space(4.0);
+                        self.background_section(ui);
+                        ui.add_space(8.0);
                         let p = self.engine.media().profile();
                         ui.label(
                             RichText::new(format!("Gesendet wird höchstens {} × {}, {} Bilder/s.", p.width, p.height, p.frame_rate))
@@ -1125,6 +1133,7 @@ impl eframe::App for VidConferApp {
                 self.chat_open = false;
                 self.participants_open = false;
                 self.dialog = None;
+                self.background_after_call();
             }
             self.last_stage = stage;
         }
@@ -1140,6 +1149,7 @@ impl eframe::App for VidConferApp {
             self.chat_seen = incoming;
         }
         let unread = incoming.saturating_sub(self.chat_seen);
+        self.background_poll();
         self.shortcuts(&ctx, stage == Stage::Call);
         self.begin_video();
 

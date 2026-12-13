@@ -67,8 +67,19 @@ fn start_page_explains_invalid_and_host_links() {
 }
 
 #[test]
-fn preview_names_the_missing_background_replacement() {
-    let engine = engine();
+fn preview_offers_the_background_replacement() {
+    use vidconfer_core::background::{Background, BackgroundChoice, BackgroundOptions, TEXT_LOADING, TEXT_NONE};
+    // The model is held back: the preview says that the protection is being prepared.
+    let background = Background::with_options(
+        BackgroundChoice::default(),
+        BackgroundOptions { model_delay: std::time::Duration::from_secs(600), ..Default::default() },
+    );
+    let options = EngineOptions {
+        media: MediaOptions { synthetic: true, ..Default::default() },
+        background: Some(background.clone()),
+        ..Default::default()
+    };
+    let engine = Engine::new(options, Arc::new(|| {}));
     engine.shared().update(|v| {
         v.stage = Stage::Preview;
         v.room = Some(RoomInfo { title: "Teamrunde".into(), expires_at: 1_700_000_000_000, ..Default::default() });
@@ -77,10 +88,20 @@ fn preview_names_the_missing_background_replacement() {
     h.run();
     h.get_by_label("Teamrunde");
     h.get_by_label("Dein Anzeigename");
-    h.get_by_label_contains("ersetzt den Hintergrund noch nicht");
     for label in ["Mikrofon einschalten", "Geräte auswählen", "Jetzt beitreten"] {
         h.get_by_label(label);
     }
+    h.get_by_role_and_label(Role::Group, "Dein Hintergrund");
+    h.get_by_role_and_label(Role::Status, TEXT_LOADING);
+    assert_eq!(h.get_by_label("Hintergrund Salbei").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    for label in ["Hintergrund weichzeichnen", "Hintergrund Nacht", "Eigenes Hintergrundbild auswählen"] {
+        assert_eq!(h.get_by_label(label).accesskit_node().role(), Role::Button, "{label}");
+    }
+    // "Nicht ersetzen" is an explicit choice and says what the others see.
+    h.get_by_label("Hintergrund nicht ersetzen").click();
+    h.run();
+    assert_eq!(background.choice(), BackgroundChoice::None);
+    h.get_by_role_and_label(Role::Status, TEXT_NONE);
 }
 
 #[test]

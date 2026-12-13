@@ -19,6 +19,10 @@ chrono = { version = "=0.4.46", default-features = false, features = ["clock", "
 # Install, update and uninstall hooks of the Velopack installer (per-user, no admin rights).
 velopack = { version = "=1.2.161", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+# The file dialog for an own background picture (same version as in vidconfer-core).
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
+
 [dev-dependencies]
 egui_kittest = { version = "=0.38.0", features = ["eframe"] }
 

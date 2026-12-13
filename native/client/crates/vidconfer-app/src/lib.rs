@@ -1,6 +1,7 @@
 //! VidConfer für Windows: the egui interface on top of `vidconfer-core`.
 
 pub mod app;
+mod file_dialog;
 pub mod gpu_video;
 pub mod icons;
 mod png;

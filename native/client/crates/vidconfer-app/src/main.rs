@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use vidconfer_app::{VidConferApp, native_options};
-use vidconfer_core::{Engine, EngineOptions};
+use vidconfer_core::{Engine, EngineOptions, background};
 
 fn main() -> eframe::Result {
     // Velopack runs the app with hook arguments during install, update and uninstall and
@@ -52,6 +52,13 @@ fn main() -> eframe::Result {
                 let ctx = cc.egui_ctx.clone();
                 let mut options = EngineOptions::default();
                 options.media.synthetic = synthetic;
+                // Background replacement like the web app: the stored replacement (default
+                // "Salbei"); VIDCONFER_BACKGROUND=none|blur|color:#rrggbb|image:PATH overrides it
+                // for automated checks.
+                let choice = env("VIDCONFER_BACKGROUND")
+                    .and_then(|spec| background::BackgroundChoice::parse(&spec).ok())
+                    .unwrap_or_else(|| vidconfer_app::settings::Settings::load().background_choice());
+                options.background = Some(background::Background::new(choice));
                 let engine = Engine::new(options, Arc::new(move || ctx.request_repaint()));
                 let mut app = VidConferApp::new(cc, engine, link);
                 app.auto_join = join_as;
