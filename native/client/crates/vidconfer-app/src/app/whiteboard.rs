@@ -13,20 +13,18 @@ use vidconfer_core::protocol::WhiteboardMode;
 use vidconfer_core::protocol::whiteboard::{WHITEBOARD_ASPECT, WHITEBOARD_COLORS, WHITEBOARD_SCALE, WHITEBOARD_WIDTHS};
 use vidconfer_core::whiteboard::{Stroke, WhiteboardView};
 
-const PANEL: Color32 = Color32::from_rgb(0x1b, 0x30, 0x25);
-const PANEL_BORDER: Color32 = Color32::from_rgba_premultiplied(0x0f, 0x10, 0x0d, 0x17);
-const HINT: Color32 = Color32::from_rgb(0xa9, 0xbf, 0x98);
-const TOOL_BG: Color32 = Color32::from_rgb(0x21, 0x3a, 0x2c);
-const TOOL_HOVER: Color32 = Color32::from_rgb(0x2b, 0x46, 0x33);
-const TOOL_FG: Color32 = Color32::from_rgb(0xd3, 0xdf, 0xc7);
-const TOOL_BORDER: Color32 = Color32::from_rgba_premultiplied(0x23, 0x29, 0x1f, 0x40);
-const TOOL_ON_BG: Color32 = Color32::from_rgb(0xb8, 0xd6, 0x8f);
-const TOOL_ON_FG: Color32 = Color32::from_rgb(0x1c, 0x2f, 0x17);
-const CLEAR_FG: Color32 = Color32::from_rgb(0xf2, 0xce, 0xc1);
-const CLEAR_BORDER: Color32 = Color32::from_rgba_premultiplied(0x4d, 0x33, 0x2e, 0x66);
-const SWATCH_RING: Color32 = Color32::from_rgb(0x7f, 0xa3, 0x5a);
-const SWATCH_ON: Color32 = Color32::from_rgb(0xf2, 0xf8, 0xea);
-const SWATCH_OFF: Color32 = Color32::from_rgba_premultiplied(0x3a, 0x3b, 0x38, 0x40);
+const HINT: Color32 = theme::TEXT_MUTED;
+const TOOL_BG: Color32 = theme::GLASS;
+const TOOL_HOVER: Color32 = theme::GLASS_PRESS;
+const TOOL_FG: Color32 = theme::TEXT;
+const TOOL_BORDER: Color32 = theme::GLASS_BORDER;
+const TOOL_ON_BG: Color32 = theme::ACCENT;
+const TOOL_ON_FG: Color32 = theme::ON_ACCENT;
+const CLEAR_FG: Color32 = theme::DANGER_TEXT;
+const CLEAR_BORDER: Color32 = theme::DANGER_SOFT_BORDER;
+const SWATCH_RING: Color32 = theme::ACCENT;
+const SWATCH_ON: Color32 = Color32::WHITE;
+const SWATCH_OFF: Color32 = Color32::from_rgba_premultiplied(0x40, 0x40, 0x40, 0x40);
 
 pub(super) const OFF_TEXT: &str = "Der Gastgeber hat das Whiteboard ausgeschaltet.";
 const HELP_TEXT: &str = "Die Zeichenfläche lässt sich mit Maus, Stift oder Finger bedienen; ihr Inhalt ist nur als Bild verfügbar. Striche gehen verschlüsselt direkt an die verbundenen Teilnehmer und werden nicht gespeichert. Strg+Z entfernt deinen letzten Strich, Escape schließt das Whiteboard.";
@@ -229,8 +227,8 @@ impl VidConferApp {
             UiBuilder::new().id_salt("whiteboard").max_rect(rect).accessibility_role(Role::Region).accessibility_label("Whiteboard"),
             |ui| {
                 let p = ui.painter().clone();
-                p.rect(rect, 13.0, PANEL, egui::Stroke::new(1.0, PANEL_BORDER), StrokeKind::Inside);
-                let inner = Rect::from_min_max(rect.min + vec2(10.0, 8.0), rect.max - vec2(10.0, 10.0));
+                theme::surface(&p, rect, RADIUS_LG, theme::Surface::Panel);
+                let inner = Rect::from_min_max(rect.min + vec2(12.0, 9.0), rect.max - vec2(12.0, 12.0));
                 // Head: title, hint, close.
                 let head = Rect::from_min_size(inner.min, vec2(inner.width(), 28.0));
                 let cy = head.center().y;
@@ -283,7 +281,7 @@ impl VidConferApp {
             x += gap + w;
             r
         };
-        let measure = |text: &str, icon: bool| p.layout_no_wrap(text.into(), font(10.0), TOOL_FG).size().x + 18.0 + if icon { 20.0 } else { 0.0 };
+        let measure = |text: &str, icon: bool| p.layout_no_wrap(text.into(), font(10.0), TOOL_FG).size().x + 22.0 + if icon { 20.0 } else { 0.0 };
         let mut focus_target: Option<Response> = None;
         // Werkzeug.
         let tools = [(Tool::Pen, Icon::Pen, "Stift", "Stift"), (Tool::Eraser, Icon::Eraser, "Radierer", "Radierer: entfernt eigene Striche")];
@@ -370,9 +368,9 @@ impl VidConferApp {
         resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, &description));
         ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(HELP_TEXT));
         let painter = ui.painter_at(board.expand(1.0));
-        painter.rect_filled(board, 6.0, Color32::WHITE);
+        painter.rect_filled(board, 12.0, Color32::WHITE);
         paint_strokes(&painter, board, &view.strokes, ui.ctx().pixels_per_point());
-        painter.rect_stroke(board, 6.0, egui::Stroke::new(1.0, Color32::from_black_alpha(42)), StrokeKind::Outside);
+        painter.rect_stroke(board, 12.0, egui::Stroke::new(1.0, theme::GLASS_BORDER), StrokeKind::Outside);
         if can_draw && resp.hovered() {
             ui.ctx().set_cursor_icon(if self.whiteboard_ui.tool == Tool::Eraser { egui::CursorIcon::Cell } else { egui::CursorIcon::Crosshair });
         }
@@ -562,15 +560,20 @@ fn tool_button(
     } else {
         (if resp.hovered() && enabled { TOOL_HOVER } else { TOOL_BG }, TOOL_FG, TOOL_BORDER)
     };
-    p.rect(rect, 8.0, bg.gamma_multiply(fade), egui::Stroke::new(1.0, border.gamma_multiply(fade)), StrokeKind::Inside);
-    let mut x = rect.left() + 9.0;
+    // `.whiteboard-tool`: a glass pill, the accent gradient when pressed.
+    if on {
+        p.add(theme::accent_gradient_shape(rect, rect.height() / 2.0, false, enabled));
+    } else {
+        theme::pill(p, rect, bg.gamma_multiply(fade), border.gamma_multiply(fade));
+    }
+    let mut x = rect.left() + 11.0;
     if let Some(icon) = icon {
         icons::paint(p, Rect::from_center_size(pos2(x + 7.5, rect.center().y), vec2(15.0, 15.0)), icon, fg.gamma_multiply(fade));
         x += 20.0;
     }
     p.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, text, font(10.0), fg.gamma_multiply(fade));
     if resp.has_focus() {
-        p.rect_stroke(rect.expand(2.0), 9.0, focus_stroke(), StrokeKind::Outside);
+        p.rect_stroke(rect.expand(2.0), rect.height() / 2.0 + 2.0, focus_stroke(), StrokeKind::Outside);
     }
     resp.on_hover_text(a11y)
 }

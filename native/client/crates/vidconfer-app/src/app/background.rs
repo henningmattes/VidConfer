@@ -102,7 +102,7 @@ impl VidConferApp {
         let status = background.status();
         if status.state == BackgroundState::Error {
             if light {
-                ui.label(RichText::new(&status.message).size(12.0).color(LEAVE));
+                ui.label(RichText::new(&status.message).size(12.0).color(DANGER_TEXT));
             } else {
                 alert(ui, &status.message);
             }
@@ -123,7 +123,7 @@ impl VidConferApp {
         });
     }
 
-    /// The row of choices. `light`: on the white dialog.
+    /// The row of choices. `light`: in the device dialog.
     pub(super) fn background_choices(&mut self, ui: &mut Ui, id: &str, light: bool) {
         let Some(choice) = self.background_choice_now() else { return };
         let selected = match &choice {
@@ -144,7 +144,8 @@ impl VidConferApp {
         ui.scope_builder(
             UiBuilder::new()
                 .id_salt(("background-choices", id.to_owned()))
-                .layout(Layout::left_to_right(Align::Center))
+                // Align::Min: a centred row would take the whole height left in the dialog.
+                .layout(Layout::left_to_right(Align::Min))
                 .accessibility_role(Role::Group)
                 .accessibility_label("Dein Hintergrund"),
             |ui| {
@@ -156,7 +157,7 @@ impl VidConferApp {
                     resp.widget_info(|| WidgetInfo::selected(Role::Button, true, is_selected, &label));
                     paint_swatch(ui.painter(), rect, swatch, is_selected, resp.hovered(), light);
                     if resp.has_focus() {
-                        ui.painter().rect_stroke(rect.expand(3.0), 11.0, focus_stroke(), StrokeKind::Outside);
+                        ui.painter().rect_stroke(rect.expand(5.0), 17.0, focus_stroke(), StrokeKind::Outside);
                     }
                     let clicked = resp.clicked();
                     resp.on_hover_text(title);
@@ -200,10 +201,12 @@ impl VidConferApp {
 }
 
 fn paint_swatch(p: &egui::Painter, rect: Rect, swatch: Swatch, selected: bool, hovered: bool, light: bool) {
-    let radius = 9.0;
-    let border = if light { Color32::from_rgb(0xc9, 0xd4, 0xc3) } else { Color32::from_rgba_unmultiplied(0xe1, 0xeb, 0xd5, 0x40) };
-    let tile = if light { Color32::from_rgb(0xe8, 0xee, 0xe3) } else { Color32::from_rgb(0x20, 0x3a, 0x2e) };
-    let fg = if light { DIALOG_TITLE } else { TOOLBAR_FG };
+    // The dialog is dark glass too now: both places use the same swatches.
+    let _ = light;
+    let radius = 12.0;
+    let border = theme::GLASS_BORDER_STRONG;
+    let tile = Color32::from_rgb(0x1e, 0x24, 0x4e);
+    let fg = TEXT;
     match swatch {
         Swatch::Color(i) => {
             let [r, g, b] = COLORS[i].1;
@@ -233,12 +236,11 @@ fn paint_swatch(p: &egui::Painter, rect: Rect, swatch: Swatch, selected: bool, h
         _ => {}
     }
     if selected {
-        let ring = if light { DIALOG_TITLE } else { ACCENT };
-        p.rect_stroke(rect.expand(2.5), radius + 2.0, egui::Stroke::new(2.0, ring), StrokeKind::Outside);
+        p.rect_stroke(rect.expand(2.5), radius + 2.5, egui::Stroke::new(2.0, ACCENT), StrokeKind::Outside);
         if swatch != Swatch::Image {
             let on = match swatch {
                 Swatch::Color(i) if COLORS[i].0 == "Nacht" => Color32::WHITE,
-                Swatch::Color(_) => DIALOG_TITLE,
+                Swatch::Color(_) => ON_ACCENT,
                 _ => fg,
             };
             paint_check(p, inner, egui::Stroke::new(2.2, on));
