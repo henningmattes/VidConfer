@@ -289,11 +289,22 @@ fn rounded_outline(rect: Rect, radius: f32) -> Vec<Pos2> {
         (pos2(rect.left() + r, rect.top() + r), 0.5),
         (pos2(rect.right() - r, rect.top() + r), 0.75),
     ];
-    let mut points = Vec::with_capacity(4 * (steps + 1));
+    let mut arcs = Vec::with_capacity(4 * (steps + 1));
     for (center, start) in corners {
         for i in 0..=steps {
             let a = (start + 0.25 * i as f32 / steps as f32) * std::f32::consts::TAU;
-            points.push(center + vec2(a.cos(), a.sin()) * r);
+            arcs.push(center + vec2(a.cos(), a.sin()) * r);
+        }
+    }
+    // Long straight edges get points every 12 px: the fan from the centre then has narrow
+    // triangles, so a gradient shows no seams where neighbouring triangles meet.
+    let mut points = Vec::with_capacity(arcs.len() * 2);
+    for (i, &p) in arcs.iter().enumerate() {
+        points.push(p);
+        let next = arcs[(i + 1) % arcs.len()];
+        let pieces = ((next - p).length() / 12.0).floor() as usize;
+        for k in 1..pieces {
+            points.push(p + (next - p) * (k as f32 / pieces as f32));
         }
     }
     points
