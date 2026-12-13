@@ -20,6 +20,8 @@ pub enum Stage {
     Start,
     /// The link is being checked with the relay.
     Checking,
+    /// A new room is being created on the server.
+    Creating,
     /// Camera and microphone check, name and password.
     Preview,
     Call,
@@ -100,6 +102,15 @@ pub struct ChatEntry {
     pub deleted: bool,
 }
 
+/// A guest in the waiting room, as the host sees it (name from the invitation proof).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WaitingGuest {
+    pub id: String,
+    pub name: String,
+    /// Milliseconds since the epoch.
+    pub since: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomInfo {
@@ -151,6 +162,16 @@ pub struct View {
     pub invite_renewals: u32,
     /// The shared whiteboard (strokes, mode, hints).
     pub whiteboard: WhiteboardView,
+    /// This device is the host of the call (joined with the host link).
+    pub host: bool,
+    /// Host only: the host link with the current secrets (to keep or to open elsewhere).
+    pub host_link: Option<String>,
+    /// Host only: guests waiting for a decision, oldest first.
+    pub waiting: Vec<WaitingGuest>,
+    /// Host-signed setting: new guests wait for admission.
+    pub waiting_room: bool,
+    /// Host only: the restored settings carry no host signature and may be outdated.
+    pub state_unverified: bool,
 }
 
 impl Default for View {
@@ -183,6 +204,11 @@ impl Default for View {
             relay_connections: 0,
             invite_renewals: 0,
             whiteboard: WhiteboardView::default(),
+            host: false,
+            host_link: None,
+            waiting: Vec::new(),
+            waiting_room: false,
+            state_unverified: false,
         }
     }
 }
@@ -217,5 +243,10 @@ impl View {
         self.relay_connections = 0;
         self.invite_renewals = 0;
         self.whiteboard = WhiteboardView::default();
+        self.host = false;
+        self.host_link = None;
+        self.waiting.clear();
+        self.waiting_room = false;
+        self.state_unverified = false;
     }
 }

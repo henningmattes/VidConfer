@@ -488,3 +488,23 @@ fn clean_name_matches_typescript() {
     assert_eq!(clean_name("\u{0000}\u{001f}", "Teilnehmer"), "Teilnehmer");
     assert_eq!(clean_name(&"x".repeat(80), "Teilnehmer").len(), 60);
 }
+
+#[test]
+fn room_state_copies_are_host_signed_and_stay_verifiable_later() {
+    let f = fixture();
+    let room = &f.invite.room_id;
+    let state = RoomState { version: 2, waiting_room: Some(true), whiteboard: Some(WhiteboardMode::Off), ..state() };
+    let now = now_s();
+    let token = sign_room_state_at(&f.invite, &state, now - 3600).unwrap();
+    // Stored for an hour: still the host's signature, checked at its own time.
+    assert_eq!(verify_room_state_at(&token, &f.invite.host_public, room, now).unwrap(), state);
+    assert!(verify_room_state_at(&token, &f.invite.host_public, &uuid::Uuid::new_v4().to_string(), now).is_err());
+    // Older than a day, or from the future: refused.
+    assert!(verify_room_state_at(&token, &f.invite.host_public, room, now + 86_400).is_err());
+    assert!(verify_room_state_at(&token, &f.invite.host_public, room, now - 7200).is_err());
+    // An admin command is no room state, and another host key does not count.
+    let command = AdminCommand { state: state.clone(), room: room.clone(), action: AdminAction::Lock, target: None, access_token: None, secret_hash: None };
+    assert!(verify_room_state(&sign_admin(&f.invite, &command).unwrap(), &f.invite.host_public, room).is_err());
+    let (other, _) = create_host_keys();
+    assert!(verify_room_state(&sign_room_state(&f.invite, &state).unwrap(), &other, room).is_err());
+}

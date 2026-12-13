@@ -1,4 +1,4 @@
-﻿//! Rust port of the parts of `packages/protocol` (index.ts and crypto.ts) a VidConfer guest
+//! Rust port of the parts of `packages/protocol` (index.ts and crypto.ts) a VidConfer guest
 //! needs: invitation links, per-join identities, the HS256 invitation proof, admission
 //! certificates, ES256-signed signalling, renewal proofs and host administrative commands.
 //!
@@ -81,6 +81,8 @@ pub enum Error {
     ChatDeletion,
     #[error("Löschen des Whiteboards nicht vom Gastgeber signiert.")]
     WhiteboardClear,
+    #[error("Der gespeicherte Konferenzzustand ist nicht vom Gastgeber signiert.")]
+    RoomState,
     #[error("Stummschaltung nicht vom Gastgeber signiert.")]
     Mute,
     #[error("Die Stummschaltung gilt einem anderen Teilnehmer.")]
@@ -600,6 +602,40 @@ pub fn verify_admin_at(
         access_token: string("accessToken"),
         secret_hash: string("secretHash"),
     })
+}
+
+/// `signRoomState(invite, state)` (host side): a host-signed copy of the bare room state.
+/// Unlike an admin command it never contains the readable access token of a removal, so
+/// the server may keep it for a later host recovery.
+pub fn sign_room_state(invite: &Invite, state: &RoomState) -> Result<String> {
+    sign_room_state_at(invite, state, now_s())
+}
+
+pub fn sign_room_state_at(invite: &Invite, state: &RoomState, now: i64) -> Result<String> {
+    let host = invite.host_private.as_ref().ok_or(Error::MissingHostAuthority)?.signing_key()?;
+    let payload = serde_json::json!({ "room": invite.room_id, "state": state });
+    jws::sign(object(payload), Purpose::State, MESSAGE_SECONDS, SignKey::Ecdsa(&host), now)
+}
+
+/// `verifyRoomState(token, hostPublic, room)`: checked at the token's own time (stored
+/// states are older than 45 seconds), issued within the last 24 hours.
+pub fn verify_room_state(token: &str, host_public: &PublicJwk, room: &str) -> Result<RoomState> {
+    verify_room_state_at(token, host_public, room, now_s())
+}
+
+pub fn verify_room_state_at(token: &str, host_public: &PublicJwk, room: &str, now: i64) -> Result<RoomState> {
+    let untrusted = jws::decode_unverified(token).map_err(|_| Error::RoomState)?;
+    let iat = safe_integer(untrusted.get("iat")).ok_or(Error::RoomState)?;
+    if iat > now + 3 || iat < now - 86_400 {
+        return Err(Error::RoomState);
+    }
+    let key = host_public.verifying_key().map_err(|_| Error::RoomState)?;
+    let p = jws::verify(token, VerifyKey::Ecdsa(&key), Purpose::State, MESSAGE_SECONDS, Some(iat + 1), now)
+        .map_err(|_| Error::RoomState)?;
+    if !str_eq(p.get("room"), room) {
+        return Err(Error::RoomState);
+    }
+    RoomState::from_value(p.get("state").unwrap_or(&Value::Null)).ok_or(Error::RoomState)
 }
 
 /// `signRenewal(identity, room)`: fresh proof of possession of the session key.

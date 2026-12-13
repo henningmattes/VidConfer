@@ -75,6 +75,9 @@ fn verify(request: &Value) -> Value {
             "admin" => verify_admin(token, &guest_invite.host_public, &room)
                 .map(|c| serde_json::to_value(c).unwrap())
                 .map_err(|e| e.to_string()),
+            "roomState" => verify_room_state(token, &guest_invite.host_public, &room)
+                .map(|s| serde_json::to_value(s).unwrap())
+                .map_err(|e| e.to_string()),
             "chatDeletion" => verify_chat_deletion(token, &guest_invite.host_public, &room)
                 .map(|d| json!({ "peer": d.peer, "message": d.message }))
                 .map_err(|e| e.to_string()),
@@ -253,6 +256,7 @@ fn produce(request: &Value) -> Value {
         }).unwrap(),
         "muteAll": sign_mute(&invite, &MuteTarget::All).unwrap(),
         "whiteboardClear": whiteboard::sign_whiteboard_clear(&invite).unwrap(),
+        "roomState": sign_room_state(&invite, &RoomState { version: 7, locked: true, waiting_room: Some(true), chat: Some(ChatMode::Host), ..Default::default() }).unwrap(),
         "possession": sign_possession(&identity, &invite.room_id, request["challenge"].as_str().unwrap()).unwrap(),
         "rotate": { "command": rotate, "token": sign_admin(&invite, &rotate).unwrap() },
         "secretHash": { "input": new_secret, "hash": secret_hash(&new_secret) },

@@ -27,6 +27,8 @@ pub enum Purpose {
     Mute,
     Possession,
     WhiteboardClear,
+    /// A host-signed copy of the bare room state the server keeps for the host (`VC-STATE`).
+    State,
 }
 
 impl Purpose {
@@ -41,6 +43,7 @@ impl Purpose {
             Purpose::Mute => "VC-MUTE",
             Purpose::Possession => "VC-POSSESSION",
             Purpose::WhiteboardClear => "VC-WB-CLEAR",
+            Purpose::State => "VC-STATE",
         }
     }
     pub fn alg(self) -> &'static str {

@@ -18,6 +18,7 @@ use vidconfer_core::{Command, Engine, EngineOptions, MediaOptions, Stage, backgr
 
 const USAGE: &str = "\
 usage: vidconfer-headless [options] (--invite-stdin | --invite-file PATH | INVITE_URL)
+       vidconfer-headless [options] --create-room SERVER --invite-out PATH
        vidconfer-headless --camera-test SECONDS
 
   --name NAME            display name (default: Windows-Test)
@@ -61,6 +62,21 @@ Schwarz, Rot, Blau, Grün, Orange, WIDTH 0..1 = Dünn, Dick):
   wb-raw-line=X1;Y1;X2;Y2[;COLOR;WIDTH]  send a stroke without the local checks (shows that
                                       receivers enforce the host-signed mode themselves)
 The whiteboard section of the report lists the board at the end, its history and who drew what.
+
+Host (with a host link, or after --create-room):
+  --create-room SERVER   create a room on SERVER (e.g. http://localhost:4880) and join as host
+  --room-title TEXT      its title (default: Windows-Raum)
+  --room-password TEXT   its conference password (default: none)
+  --waiting-room on|off  new guests wait for admission (default: off)
+  --basic-user NAME      login for a reverse proxy in front of /api/rooms (HTTP Basic Auth);
+                         the password comes from env VIDCONFER_BASIC_PASSWORD
+  --invite-out PATH      write the guest invitation link of the room to PATH (a secret)
+  --host-script STEPS    comma-separated SECONDS:ACTION counted from joining; an action about a
+                         participant waits up to 60 s until that participant is there. ACTION is
+                         admit=NAME | admit-all | deny=NAME | deny-renew=NAME | remove=NAME |
+                         mute=NAME | mute-all | lock | unlock | end | renew-link |
+                         waiting-room=on|off | chat-mode=all|host|off | wb-mode=all|host|off |
+                         delete-chat=TEXT (a message of another participant with this text)
 ";
 
 struct Args {
@@ -86,6 +102,13 @@ struct Args {
     model_delay: f64,
     person: Option<String>,
     resolution: ResolutionChoice,
+    create_room: Option<String>,
+    room_title: String,
+    room_password: String,
+    waiting_room: bool,
+    basic_user: String,
+    invite_out: Option<String>,
+    host_script: Vec<(f64, String)>,
 }
 
 fn resolution(value: &str) -> Result<ResolutionChoice, String> {
@@ -168,6 +191,13 @@ fn parse_args() -> Result<Args, String> {
         model_delay: 0.0,
         person: None,
         resolution: ResolutionChoice::Auto,
+        create_room: None,
+        room_title: "Windows-Raum".into(),
+        room_password: String::new(),
+        waiting_room: false,
+        basic_user: String::new(),
+        invite_out: None,
+        host_script: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -203,6 +233,19 @@ fn parse_args() -> Result<Args, String> {
             "--model-delay" => args.model_delay = value()?.parse().map_err(|_| "bad --model-delay")?,
             "--person" => args.person = Some(value()?),
             "--resolution" => args.resolution = resolution(&value()?)?,
+            "--create-room" => args.create_room = Some(value()?),
+            "--room-title" => args.room_title = value()?,
+            "--room-password" => args.room_password = value()?,
+            "--waiting-room" => args.waiting_room = on_off(&value()?)?,
+            "--basic-user" => args.basic_user = value()?,
+            "--invite-out" => args.invite_out = Some(value()?),
+            "--host-script" => {
+                for step in value()?.split(',').filter(|s| !s.is_empty()) {
+                    let (at, action) = step.split_once(':').ok_or("bad --host-script step")?;
+                    args.host_script.push((at.parse().map_err(|_| "bad --host-script time")?, action.to_owned()));
+                }
+                args.host_script.sort_by(|a, b| a.0.total_cmp(&b.0));
+            }
             "--size" => {
                 let v = value()?;
                 let (w, h) = v.split_once('x').ok_or("bad --size")?;
@@ -220,7 +263,12 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown option {other}")),
         }
     }
-    if args.invite.is_empty() && args.camera_test.is_none() && args.screen_test.is_none() && !args.list_sources {
+    if args.invite.is_empty()
+        && args.create_room.is_none()
+        && args.camera_test.is_none()
+        && args.screen_test.is_none()
+        && !args.list_sources
+    {
         return Err("an invitation link is required".into());
     }
     if !["offerer", "answerer", "random"].contains(&args.role.as_str()) {
@@ -383,8 +431,19 @@ fn main() -> ExitCode {
     };
     let mut background_switches: Vec<Value> = Vec::new();
     let engine = Engine::new(options, Arc::new(|| {}));
-    engine.open_link(&args.invite);
-    // Link check.
+    match &args.create_room {
+        Some(server) => engine.create_room(vidconfer_core::link::NewRoom {
+            server: server.clone(),
+            user: args.basic_user.clone(),
+            login_password: std::env::var("VIDCONFER_BASIC_PASSWORD").unwrap_or_default(),
+            title: args.room_title.clone(),
+            password: args.room_password.clone(),
+            duration_minutes: 60,
+            waiting_room: args.waiting_room,
+        }),
+        None => engine.open_link(&args.invite),
+    }
+    // Link check or room creation.
     loop {
         let (stage, error) = {
             let v = engine.view();
@@ -400,6 +459,18 @@ fn main() -> ExitCode {
         }
     }
     log(started, "room checked");
+    let is_host = engine.host_link().is_some();
+    if let Some(path) = &args.invite_out {
+        match engine.guest_link() {
+            Some(link) => {
+                if let Err(error) = std::fs::write(path, link) {
+                    eprintln!("error: --invite-out: {error}");
+                    return ExitCode::from(64);
+                }
+            }
+            None => log(started, "--invite-out needs a host link or --create-room"),
+        }
+    }
     engine.media().set_resolution(args.resolution);
     if args.camera {
         engine.set_camera(true);
@@ -456,6 +527,10 @@ fn main() -> ExitCode {
     let mut board_max = 0usize;
     let mut board_announcements: Vec<String> = Vec::new();
     let mut quality_logged = 0usize;
+    let joined_at = Instant::now();
+    let mut host_steps: std::collections::VecDeque<(f64, String)> = args.host_script.clone().into();
+    let mut host_done: Vec<Value> = Vec::new();
+    let mut waiting_names: Vec<String> = Vec::new();
     loop {
         std::thread::sleep(Duration::from_millis(50));
         let changes = engine.media().quality_changes();
@@ -478,6 +553,12 @@ fn main() -> ExitCode {
             }
             if v.authenticated {
                 mark("admittedMs", &mut timeline);
+            }
+            for w in &v.waiting {
+                if !waiting_names.contains(&w.name) {
+                    waiting_names.push(w.name.clone());
+                    log(started, format!("waiting room: {}", w.name));
+                }
             }
             if v.peers.iter().any(|p| p.status == vidconfer_core::PeerStatus::Connected) {
                 mark("peerConnectedMs", &mut timeline);
@@ -536,6 +617,29 @@ fn main() -> ExitCode {
                 own_reason.clone().unwrap_or_else(|| engine.view().left_reason.clone())
             };
             break;
+        }
+        // Host steps: due ones run once their participant is there (at most 60 s late).
+        while let Some((at, action)) = host_steps.front().cloned() {
+            let t = joined_at.elapsed().as_secs_f64();
+            if at > t {
+                break;
+            }
+            match host_action(&engine, &action) {
+                Ok(true) => {
+                    log(started, format!("host: {}", action.split('=').next().unwrap_or_default()));
+                    host_done.push(json!({ "action": action, "atMs": started.elapsed().as_millis() as u64 }));
+                    host_steps.pop_front();
+                }
+                Ok(false) if t - at < 60.0 => break,
+                Ok(false) => {
+                    log(started, format!("host: {action} gave up"));
+                    host_steps.pop_front();
+                }
+                Err(error) => {
+                    log(started, format!("host: {error}"));
+                    host_steps.pop_front();
+                }
+            }
         }
         if remote_frames > 0 && video_since.is_none() {
             mark("firstRemoteVideoMs", &mut timeline);
@@ -679,6 +783,15 @@ fn main() -> ExitCode {
             "removedMs": s.removed_ms,
         })).collect::<Vec<_>>(),
         "peersAtEnd": peers,
+        "host": {
+            "isHost": is_host,
+            "waitingSeen": waiting_names,
+            "actions": host_done,
+            "locked": v.locked,
+            "waitingRoom": v.waiting_room,
+            "chatMode": v.chat_mode,
+            "unverified": v.state_unverified,
+        },
         "toasts": v.toasts,
         "whiteboard": whiteboard_report(&v.whiteboard, &seen, &peer_id, &args.name, board_max, &board_history, &board_announcements),
         "elapsedMs": started.elapsed().as_millis() as u64,
@@ -693,6 +806,48 @@ fn main() -> ExitCode {
         }
     }
     if report["ok"] == true { ExitCode::SUCCESS } else { ExitCode::from(2) }
+}
+
+/// One `--host-script` action. Ok(false): its participant is not there (yet).
+fn host_action(engine: &Engine, action: &str) -> Result<bool, String> {
+    use vidconfer_core::HostCommand as H;
+    use vidconfer_core::protocol::{ChatMode, WhiteboardMode};
+    let (name, value) = action.split_once('=').map(|(a, b)| (a, Some(b))).unwrap_or((action, None));
+    let v = engine.view();
+    let waiting = |n: &str| v.waiting.iter().find(|w| w.name == n).map(|w| w.id.clone());
+    let peer = |n: &str| v.peers.iter().find(|p| p.name == n).map(|p| p.id.clone());
+    let mode = |m: Option<&str>| match m {
+        Some("all") => Ok((ChatMode::All, WhiteboardMode::All)),
+        Some("host") => Ok((ChatMode::Host, WhiteboardMode::Host)),
+        Some("off") => Ok((ChatMode::Off, WhiteboardMode::Off)),
+        _ => Err(format!("{action}: expected all, host or off")),
+    };
+    let command = match (name, value) {
+        ("admit", Some(n)) => waiting(n).map(H::Admit),
+        ("deny", Some(n)) => waiting(n).map(H::Deny),
+        ("deny-renew", Some(n)) => waiting(n).map(H::DenyAndRenew),
+        ("admit-all", None) => (!v.waiting.is_empty()).then_some(H::AdmitAll),
+        ("remove", Some(n)) => peer(n).map(H::Remove),
+        ("mute", Some(n)) => v.peers.iter().find(|p| p.name == n && p.microphone_on).map(|p| H::Mute(p.id.clone())),
+        ("mute-all", None) => Some(H::MuteAll),
+        ("lock", None) => Some(H::Lock(true)),
+        ("unlock", None) => Some(H::Lock(false)),
+        ("end", None) => Some(H::End),
+        ("renew-link", None) => Some(H::RenewLink),
+        ("waiting-room", Some(on)) => Some(H::WaitingRoom(on == "on")),
+        ("chat-mode", m) => Some(H::Chat(mode(m)?.0)),
+        ("wb-mode", m) => Some(H::Whiteboard(mode(m)?.1)),
+        ("delete-chat", Some(text)) => v.chat.iter().find(|e| !e.own && !e.deleted && e.text == text).map(|e| H::DeleteChat(e.key.clone())),
+        _ => return Err(format!("unknown host action {action}")),
+    };
+    drop(v);
+    Ok(match command {
+        Some(command) => {
+            engine.host(command);
+            true
+        }
+        None => false,
+    })
 }
 
 /// `wb-line=…`, `wb-raw-line=…`, `wb-undo`, `wb-erase=X;Y`, `wb-clear`.

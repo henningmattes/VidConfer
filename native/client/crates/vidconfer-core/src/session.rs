@@ -1,6 +1,6 @@
-//! One call: port of the guest parts of apps/web/src/conference.ts (relay socket, admission,
-//! waiting room, certificate, renewal, reconnection, room state, host commands, chat, mute
-//! requests) and of apps/web/src/media/mesh.ts (signed hello, ordered signalling with
+//! One call: port of apps/web/src/conference.ts (guest parts here, host parts in `host.rs`: (relay socket, admission,
+//! relay socket, admission, waiting room, certificate, renewal, reconnection, room state,
+//! host commands, chat, mute requests) and of apps/web/src/media/mesh.ts (signed hello, ordered signalling with
 //! sequence numbers, deterministic initial offerer, perfect negotiation, ICE restarts, the
 //! `vidconfer-control` data channel, connection routes).
 //!
@@ -38,6 +38,9 @@ use crate::quality::{self, AUDIO_BITRATE, Room};
 use crate::video::{VideoSlot, YuvFrame};
 use crate::view::{AudioLevel, ChatEntry, PeerStatus, PeerView, Route, ScreenView};
 use crate::whiteboard::{self, Whiteboard};
+
+mod host;
+pub use host::{DENIED_RENEWED_TEXT, HostCommand, HostStart, LOCKED_TEXT, RECOVERY_ERROR, resolve_host_state};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const CONTROL_LABEL: &str = "vidconfer-control";
@@ -79,6 +82,8 @@ pub enum Command {
     /// Diagnostics for interop checks only: sends a whiteboard message as is, bypassing the
     /// local rules, to show that receivers enforce them.
     WhiteboardSendUnchecked(Value),
+    /// Host actions (only in a session joined with a host link).
+    Host(HostCommand),
 }
 
 /// How the call ended.
@@ -96,6 +101,8 @@ pub struct SessionConfig {
     pub password: String,
     /// Room expiry from the room check (ms).
     pub expires_at: i64,
+    /// Set when joining with a host link: the room state to start from.
+    pub host_start: Option<HostStart>,
 }
 
 struct RemoteMedia {
@@ -232,6 +239,8 @@ pub struct Session {
     mute_toggle: bool,
     joined_at: i64,
     local_muted: HashSet<String>,
+    /// The host side, when this session holds the host's key.
+    host: Option<host::Host>,
     whiteboard: Whiteboard,
 }
 
@@ -332,6 +341,8 @@ impl Session {
         let (tx, rx) = mpsc::unbounded_channel();
         let media_changes = media.subscribe();
         let expires_at = cfg.expires_at;
+        let host = cfg.host_start.as_ref().map(host::Host::new);
+        let room_state = cfg.host_start.as_ref().map(|h| h.state.clone());
         let whiteboard = Whiteboard::new(&cfg.identity.id, &cfg.link.invite.room_id, cfg.link.invite.host_public.clone());
         Session {
             cfg,
@@ -356,7 +367,7 @@ impl Session {
             peers: HashMap::new(),
             departed: HashSet::new(),
             revoked: HashSet::new(),
-            room_state: None,
+            room_state,
             ice_servers: None,
             next_generation: 0,
             stop: None,
@@ -372,6 +383,7 @@ impl Session {
             mute_toggle: false,
             joined_at: proto::now_ms(),
             local_muted: HashSet::new(),
+            host,
             whiteboard,
         }
     }
@@ -420,6 +432,22 @@ impl Session {
             v.locked = locked;
             v.chat_mode = chat_mode;
             v.guest_link = guest_link;
+        });
+        let host = self.host_view();
+        self.shared.update(|v| {
+            v.host = host.is_some();
+            match host {
+                Some((link, waiting_room, unverified)) => {
+                    v.host_link = Some(link);
+                    v.waiting_room = waiting_room;
+                    v.state_unverified = unverified;
+                }
+                None => {
+                    v.host_link = None;
+                    v.waiting_room = false;
+                    v.state_unverified = false;
+                }
+            }
         });
     }
 
@@ -515,6 +543,12 @@ impl Session {
             auth["certificate"] = certificate.clone().into();
             auth["resume"] = resume.into();
         }
+        if self.is_host() {
+            if let Some(token) = &self.cfg.link.invite.host_token {
+                auth["hostToken"] = token.clone().into();
+            }
+            self.handover(&mut auth);
+        }
         sink.send(Message::Text(auth.to_string().into())).await.map_err(|e| e.to_string())?;
         self.sink = Some(sink);
         Ok(stream)
@@ -526,7 +560,9 @@ impl Session {
         }
     }
 
-    pub async fn run(mut self) -> Outcome {
+    /// Runs the call. Returns how it ended and the link (with an access token and secret a
+    /// host command may have renewed) and, for a host, the room state to rejoin with.
+    pub async fn run(mut self) -> (Outcome, Link, Option<HostStart>) {
         let mut admission_timer = tokio::time::interval(Duration::from_secs(5));
         let mut renewal_timer = tokio::time::interval(Duration::from_secs(90));
         let mut stats_timer = tokio::time::interval(Duration::from_secs(5));
@@ -621,7 +657,11 @@ impl Session {
         }
         let outcome = self.stop.clone().unwrap_or(Outcome { reason: LEFT_TEXT.into(), rejected: None });
         self.leave().await;
-        outcome
+        let host = self.host.as_ref().map(|h| HostStart {
+            state: self.room_state.clone().unwrap_or_default(),
+            verified: h.unverified_version.is_none(),
+        });
+        (outcome, self.cfg.link.clone(), host)
     }
 
     fn socket_closed(&mut self, code: u16, reason: &str) {
@@ -682,7 +722,13 @@ impl Session {
                 self.reauthenticating = false;
                 self.signal_online = true;
                 self.reconnect_attempts = 0;
-                self.host_online = message.get("hostPeer").is_some_and(|h| !h.is_null());
+                self.host_online = self.is_host() || message.get("hostPeer").is_some_and(|h| !h.is_null());
+                if self.is_host() {
+                    // An older relay without version gets only commands signed from now on.
+                    let version = message.get("version").and_then(Value::as_i64)
+                        .unwrap_or_else(|| self.room_state.as_ref().map(|s| s.version).unwrap_or(0));
+                    self.resume_admin(version).await;
+                }
                 for peer in message["peers"].as_array().into_iter().flatten() {
                     if let (Some(id), Some(certificate)) = (peer["id"].as_str(), peer["certificate"].as_str()) {
                         self.set_pending(id, certificate);
@@ -699,6 +745,9 @@ impl Session {
                     }
                 }
                 self.publish_flags();
+                if self.is_host() {
+                    return self.host_certificate().await;
+                }
                 match self.certificate.clone() {
                     Some(certificate) => {
                         let link = &self.cfg.link;
@@ -712,8 +761,12 @@ impl Session {
                 }
             }
             "certificate" => self.install_certificate(&field("certificate")).await?,
+            "admit" if self.is_host() => self.host_admit_request(&field("from"), &field("proof")).await?,
+            "renew" if self.is_host() => {
+                self.host_renew_request(&field("from"), &field("token"), &field("certificate")).await?
+            }
             "waiting" => {
-                if !self.authenticated {
+                if !self.authenticated && !self.is_host() {
                     self.in_waiting_room = true;
                     self.set_status(WAITING_TEXT);
                     self.publish_flags();
@@ -742,16 +795,26 @@ impl Session {
             "left" => {
                 let id = field("id");
                 self.pending_peers.retain(|(p, _)| *p != id);
+                self.drop_waiting(&id);
                 // A peer whose media path is up may only have lost its signaling socket and
                 // stays; one still connecting can never finish without signaling.
                 if self.peers.get(&id).is_some_and(|p| p.status != PeerStatus::Connected) {
                     self.remove_peer(&id);
                 }
-                self.host_online = self.peers.iter().any(|(pid, p)| p.admission.role == Role::Host && *pid != id);
+                self.host_online = self.is_host() || self.peers.iter().any(|(pid, p)| p.admission.role == Role::Host && *pid != id);
                 self.publish();
                 self.publish_flags();
             }
-            "admin" => self.accept_admin(&field("token"), None).await?,
+            "admin" => {
+                // The relay passes on only commands it has applied.
+                if self.is_host() {
+                    let invite = &self.cfg.link.invite;
+                    if let Ok(command) = proto::verify_admin(&field("token"), &invite.host_public, &invite.room_id) {
+                        self.server_has(command.state.version);
+                    }
+                }
+                self.accept_admin(&field("token"), None).await?
+            }
             "ended" => self.leave_with("Die Konferenz ist abgelaufen."),
             "error" => match field("code").as_str() {
                 "expired" => self.leave_with("Diese Konferenz wurde beendet oder ist abgelaufen."),
@@ -784,6 +847,9 @@ impl Session {
     }
 
     async fn request_admission(&mut self) {
+        if self.is_host() {
+            return;
+        }
         let status = if self.in_waiting_room {
             WAITING_TEXT
         } else if self.host_online {
@@ -810,6 +876,12 @@ impl Session {
         if !self.signal_online || !self.authenticated {
             return;
         }
+        if self.is_host() {
+            if let Err(e) = self.host_certificate().await {
+                self.protocol_error(format!("host certificate failed: {e}"));
+            }
+            return;
+        }
         if let Ok(token) = proto::sign_renewal(&self.cfg.identity, &self.cfg.link.invite.room_id) {
             self.send(json!({ "type": "renew", "token": token })).await;
         }
@@ -823,7 +895,7 @@ impl Session {
         if admission.peer != me.id
             || admission.session != me.session
             || !admission.key.same_key(&me.public_key)
-            || admission.role != Role::Guest
+            || admission.role != self.role()
         {
             return Err("Der Zugangsschlüssel passt nicht zu diesem Gerät.".into());
         }
@@ -884,6 +956,11 @@ impl Session {
         if state.version < current.version {
             return Ok(false);
         }
+        // An unsigned state restored from the relay is no reference: a host-signed state of
+        // the same or a newer version replaces it.
+        if self.host.as_ref().is_some_and(|h| h.unverified_version.is_some()) {
+            return Ok(true);
+        }
         if current.revoked.iter().any(|id| !state.revoked.contains(id))
             || (state.version == current.version && !state.same(current))
         {
@@ -896,6 +973,11 @@ impl Session {
     fn apply_state(&mut self, state: &RoomState) -> Result<(), String> {
         if !self.validate_state(state)? {
             return Ok(());
+        }
+        if let Some(host) = self.host.as_mut() {
+            if host.unverified_version.is_some_and(|v| state.version > v) {
+                host.unverified_version = None;
+            }
         }
         self.room_state = Some(state.clone());
         self.revoked = state.revoked.iter().cloned().collect();
@@ -1782,7 +1864,7 @@ impl Session {
         }
         let Some(clean) = chat::clean_chat_text(text) else { return false };
         let mode = self.room_state.as_ref().map(|s| s.chat_mode()).unwrap_or_default();
-        if !chat::may_chat(mode, Role::Guest) {
+        if !chat::may_chat(mode, self.role()) {
             self.notify(if mode == proto::ChatMode::Off {
                 "Der Chat ist ausgeschaltet."
             } else {
@@ -1808,7 +1890,7 @@ impl Session {
             id: message.id,
             from: self.cfg.identity.id.clone(),
             name: self.cfg.identity.name.clone(),
-            host: false,
+            host: self.is_host(),
             own: true,
             at: message.sent_at,
             text: clean,
@@ -1884,6 +1966,14 @@ impl Session {
         if self.chat.is_deleted(&key) {
             return;
         }
+        self.mark_chat_deleted(&key);
+        // Pass it on once, for participants without a direct connection to the host.
+        self.broadcast(&json!({ "type": "chat-delete", "token": token }), Some(from));
+    }
+
+    /// conference.ts `markDeleted(key)`.
+    fn mark_chat_deleted(&mut self, key: &str) {
+        let key = key.to_owned();
         self.chat.deleted.push_back(key.clone());
         while self.chat.deleted.len() > 2 * chat::CHAT_HISTORY {
             self.chat.deleted.pop_front();
@@ -1897,8 +1987,15 @@ impl Session {
         if changed {
             self.publish_chat();
         }
-        // Pass it on once, for participants without a direct connection to the host.
-        self.broadcast(&json!({ "type": "chat-delete", "token": token }), Some(from));
+    }
+
+    /// mesh.ts `sendTo(id, message)`: over this participant's open control channel only.
+    fn send_to(&self, id: &str, message: &Value) -> bool {
+        if self.revoked.contains(id) {
+            return false;
+        }
+        let Some(channel) = self.peers.get(id).and_then(|p| p.channel.as_ref()) else { return false };
+        channel.state() == DataChannelState::Open && channel.send(message.to_string().as_bytes(), false).is_ok()
     }
 
     // ---------------------------------------------------------------- mute requests
@@ -1972,6 +2069,7 @@ impl Session {
             Command::RetryConnections => self.retry().await,
             Command::DismissMuteNotice => self.shared.update(|v| v.mute_notice.clear()),
             Command::Leave => self.leave_with(LEFT_TEXT),
+            Command::Host(command) => self.host_command(command).await,
             Command::WhiteboardBegin { color, width, x, y } => {
                 self.with_whiteboard(|wb, ctx, mesh| wb.begin_stroke(ctx, mesh, color, width, x, y));
             }
@@ -2031,9 +2129,8 @@ impl Session {
         whiteboard::Ctx {
             now: proto::now_ms(),
             mode: self.room_state.as_ref().map(|s| s.whiteboard_mode()).unwrap_or_default(),
-            // This client is admitted as a guest only (install_certificate). A host session
-            // passes its own role here; the whiteboard then clears and answers like a host.
-            role: Role::Guest,
+            // A host session clears and answers snapshot requests like the browser host.
+            role: self.role(),
             admitted: self.authenticated,
             stopped: self.stop.is_some(),
             joined: self.joined,

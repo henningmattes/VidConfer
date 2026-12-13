@@ -33,7 +33,7 @@ use tokio::sync::mpsc;
 
 pub use link::Link;
 pub use media::{LocalMedia, MediaOptions};
-pub use session::{Command, Outcome};
+pub use session::{Command, HostCommand, HostStart, Outcome};
 pub use video::{VideoSlot, YuvFrame};
 pub use view::{ChatEntry, PeerStatus, PeerView, RoomInfo, Route, Stage, View};
 pub use vidconfer_protocol as protocol;
@@ -94,6 +94,8 @@ pub struct Engine {
     background: Option<Arc<background::Background>>,
     shared: Arc<Shared>,
     link: Mutex<Option<Link>>,
+    /// With a host link: the room state the host session starts from.
+    host_start: Mutex<Option<session::HostStart>>,
     call: Mutex<Option<Call>>,
     /// Increases with every link check, so a late answer for an old link is ignored.
     generation: std::sync::atomic::AtomicU64,
@@ -127,6 +129,7 @@ impl Engine {
             background: options.background,
             shared,
             link: Mutex::new(None),
+            host_start: Mutex::new(None),
             call: Mutex::new(None),
             generation: Default::default(),
         });
@@ -189,8 +192,9 @@ impl Engine {
                 return;
             }
             match result {
-                Ok(room) => {
+                Ok((room, host)) => {
                     *engine.link.lock().unwrap() = Some(link);
+                    *engine.host_start.lock().unwrap() = host;
                     engine.shared.update(|v| {
                         v.room = Some(room);
                         v.stage = Stage::Preview;
@@ -210,12 +214,65 @@ impl Engine {
         self.leave();
         self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *self.link.lock().unwrap() = None;
+        *self.host_start.lock().unwrap() = None;
         self.shared.update(|v| {
             v.stage = Stage::Start;
             v.room = None;
             v.error.clear();
             v.reset_call();
         });
+    }
+
+    /// Creates a room as its host (`create()`): continues with the preview of the new room;
+    /// errors stay on the start page.
+    pub fn create_room(self: &Arc<Self>, new: link::NewRoom) {
+        let generation = self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        self.shared.update(|v| {
+            v.stage = Stage::Creating;
+            v.error.clear();
+        });
+        let engine = self.clone();
+        self.runtime.spawn_blocking(move || {
+            let result = link::create_room(&new);
+            if engine.generation.load(std::sync::atomic::Ordering::Relaxed) != generation {
+                return;
+            }
+            match result {
+                Ok((link, room, host)) => {
+                    *engine.link.lock().unwrap() = Some(link);
+                    *engine.host_start.lock().unwrap() = Some(host);
+                    engine.shared.update(|v| {
+                        v.room = Some(room);
+                        v.stage = Stage::Preview;
+                        v.error.clear();
+                    });
+                }
+                Err(error) => engine.shared.update(|v| {
+                    v.stage = Stage::Start;
+                    v.error = error;
+                }),
+            }
+        });
+    }
+
+    /// The link of the room on the preview page: for a host the host link (to keep), else
+    /// nothing. Never logged.
+    pub fn host_link(&self) -> Option<String> {
+        let link = self.link.lock().unwrap();
+        let link = link.as_ref().filter(|l| l.is_host())?;
+        vidconfer_protocol::invite_url(&link.invite, &link.origin, true).ok()
+    }
+
+    /// The guest invitation link of the room on the preview page, for a host.
+    pub fn guest_link(&self) -> Option<String> {
+        let link = self.link.lock().unwrap();
+        let link = link.as_ref().filter(|l| l.is_host())?;
+        vidconfer_protocol::invite_url(&link.invite, &link.origin, false).ok()
+    }
+
+    /// Sends a host action to the running call.
+    pub fn host(&self, command: HostCommand) {
+        self.command(Command::Host(command));
     }
 
     /// `join()`: a fresh identity (key pair, peer and session id) for every join.
@@ -231,6 +288,7 @@ impl Engine {
         }
         let Some(link) = self.link.lock().unwrap().clone() else { return };
         let expires_at = self.view().room.as_ref().map(|r| r.expires_at).unwrap_or(0);
+        let host_start = self.host_start.lock().unwrap().clone();
         let (commands, receiver) = mpsc::unbounded_channel();
         *self.call.lock().unwrap() = Some(Call { commands });
         let display = identity.name.clone();
@@ -242,7 +300,7 @@ impl Engine {
             v.call_started = Some(Instant::now());
         });
         let session = session::Session::new(
-            session::SessionConfig { link, identity, password: password.to_owned(), expires_at },
+            session::SessionConfig { link, identity, password: password.to_owned(), expires_at, host_start },
             self.factory.clone(),
             self.media.clone(),
             self.shared.clone(),
@@ -251,7 +309,12 @@ impl Engine {
         );
         let engine = self.clone();
         self.runtime.spawn(async move {
-            let outcome = session.run().await;
+            let (outcome, link, host_start) = session.run().await;
+            // A rejoin uses the renewed link and, for a host, the latest room state.
+            if engine.link.lock().unwrap().as_ref().is_some_and(|l| l.invite.room_id == link.invite.room_id) {
+                *engine.link.lock().unwrap() = Some(link);
+                *engine.host_start.lock().unwrap() = host_start;
+            }
             // Shares belong to the call (the browser drops them when it leaves).
             engine.media.stop_all_shares();
             engine.call.lock().unwrap().take();

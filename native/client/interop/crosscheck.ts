@@ -39,6 +39,7 @@ import {
   signMute,
   signPossession,
   signRenewal,
+  signRoomState,
   signSignal,
   signWhiteboardClear,
   verifyAdmin,
@@ -48,6 +49,7 @@ import {
   verifyMute,
   verifyPossession,
   verifyRenewal,
+  verifyRoomState,
   verifySignal,
   verifyWhiteboardClear,
 } from '../../../packages/protocol/crypto.ts';
@@ -437,6 +439,15 @@ const cases = [
     token: await signAdmin(invite, { ...lock, action: 'media', media: 'mesh' as never }),
     expect: false,
   },
+  // The host-signed copy of the room state the server keeps for host recovery (VC-STATE).
+  {
+    name: 'room state ok',
+    kind: 'roomState',
+    token: await signRoomState(invite, { version: 3, locked: false, ended: false, revoked: [], waitingRoom: true, chat: 'all', whiteboard: 'host' }),
+    expect: true,
+  },
+  { name: 'room state other room', kind: 'roomState', token: await signRoomState({ ...invite, roomId: crypto.randomUUID() }, { version: 0, locked: false, ended: false, revoked: [] }), expect: false },
+  { name: 'admin command is no room state', kind: 'roomState', token: await signAdmin(invite, lock), expect: false },
   { name: 'chat deletion ok', kind: 'chatDeletion', token: deletion, expect: true },
   {
     name: 'chat deletion other room',
@@ -618,6 +629,9 @@ await assert.rejects(verifyPossession(produced.possession, { room: invite.roomId
 const rustClear = await verifyWhiteboardClear(produced.whiteboardClear, invite.hostPublic, invite.roomId);
 assert.match(rustClear.id, /^[0-9a-f-]{36}$/);
 await assert.rejects(verifyWhiteboardClear(produced.whiteboardClear, invite.hostPublic, crypto.randomUUID()));
+assert.deepEqual(await verifyRoomState(produced.roomState, invite.hostPublic, invite.roomId), { version: 7, locked: true, ended: false, revoked: [], waitingRoom: true, chat: 'host' });
+await assert.rejects(verifyRoomState(produced.roomState, invite.hostPublic, crypto.randomUUID()));
+checked += 2;
 const rotated = await verifyAdmin(produced.rotate.token, invite.hostPublic, invite.roomId);
 assert.equal(rotated.action, 'rotate');
 assert.equal(rotated.accessToken, produced.rotate.command.accessToken);
