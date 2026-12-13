@@ -1,8 +1,11 @@
-// Starts the real Windows app (vidconfer.exe) with synthetic media against a browser host on
-// the local server, joins automatically and takes screenshots of the call with the chat
-// panel and with the participant list. The browser checks that the app's video arrives.
+// Starts the real Windows app (vidconfer.exe) with synthetic media against a browser host and
+// a browser guest on the local server and takes screenshots of every page of the interface:
+// start page, preview, the call with the chat panel and with the participant list, the device
+// and the leave dialog, an own screen share and the whiteboard. The browser checks that the
+// app's video arrives, and a screenshot of the web app's call page is taken for comparison.
 //
 //   node native/client/interop/gui-check.mjs [--port 4862] [--app PATH] [--repo PATH] [--shots DIR]
+//                                            [--only start,preview,chat,participants,devices,leave,share,whiteboard]
 //
 // Uses the diagnostic environment variables of vidconfer.exe (see src/main.rs). Screenshots
 // land in native/client/interop/artifacts/gui-*.png. A visible desktop session is needed.
@@ -31,6 +34,7 @@ if (!existsSync(app)) throw new Error('Build the app first: cargo build --releas
 // Screenshots may go outside the repository (--shots DIR).
 const artifacts = resolve(option('shots', resolve(here, 'artifacts')));
 const dataDir = resolve(here, `server-data-gui-${port}`);
+const only = option('only')?.split(',');
 await mkdir(artifacts, { recursive: true });
 await rm(dataDir, { recursive: true, force: true });
 
@@ -48,16 +52,32 @@ for (let i = 0; i < 100; i++) {
   }
   await sleep(200);
 }
+
+/** Runs the app until it has written its screenshot and closed itself. */
+async function appShot(name, link, env, after, during) {
+  if (only && !only.includes(name)) return;
+  const shot = resolve(artifacts, `gui-${name}.png`);
+  await rm(shot, { force: true });
+  const child = spawn(app, link ? [link] : [], {
+    env: { ...process.env, VIDCONFER_SYNTHETIC: '1', VIDCONFER_SCREENSHOT: shot, VIDCONFER_SCREENSHOT_AFTER: String(after), ...env },
+    stdio: 'ignore',
+  });
+  const exit = new Promise((r) => child.once('exit', () => r(true)));
+  if (during) await during().catch((e) => results.push({ name, error: String(e).split('\n')[0] }));
+  const exited = await Promise.race([exit, sleep((after + 30) * 1000).then(() => false)]);
+  if (!exited) child.kill();
+  results.push({ name, screenshot: existsSync(shot) ? (await readFile(shot)).length : 0 });
+}
+
 const results = [];
 const browser = await chromium.launch({
   args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required'],
 });
 try {
-  const context = await browser.newContext({ permissions: ['camera', 'microphone'] });
-  // A moving person (tests/fixtures/astronaut.png, public domain) as the host camera, so the
-  // browser's background replacement leaves something to see.
+  // A moving person (tests/fixtures/astronaut.png, public domain) as the browser cameras, so
+  // the browser's background replacement leaves something to see.
   const image = `data:image/png;base64,${(await readFile(resolve(repo, 'tests/fixtures/astronaut.png'))).toString('base64')}`;
-  await context.addInitScript(({ image }) => {
+  const camera = ({ image, backdrop }) => {
     const getUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
     navigator.mediaDevices.getUserMedia = async (constraints) => {
       if (!constraints?.video) return getUserMedia(constraints);
@@ -68,74 +88,95 @@ try {
       const c = canvas.getContext('2d');
       const start = performance.now();
       setInterval(() => {
-        c.fillStyle = '#6d7f8c';
+        c.fillStyle = backdrop;
         c.fillRect(0, 0, 1280, 720);
         c.drawImage(picture, Math.sin((performance.now() - start) / 700) * 220, 0, 1280, 720);
       }, 50);
       return canvas.captureStream(20);
     };
-  }, { image });
-  const page = await context.newPage();
+  };
+  const newPage = async (backdrop) => {
+    const context = await browser.newContext({ permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 800 } });
+    await context.addInitScript(camera, { image, backdrop });
+    return context.newPage();
+  };
+  const page = await newPage('#6d7f8c');
   await page.goto(`${origin}/`);
   await page.getByRole('button', { name: 'Konferenz starten', exact: true }).click();
   await page.getByRole('button', { name: 'Raum erstellen', exact: true }).click();
   await page.locator('#display-name').waitFor();
   const invite = await page.getByRole('textbox', { name: 'Einladungslink', exact: true }).inputValue();
-  await page.locator('#display-name').fill('Gastgeberin');
-  await page.getByRole('button', { name: 'Kameravorschau einschalten', exact: true }).click();
-  await page.waitForFunction(() => document.querySelector('.camera-notice')?.textContent?.includes('auf diesem Gerät ersetzt'), undefined, { timeout: 60_000 });
-  await page.getByTestId('join-button').click();
-  await page.locator('.call-toolbar').waitFor();
-  await page.getByRole('button', { name: 'Mikrofon einschalten', exact: true }).click();
-  {
-    // The preview page, without joining.
-    const shot = resolve(artifacts, 'gui-preview.png');
-    await rm(shot, { force: true });
-    const child = spawn(app, [invite], {
-      env: { ...process.env, VIDCONFER_SYNTHETIC: '1', VIDCONFER_SCREENSHOT: shot, VIDCONFER_SCREENSHOT_AFTER: '6' },
-      stdio: 'ignore',
+  const enter = async (p, name) => {
+    await p.locator('#display-name').fill(name);
+    await p.getByRole('button', { name: 'Kameravorschau einschalten', exact: true }).click();
+    await p.waitForFunction(() => document.querySelector('.camera-notice')?.textContent?.includes('auf diesem Gerät ersetzt'), undefined, { timeout: 60_000 });
+    await p.getByTestId('join-button').click();
+    await p.locator('.call-toolbar').waitFor();
+    await p.getByRole('button', { name: 'Mikrofon einschalten', exact: true }).click();
+  };
+  await enter(page, 'Gastgeberin');
+
+  // The start page (no link) and the preview page (link, without joining).
+  await appShot('start', null, {}, 4);
+  await appShot('preview', invite, {}, 6);
+
+  // A second browser participant, so the call shows three people.
+  const guest = await newPage('#8c7d6d');
+  await guest.goto(invite);
+  await enter(guest, 'Mira Okafor');
+
+  const connected = async () => {
+    await page.locator('.camera-gallery .video-tile:not(.is-self)[data-status="connected"]').nth(1).waitFor({ timeout: 30_000 });
+  };
+  const appGone = async () => {
+    await page
+      .waitForFunction(() => document.querySelectorAll('.camera-gallery .video-tile:not(.is-self)').length <= 1, undefined, { timeout: 15_000 })
+      .catch(() => {});
+  };
+  const runs = [
+    { name: 'chat', env: { VIDCONFER_PANEL: 'chat' }, after: 16 },
+    { name: 'participants', env: { VIDCONFER_PANEL: 'participants' }, after: 14 },
+    { name: 'devices', env: { VIDCONFER_PANEL: 'devices' }, after: 12 },
+    { name: 'leave', env: { VIDCONFER_PANEL: 'leave' }, after: 12 },
+    { name: 'share', env: { VIDCONFER_SHARE: 'synthetic' }, after: 16 },
+    {
+      name: 'whiteboard',
+      env: { VIDCONFER_PANEL: 'whiteboard', VIDCONFER_DRAW: '1200;2500;4800;3800;4;1|5500;2000;9000;2500;2;1|5500;6000;7000;8500;3;0|7000;8500;9200;5500;3;0' },
+      after: 16,
+    },
+  ];
+  for (const run of runs) {
+    await appShot(run.name, invite, { VIDCONFER_JOIN_AS: 'Windows-App', ...run.env }, run.after, async () => {
+      await connected();
+      if (run.name === 'chat') {
+        await page.getByTestId('chat-toggle').click();
+        await page.locator('#chat-input').fill('Willkommen in der Windows-App!');
+        await page.locator('#chat-input').press('Enter');
+        await guest.getByTestId('chat-toggle').click();
+        await guest.locator('#chat-input').fill('Hallo! Ich teile gleich die Folien.');
+        await guest.locator('#chat-input').press('Enter');
+        const ok = await page
+          .waitForFunction(() => {
+            const tile = [...document.querySelectorAll('.camera-gallery .video-tile:not(.is-self)')].find((t) => t.textContent.includes('Windows-App'));
+            const v = tile?.querySelector('video');
+            return v && v.videoWidth > 0 && v.currentTime > 1;
+          }, undefined, { timeout: 20_000 })
+          .then(() => true, () => false);
+        results.push({ name: 'chat', browserSeesAppVideo: ok });
+        await sleep(3000);
+        // The web app's call page at the same size, for comparison.
+        await page.screenshot({ path: resolve(artifacts, 'gui-web-call.png') });
+      }
     });
-    const exited = await Promise.race([new Promise((r) => child.once('exit', () => r(true))), sleep(30_000).then(() => false)]);
-    if (!exited) child.kill();
-    results.push({ panel: 'preview', screenshot: existsSync(shot) ? (await readFile(shot)).length : 0 });
-  }
-  for (const panel of ['chat', 'participants']) {
-    const shot = resolve(artifacts, `gui-${panel}.png`);
-    await rm(shot, { force: true });
-    const child = spawn(app, [invite], {
-      env: {
-        ...process.env,
-        VIDCONFER_SYNTHETIC: '1',
-        VIDCONFER_JOIN_AS: 'Windows-App',
-        VIDCONFER_PANEL: panel,
-        VIDCONFER_SCREENSHOT: shot,
-        VIDCONFER_SCREENSHOT_AFTER: '14',
-      },
-      stdio: 'ignore',
-    });
-    const tile = page.locator('.camera-gallery .video-tile:not(.is-self)[data-status="connected"]');
-    await tile.first().waitFor({ timeout: 30_000 });
-    if (panel === 'chat') {
+    await appGone();
+    if (run.name === 'chat') {
       await page.getByTestId('chat-toggle').click();
-      await page.locator('#chat-input').fill('Willkommen in der Windows-App!');
-      await page.locator('#chat-input').press('Enter');
+      await guest.getByTestId('chat-toggle').click();
     }
-    const ok = await page
-      .waitForFunction(() => {
-        const v = document.querySelector('.camera-gallery .video-tile:not(.is-self) video');
-        return v && v.videoWidth > 0 && v.currentTime > 1;
-      }, undefined, { timeout: 20_000 })
-      .then(() => true, () => false);
-    results.push({ panel, browserSeesAppVideo: ok });
-    const exited = await Promise.race([new Promise((r) => child.once('exit', () => r(true))), sleep(40_000).then(() => false)]);
-    if (!exited) child.kill();
-    results.push({ panel, screenshot: existsSync(shot) ? (await readFile(shot)).length : 0 });
-    await page.locator('.camera-gallery .video-tile:not(.is-self)').waitFor({ state: 'detached', timeout: 15_000 }).catch(() => {});
-    if (panel === 'chat') await page.getByTestId('chat-toggle').click();
   }
 } finally {
   await browser.close();
   server.kill();
 }
 console.log(JSON.stringify(results, null, 2));
-process.exit(results.every((r) => r.browserSeesAppVideo !== false && r.screenshot !== 0) ? 0 : 1);
+process.exit(results.every((r) => r.browserSeesAppVideo !== false && r.screenshot !== 0 && !r.error) ? 0 : 1);

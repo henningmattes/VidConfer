@@ -148,12 +148,14 @@ impl VidConferApp {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             let ready = self.share_ui.choice.is_some();
-            let share = egui::Button::new(RichText::new("Freigeben").size(13.0).color(if ready { PRIMARY_TEXT } else { DIALOG_TEXT }))
-                .fill(if ready { ACCENT } else { LINE })
-                .corner_radius(11.0)
-                .min_size(vec2(0.0, 44.0));
+            let share = egui::Button::new(RichText::new("Freigeben").size(13.0).color(PRIMARY_TEXT))
+                .fill(Color32::TRANSPARENT)
+                .stroke(egui::Stroke::new(1.0, PRIMARY_BORDER))
+                .corner_radius(22.0)
+                .min_size(vec2(110.0, 44.0));
+            let slot = ui.painter().add(egui::Shape::Noop);
             let resp = ui.add_enabled(ready, share);
-            focus_ring(ui.painter(), &resp, resp.rect.expand(1.0), 12.0);
+            theme::paint_gradient_button(ui.painter(), slot, &resp);
             if resp.clicked() {
                 chosen_now = self.share_ui.choice;
             }
@@ -217,7 +219,7 @@ impl VidConferApp {
                 let resp = ui.interact(r, Id::unique(("share-chip", k)), Sense::click());
                 resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, &a11y));
                 let fill = if on { TOOLBAR_ACTIVE_BG } else if resp.hovered() { TOOLBAR_HOVER_BG } else { BADGE_BG };
-                ui.painter().rect_filled(r, 12.0, fill);
+                theme::pill(ui.painter(), r, fill, if on { theme::ACCENT_SOFT_BORDER } else { theme::GLASS_BORDER });
                 ui.painter().galley(pos2(r.left() + 10.0, r.center().y - g.size().y / 2.0), g, SHARED_HEADER);
                 focus_ring(ui.painter(), &resp, r, 12.0);
                 if resp.clicked() {
@@ -264,27 +266,28 @@ impl VidConferApp {
     pub(super) fn share_tile(&mut self, ui: &mut Ui, rect: Rect, share: &StageShare) {
         let resp = ui.interact(rect, Id::unique(("screen", share.key)), Sense::hover());
         resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, format!("Bildschirmfreigabe: {}", share.label)));
+        theme::shadow(ui.painter(), rect, 20.0, 8, 18, 90);
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, 13.0, SCREEN_BG);
-        if !self.paint_video(&p, &share.video, rect, 13.0, false) {
+        p.rect_filled(rect, 20.0, SCREEN_BG);
+        if !self.paint_video(&p, &share.video, rect, 20.0, false) {
             let text = if share.own.is_some() { "Freigabe startet …" } else { "Freigabe wird geladen …" };
             p.text(rect.center(), Align2::CENTER_CENTER, text, font(10.0), MUTED);
         }
         let stop_w = if share.own.is_some() { 130.0 } else { 0.0 };
+        let pad = vec2(11.0, 4.0);
         let g = elided(&p, &share.label, 11.0, NAME_TEXT, rect.width() - 40.0 - stop_w);
-        let pad = vec2(7.0, 3.0);
-        let name_rect = Rect::from_min_size(pos2(rect.left() + 11.0, rect.bottom() - 16.0 - g.size().y), g.size() + 2.0 * pad);
-        p.rect_filled(name_rect, 5.0, name_bg());
+        let name_rect = Rect::from_min_size(pos2(rect.left() + 10.0, rect.bottom() - 24.0 - g.size().y / 2.0 - pad.y), g.size() + 2.0 * pad);
+        theme::pill(&p, name_rect, name_bg(), self_border());
         p.galley(name_rect.min + pad, g, NAME_TEXT);
-        p.rect_stroke(rect, 13.0, egui::Stroke::new(1.0, tile_border()), StrokeKind::Inside);
+        p.rect_stroke(rect, 20.0, egui::Stroke::new(1.0, tile_border()), StrokeKind::Inside);
         if let Some(id) = &share.own {
-            let r = Rect::from_min_size(pos2(rect.right() - 11.0 - 120.0, rect.bottom() - 12.0 - 28.0), vec2(120.0, 28.0));
+            let r = Rect::from_min_size(pos2(rect.right() - 10.0 - 124.0, rect.bottom() - 10.0 - 28.0), vec2(124.0, 28.0));
             let resp = ui.interact(r, Id::unique(("share-stop", share.key)), Sense::click());
             let label = share.label.trim_end_matches(" · Du");
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Freigabe beenden: {label}")));
-            p.rect(r, 8.0, if resp.hovered() { LEAVE } else { stop_bg() }, egui::Stroke::new(1.0, stop_border()), StrokeKind::Inside);
-            p.text(r.center(), Align2::CENTER_CENTER, "Freigabe beenden", font(11.0), STOP_TEXT);
-            focus_ring(&p, &resp, r, 9.0);
+            theme::pill(&p, r, if resp.hovered() { LEAVE_HOVER } else { stop_bg() }, stop_border());
+            p.text(r.center(), Align2::CENTER_CENTER, "Freigabe beenden", font(11.0), Color32::WHITE);
+            focus_ring(&p, &resp, r, 15.0);
             if resp.clicked() {
                 self.engine.media().stop_share(id);
             }
@@ -299,13 +302,13 @@ fn source_row(ui: &mut Ui, source: &ShareSource, selected: bool) -> Response {
     resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, selected, format!("{}, {}", source.label, source.detail)));
     let p = ui.painter();
     let fill = if selected {
-        Color32::from_rgb(0xe3, 0xef, 0xd2)
+        theme::ACCENT_SOFT
     } else if resp.hovered() {
-        Color32::from_rgb(0xee, 0xf3, 0xe8)
+        GLASS_HOVER
     } else {
-        Color32::TRANSPARENT
+        theme::GLASS
     };
-    p.rect(rect, 9.0, fill, egui::Stroke::new(1.0, if selected { PRIMARY_BORDER } else { LINE }), StrokeKind::Inside);
+    p.rect(rect, 12.0, fill, egui::Stroke::new(1.0, if selected { theme::ACCENT_SOFT_BORDER } else { LINE }), StrokeKind::Inside);
     let icon_center = pos2(rect.left() + 22.0, rect.center().y);
     if source.kind == SourceKind::Window {
         // A small window: frame and title bar.
@@ -321,7 +324,7 @@ fn source_row(ui: &mut Ui, source: &ShareSource, selected: bool) -> Response {
     p.galley(pos2(rect.left() + 42.0, rect.center().y - label.size().y / 2.0), label, DIALOG_TITLE);
     p.galley(pos2(rect.right() - 12.0 - detail.size().x, rect.center().y - detail.size().y / 2.0), detail, DIALOG_TEXT);
     if resp.has_focus() {
-        p.rect_stroke(rect, 9.0, focus_stroke(), StrokeKind::Outside);
+        p.rect_stroke(rect, 12.0, focus_stroke(), StrokeKind::Outside);
     }
     resp
 }

@@ -310,14 +310,16 @@ impl VidConferApp {
         let name = if self.name_input.trim().is_empty() { "Deine Vorschau".to_owned() } else { self.name_input.trim().to_owned() };
         self.self_tile(&mut ui, tile, &preview, &name, media.camera_on, mic_on, false, "preview-tile");
         if !media.camera_on {
-            let b = Rect::from_center_size(tile.center(), vec2(250.0, 40.0));
+            let b = Rect::from_center_size(tile.center(), vec2(250.0, 44.0));
+            let slot = ui.painter().add(egui::Shape::Noop);
             let resp = ui.put(
                 b,
                 egui::Button::new(RichText::new("Kameravorschau einschalten").size(13.0).color(PRIMARY_TEXT))
-                    .fill(ACCENT)
-                    .corner_radius(11.0),
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(egui::Stroke::new(1.0, PRIMARY_BORDER))
+                    .corner_radius(22.0),
             );
-            focus_ring(ui.painter(), &resp, resp.rect, 12.0);
+            theme::paint_gradient_button(ui.painter(), slot, &resp);
             if resp.clicked() {
                 self.engine.set_camera(true);
             }
@@ -362,8 +364,9 @@ impl VidConferApp {
             }
         });
 
-        // Form.
-        ui.scope_builder(UiBuilder::new().max_rect(right).id_salt("preview-form"), |ui| {
+        // Form, on a glass card (painted into a slot once its height is known).
+        let card = ui.painter().add(egui::Shape::Noop);
+        let form = ui.scope_builder(UiBuilder::new().max_rect(right.shrink(26.0)).id_salt("preview-form"), |ui| {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(17.0, 17.0), Sense::hover());
                 icons::paint(ui.painter(), r, Icon::Link, BADGE_TEXT);
@@ -406,15 +409,17 @@ impl VidConferApp {
                 ui.add_space(8.0);
             }
             let ready = !self.name_input.trim().is_empty() && (!room.password_required || !self.password_input.is_empty());
+            let slot = ui.painter().add(egui::Shape::Noop);
             let join = ui.add_enabled(
                 ready,
-                egui::Button::new(RichText::new("Jetzt beitreten").size(15.0).color(PRIMARY_TEXT))
-                    .fill(ACCENT)
+                // Grow atoms on both sides centre the text like the web's full-width button.
+                egui::Button::new((egui::Atom::grow(), RichText::new("Jetzt beitreten").size(15.0).color(PRIMARY_TEXT), egui::Atom::grow()))
+                    .fill(Color32::TRANSPARENT)
                     .stroke(egui::Stroke::new(1.0, PRIMARY_BORDER))
-                    .corner_radius(12.0)
-                    .min_size(vec2(ui.available_width(), 46.0)),
+                    .corner_radius(25.0)
+                    .min_size(vec2(ui.available_width(), 50.0)),
             );
-            focus_ring(ui.painter(), &join, join.rect.expand(1.0), 13.0);
+            theme::paint_gradient_button(ui.painter(), slot, &join);
             if (join.clicked() || submitted) && ready {
                 self.join(ctx);
             }
@@ -430,6 +435,7 @@ impl VidConferApp {
                 self.focus_input = true;
             }
         });
+        ui.painter().set(card, theme::surface_shape(form.response.rect.expand(26.0), RADIUS_XL, theme::Surface::Glass));
     }
 
     fn join(&mut self, _ctx: &egui::Context) {
@@ -460,9 +466,11 @@ impl VidConferApp {
     fn header(&mut self, ui: &mut Ui, title: &str, count: usize, locked: bool, authenticated: bool, started: Option<Instant>) {
         let rect = ui.max_rect();
         let painter = ui.painter().clone();
-        painter.hline((rect.left() - 27.0)..=(rect.right() + 27.0), rect.bottom(), egui::Stroke::new(1.0, header_border()));
-        let cy = rect.center().y;
-        brand(&painter, pos2(rect.left(), cy));
+        // A floating glass bar, like the toolbar dock at the bottom.
+        let bar = Rect::from_min_max(pos2(rect.left() - 7.0, rect.top() + 10.0), pos2(rect.right() + 7.0, rect.bottom() - 4.0));
+        theme::surface(&painter, bar, RADIUS_LG, theme::Surface::Glass);
+        let cy = bar.center().y;
+        brand(&painter, pos2(rect.left() + 4.0, cy));
         let secs = started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
         let elapsed = if secs >= 3600 {
             format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
@@ -472,16 +480,22 @@ impl VidConferApp {
         let title_rect = Rect::from_center_size(pos2(rect.center().x, cy - 9.0), vec2(rect.width() * 0.4, 20.0));
         ui.put(title_rect, egui::Label::new(RichText::new(title).size(14.0).color(TEXT)).selectable(false).truncate());
         let info = format!("{elapsed}  |  {count} Teilnehmer{}", if locked { "  · gesperrt" } else { "" });
-        let info_rect = Rect::from_center_size(pos2(rect.center().x, cy + 10.0), vec2(260.0, 16.0));
+        let info_w = painter.layout_no_wrap(info.clone(), font(10.0), MUTED).size().x;
+        let info_rect = Rect::from_center_size(pos2(rect.center().x + 6.0, cy + 10.0), vec2(260.0, 16.0));
         ui.put(info_rect, egui::Label::new(RichText::new(info).size(10.0).color(MUTED)).selectable(false));
+        // The status dot of the web's call title.
+        let dot = pos2(info_rect.center().x - info_w / 2.0 - 8.0, info_rect.center().y);
+        painter.circle_filled(dot, 5.5, STATUS_DOT.gamma_multiply(0.18));
+        painter.circle_filled(dot, 3.0, STATUS_DOT);
         let badge_text = if authenticated { "Direkt & verschlüsselt" } else { "Zugang wird geprüft" };
-        let g = painter.layout_no_wrap(badge_text.into(), font(10.0), BADGE_TEXT);
-        let badge = Rect::from_min_size(pos2(rect.right() - g.size().x - 46.0, cy - 15.0), vec2(g.size().x + 46.0, 30.0));
+        let g = painter.layout_no_wrap(badge_text.into(), font(10.0), TEXT);
+        let badge = Rect::from_min_size(pos2(rect.right() - g.size().x - 42.0, cy - 15.0), vec2(g.size().x + 42.0, 30.0));
         let resp = ui.interact(badge, Id::unique("security-badge"), Sense::click());
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{badge_text} – Verbindungsdetails")));
-        painter.rect(badge, 15.0, BADGE_BG, egui::Stroke::new(1.0, badge_border()), StrokeKind::Inside);
-        icons::paint(&painter, Rect::from_center_size(pos2(badge.left() + 20.0, cy), vec2(16.0, 16.0)), Icon::Shield, BADGE_TEXT);
-        painter.galley(pos2(badge.left() + 34.0, cy - g.size().y / 2.0), g, BADGE_TEXT);
+        theme::pill(&painter, badge, if resp.hovered() { GLASS_HOVER } else { BADGE_BG }, badge_border());
+        let shield = if authenticated { SUCCESS } else { WARNING };
+        icons::paint(&painter, Rect::from_center_size(pos2(badge.left() + 19.0, cy), vec2(15.0, 15.0)), Icon::Shield, shield);
+        painter.galley(pos2(badge.left() + 32.0, cy - g.size().y / 2.0), g, TEXT);
         focus_ring(&painter, &resp, badge.expand(2.0), 17.0);
         if resp.clicked() {
             let text = self.connection_summary();
@@ -507,7 +521,9 @@ impl VidConferApp {
 
     fn toolbar(&mut self, ui: &mut Ui, count: usize, unread: u64, guest_link: Option<String>) {
         let rect = ui.max_rect();
-        ui.painter().hline((rect.left() - 27.0)..=(rect.right() + 27.0), rect.top() - 13.0, egui::Stroke::new(1.0, toolbar_border()));
+        // The floating glass dock (`.call-toolbar`).
+        let dock = Rect::from_min_max(pos2(rect.left() - 9.0, rect.top() - 7.0), pos2(rect.right() + 9.0, rect.bottom() + 4.0));
+        theme::surface(ui.painter(), dock, RADIUS_XL, theme::Surface::Panel);
         let gap = 12.0;
         let left = Rect::from_min_size(rect.min, vec2(260.0, rect.height()));
         let center = Rect::from_center_size(rect.center(), vec2(5.0 * 65.0 + 4.0 * gap + 20.0, rect.height()));
@@ -588,11 +604,12 @@ impl VidConferApp {
             }
         });
         ui.scope_builder(group("Konferenz verlassen", right, Layout::right_to_left(Align::Center)), |ui| {
-            let leave = egui::Button::new(RichText::new("Verlassen").size(12.0).color(Color32::WHITE))
+            let leave = egui::Button::new(RichText::new("Verlassen").size(13.0).color(Color32::WHITE))
                 .fill(LEAVE)
-                .corner_radius(10.0)
-                .min_size(vec2(118.0, 39.0));
-            if button(ui, leave, 10.0).clicked() {
+                .stroke(egui::Stroke::new(1.0, stop_border()))
+                .corner_radius(21.0)
+                .min_size(vec2(122.0, 42.0));
+            if button(ui, leave, 22.0).clicked() {
                 self.open_dialog(Dialog::Leave);
             }
         });
@@ -608,7 +625,8 @@ impl VidConferApp {
                 format!("{name} (Du), {}{}", if mic_on { "Mikrofon an" } else { "Mikrofon aus" }, if camera_on { "" } else { ", Kamera aus" }),
             )
         });
-        let radius = if compact { 8.0 } else { 13.0 };
+        let radius = if compact { 12.0 } else { 20.0 };
+        theme::shadow(ui.painter(), rect, radius, 8, 18, 90);
         let p = ui.painter_at(rect);
         let drawn = camera_on && {
             p.rect_filled(rect, radius, VIDEO_BG);
@@ -639,7 +657,8 @@ impl VidConferApp {
         if resp.clicked() {
             self.focus_peer = if self.focus_peer.as_deref() == Some(&peer.id) { None } else { Some(peer.id.clone()) };
         }
-        let radius = if compact && !big { 8.0 } else { 13.0 };
+        let radius = if compact && !big { 12.0 } else { 20.0 };
+        theme::shadow(ui.painter(), rect, radius, 8, 18, 90);
         let p = ui.painter_at(rect);
         let mut drawn = false;
         if peer.camera_on {
@@ -655,22 +674,27 @@ impl VidConferApp {
         }
         if peer.status != PeerStatus::Connected {
             let g = p.layout_no_wrap(status.into(), font(10.0), NAME_TEXT);
-            let r = Rect::from_min_size(pos2(rect.left() + 10.0, rect.top() + 10.0), g.size() + vec2(12.0, 6.0));
-            p.rect_filled(r, 6.0, name_bg());
-            p.galley(r.min + vec2(6.0, 3.0), g, NAME_TEXT);
+            let r = Rect::from_min_size(pos2(rect.left() + 10.0, rect.top() + 10.0), g.size() + vec2(18.0, 8.0));
+            theme::pill(&p, r, name_bg(), self_border());
+            p.galley(r.min + vec2(9.0, 4.0), g, NAME_TEXT);
         }
         let speaking = peer.microphone_on && !peer.locally_muted && peer.level.get() > 0.02;
         tile_overlay(&p, rect, &peer.name, peer.microphone_on, false, compact && !big, peer.locally_muted, radius);
         if resp.hovered() || resp.has_focus() {
-            let s = if compact { 20.0 } else { 28.0 };
+            let s = if compact { 22.0 } else { 32.0 };
             let r = Rect::from_min_size(pos2(rect.right() - 10.0 - s, rect.top() + 10.0), vec2(s, s));
-            p.rect_filled(r, 6.0, expand_bg());
-            icons::paint(&p, r.shrink(s * 0.25), Icon::Expand, NAME_TEXT);
+            theme::pill(&p, r, expand_bg(), self_border());
+            icons::paint(&p, r.shrink(s * 0.28), Icon::Expand, NAME_TEXT);
         }
-        let border = if speaking { egui::Stroke::new(2.0, SPEAKING) } else { egui::Stroke::new(1.0, tile_border()) };
-        p.rect_stroke(rect, radius, border, StrokeKind::Inside);
+        if speaking {
+            // `.video-tile.is-speaking`: accent border with a soft halo around the tile.
+            ui.painter().rect_stroke(rect.expand(1.0), radius + 1.0, egui::Stroke::new(4.0, theme::ACCENT_SOFT), StrokeKind::Outside);
+            p.rect_stroke(rect, radius, egui::Stroke::new(2.0, SPEAKING), StrokeKind::Inside);
+        } else {
+            p.rect_stroke(rect, radius, egui::Stroke::new(1.0, tile_border()), StrokeKind::Inside);
+        }
         if resp.has_focus() {
-            p.rect_stroke(rect.shrink(1.0), radius, focus_stroke(), StrokeKind::Inside);
+            ui.painter().rect_stroke(rect.expand(3.0), radius + 3.0, focus_stroke(), StrokeKind::Outside);
         }
     }
 
@@ -734,16 +758,16 @@ impl VidConferApp {
                 UiBuilder::new().max_rect(r).id_salt("mute-notice").accessibility_role(Role::Status).accessibility_label(mute_notice.trim().to_owned()),
                 |ui| {
                     ui.ctx().accesskit_node_builder(ui.unique_id(), |node| node.set_live(egui::accesskit::Live::Polite));
-                    Frame::new().fill(TOAST_BG).stroke(egui::Stroke::new(1.0, TOAST_BORDER)).corner_radius(12.0).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                    theme::toast_frame().stroke(egui::Stroke::new(1.0, WARNING_BORDER)).inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                            icons::paint(ui.painter(), r, Icon::MicOff, TOAST_TEXT);
+                            icons::paint(ui.painter(), r, Icon::MicOff, WARNING);
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(mute_notice.trim()).size(12.0).color(TOAST_TEXT));
                                 ui.label(RichText::new("Du kannst es jederzeit wieder einschalten.").size(10.0).color(MUTED));
                             });
                             let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
-                            if icon_button(ui, r, resp, Icon::Close, "Hinweis zur Stummschaltung schließen", TOAST_TEXT).clicked() {
+                            if icon_button(ui, r, resp, Icon::Close, "Hinweis zur Stummschaltung schließen", MUTED).clicked() {
                                 self.engine.command(Command::DismissMuteNotice);
                             }
                         });
@@ -788,11 +812,11 @@ impl VidConferApp {
         if peers.iter().any(|p| p.status == PeerStatus::Failed) {
             ui.add_space(10.0);
             let b = egui::Button::new(RichText::new("Verbindungen erneut versuchen").size(11.0).color(QUIET_PANEL_TEXT))
-                .fill(Color32::TRANSPARENT)
+                .fill(BADGE_BG)
                 .stroke(egui::Stroke::new(1.0, quiet_panel_border()))
-                .corner_radius(11.0)
+                .corner_radius(18.0)
                 .min_size(vec2(ui.available_width(), 36.0));
-            if button(ui, b, 11.0).clicked() {
+            if button(ui, b, 19.0).clicked() {
                 self.engine.command(Command::RetryConnections);
             }
         }
@@ -859,7 +883,10 @@ impl VidConferApp {
                 send = true;
             }
             let (r, b) = ui.allocate_exact_size(vec2(36.0, 36.0), if can_chat && !self.chat_draft.trim().is_empty() { Sense::click() } else { Sense::hover() });
-            if icon_button(ui, r, b, Icon::Send, "Nachricht senden", if can_chat { ACCENT } else { MUTED }).clicked() {
+            // `.chat-send`: a gradient disc once there is something to send.
+            let ready = can_chat && !self.chat_draft.trim().is_empty();
+            ui.painter().add(if ready { theme::accent_gradient_shape(r, 18.0, b.hovered(), true) } else { egui::Shape::circle_filled(r.center(), 18.0, BADGE_BG) });
+            if icon_button(ui, r, b, Icon::Send, "Nachricht senden", if ready { ON_ACCENT } else { MUTED }).clicked() {
                 send = true;
             }
         });
@@ -890,12 +917,7 @@ impl VidConferApp {
             Dialog::ClearBoard => "Whiteboard für alle löschen?",
         };
         let id = Id::unique("dialog");
-        let frame = Frame::new()
-            .fill(DIALOG_BG)
-            .stroke(egui::Stroke::new(1.0, DIALOG_BORDER))
-            .corner_radius(20.0)
-            .inner_margin(Margin::same(27))
-            .shadow(egui::Shadow { offset: [0, 30], blur: 130, spread: 0, color: Color32::from_black_alpha(85) });
+        let frame = theme::dialog_frame().inner_margin(Margin::same(28));
         let just_opened = std::mem::take(&mut self.dialog_just_opened);
         let devices = self.engine.view().devices.clone();
         let media = self.engine.media().state();
@@ -911,7 +933,7 @@ impl VidConferApp {
                     ui.label(RichText::new(title).size(21.0).color(DIALOG_TITLE));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (r, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
-                        if icon_button(ui, r, resp, Icon::Close, "Dialog schließen", DIALOG_TITLE).clicked() {
+                        if icon_button(ui, r, resp, Icon::Close, "Dialog schließen", MUTED).clicked() {
                             close = true;
                         }
                     });
@@ -999,19 +1021,16 @@ impl VidConferApp {
             .accessible_name("Hinweis")
             .show(ctx, |ui| {
                 ui.ctx().accesskit_node_builder(ui.unique_id(), |node| node.set_live(egui::accesskit::Live::Polite));
-                Frame::new()
-                    .fill(TOAST_BG)
-                    .stroke(egui::Stroke::new(1.0, TOAST_BORDER))
-                    .corner_radius(12.0)
-                    .inner_margin(Margin { left: 14, right: 6, top: 6, bottom: 6 })
+                theme::toast_frame()
+                    .inner_margin(Margin { left: 16, right: 8, top: 8, bottom: 8 })
                     .show(ui, |ui| {
                         ui.set_max_width(620.0);
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                            icons::paint(ui.painter(), r, Icon::Info, TOAST_TEXT);
+                            icons::paint(ui.painter(), r, Icon::Info, ACCENT_2);
                             ui.label(RichText::new(&text).size(12.0).color(TOAST_TEXT));
                             let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
-                            if icon_button(ui, r, resp, Icon::Close, "Hinweis schließen", TOAST_TEXT).clicked() {
+                            if icon_button(ui, r, resp, Icon::Close, "Hinweis schließen", MUTED).clicked() {
                                 close = true;
                             }
                         });
@@ -1061,6 +1080,8 @@ impl VidConferApp {
                 Some("participants") => self.participants_open = true,
                 Some("share") => self.open_share_picker(),
                 Some("whiteboard") => self.toggle_whiteboard(),
+                Some("devices") => self.open_dialog(Dialog::Devices),
+                Some("leave") => self.open_dialog(Dialog::Leave),
                 _ => {}
             }
             let (authenticated, connected) = {
@@ -1174,18 +1195,19 @@ impl eframe::App for VidConferApp {
         self.shortcuts(&ctx, stage == Stage::Call);
         self.whiteboard_frame(&ctx, stage == Stage::Call);
         self.begin_video();
+        theme::paint_background(ui.painter(), ui.max_rect());
 
         match stage {
             Stage::Start | Stage::Checking => {
-                egui::CentralPanel::default().frame(Frame::new().fill(BG)).show(ui, |ui| {
+                egui::CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
                     self.start_page(ui, stage == Stage::Checking, &error);
                 });
             }
             Stage::Preview => {
-                egui::CentralPanel::default().frame(Frame::new().fill(BG)).show(ui, |ui| self.preview_page(ui, &ctx));
+                egui::CentralPanel::default().frame(Frame::new()).show(ui, |ui| self.preview_page(ui, &ctx));
             }
             Stage::Left => {
-                egui::CentralPanel::default().frame(Frame::new().fill(BG)).show(ui, |ui| self.left_page(ui, &left_reason));
+                egui::CentralPanel::default().frame(Frame::new()).show(ui, |ui| self.left_page(ui, &left_reason));
             }
             Stage::Call => {
                 let count = peers.len() + 1;
@@ -1193,14 +1215,14 @@ impl eframe::App for VidConferApp {
                     .exact_size(76.0)
                     .resizable(false)
                     .show_separator_line(false)
-                    .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(27, 0)))
+                    .frame(Frame::new().inner_margin(Margin::symmetric(27, 0)))
                     .show(ui, |ui| stable(ui, "header", |ui| self.header(ui, &title, count, locked, authenticated, started)));
                 if !status.is_empty() || !signal_online {
                     let text = if status.is_empty() { "Verbindung wird aufgebaut …".to_owned() } else { status.clone() };
                     egui::Panel::top("call-status")
                         .resizable(false)
                         .show_separator_line(false)
-                        .frame(Frame::new().fill(STATUS_BAR_BG).stroke(egui::Stroke::new(1.0, STATUS_BAR_BORDER)).inner_margin(Margin::symmetric(25, 6)))
+                        .frame(theme::status_frame().inner_margin(Margin::symmetric(16, 8)).outer_margin(Margin { left: 20, right: 20, top: 2, bottom: 6 }))
                         .show(ui, |ui| {
                             ui.scope_builder(UiBuilder::new().id_salt("call-status").accessibility_role(Role::Status).accessibility_label(text.clone()), |ui| {
                                 ui.ctx().accesskit_node_builder(ui.unique_id(), |node| node.set_live(egui::accesskit::Live::Polite));
@@ -1212,14 +1234,14 @@ impl eframe::App for VidConferApp {
                     .exact_size(97.0)
                     .resizable(false)
                     .show_separator_line(false)
-                    .frame(Frame::new().fill(TOOLBAR_BG).inner_margin(Margin { left: 27, right: 27, top: 13, bottom: 15 }))
+                    .frame(Frame::new().inner_margin(Margin { left: 27, right: 27, top: 13, bottom: 15 }))
                     .show(ui, |ui| stable(ui, "toolbar", |ui| self.toolbar(ui, count, unread, guest_link.clone())));
                 if self.participants_open {
                     egui::Panel::right("participants")
-                        .exact_size(300.0)
+                        .exact_size(320.0)
                         .resizable(false)
                         .show_separator_line(false)
-                        .frame(Frame::new().fill(PANEL_BG).inner_margin(Margin::symmetric(17, 19)))
+                        .frame(theme::panel_frame().inner_margin(Margin::symmetric(17, 19)).outer_margin(Margin { left: 0, right: 20, top: 6, bottom: 12 }))
                         .show(ui, |ui| {
                             ui.scope_builder(
                                 UiBuilder::new().id_salt("participants-panel").accessibility_role(Role::Complementary).accessibility_label("Teilnehmer"),
@@ -1229,10 +1251,10 @@ impl eframe::App for VidConferApp {
                 }
                 if self.chat_open {
                     egui::Panel::right("chat")
-                        .exact_size(340.0)
+                        .exact_size(360.0)
                         .resizable(false)
                         .show_separator_line(false)
-                        .frame(Frame::new().fill(PANEL_BG).inner_margin(Margin::symmetric(17, 19)))
+                        .frame(theme::panel_frame().inner_margin(Margin::symmetric(17, 19)).outer_margin(Margin { left: 0, right: 20, top: 6, bottom: 12 }))
                         .show(ui, |ui| {
                             ui.scope_builder(
                                 UiBuilder::new().id_salt("chat-panel").accessibility_role(Role::Complementary).accessibility_label("Chat"),
@@ -1240,7 +1262,7 @@ impl eframe::App for VidConferApp {
                             )
                         });
                 }
-                egui::CentralPanel::default().frame(Frame::new().fill(BG)).show(ui, |ui| {
+                egui::CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
                     stable(ui, "stage", |ui| self.stage(ui, &peers, &self_name, waiting, authenticated, &mute_notice))
                 });
                 ctx.request_repaint_after(Duration::from_secs(1));
@@ -1279,13 +1301,14 @@ fn centered_column(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
 
 fn brand(painter: &egui::Painter, left_center: egui::Pos2) {
     let icon_box = Rect::from_min_size(pos2(left_center.x, left_center.y - 19.0), vec2(38.0, 38.0));
-    painter.rect_filled(icon_box, 11.0, BRAND_ICON_BG);
-    icons::paint(painter, icon_box.shrink(8.0), Icon::Video, ACCENT);
+    theme::shadow(painter, icon_box, 13.0, 6, 18, 60);
+    theme::accent_gradient(painter, icon_box, 13.0);
+    icons::paint(painter, icon_box.shrink(9.0), Icon::Video, ON_ACCENT);
     let g = painter.layout_no_wrap("Vid".into(), font(22.0), BRAND_TEXT);
     let x = icon_box.right() + 10.0;
     let w = g.size().x;
     painter.galley(pos2(x, left_center.y - g.size().y / 2.0), g, BRAND_TEXT);
-    painter.text(pos2(x + w, left_center.y), Align2::LEFT_CENTER, "Confer", font(22.0), BRAND_TEXT.gamma_multiply(0.8));
+    painter.text(pos2(x + w, left_center.y), Align2::LEFT_CENTER, "Confer", font(22.0), BRAND_LIGHT);
 }
 
 fn eyebrow(ui: &mut Ui, text: &str) {
@@ -1307,11 +1330,7 @@ fn privacy_note(ui: &mut Ui, text: &str) {
 
 fn alert(ui: &mut Ui, text: &str) {
     ui.scope_builder(UiBuilder::new().accessibility_role(Role::Alert).accessibility_label(text.to_owned()), |ui| {
-        Frame::new()
-            .fill(Color32::from_rgb(0x4a, 0x26, 0x22))
-            .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0x8f, 0x4a, 0x40)))
-            .corner_radius(10.0)
-            .inner_margin(Margin::symmetric(12, 8))
+        theme::alert_frame()
             .show(ui, |ui| {
                 ui.add(egui::Label::new(RichText::new(text).size(12.0).color(STOP_TEXT)).wrap());
             });
@@ -1321,10 +1340,10 @@ fn alert(ui: &mut Ui, text: &str) {
 fn banner(ui: &mut Ui, bottom: f32, area: Rect, icon: Icon, title: &str, text: &str, id: &str) -> f32 {
     let rect = Rect::from_min_max(pos2(area.center().x - 280.0, bottom - 64.0), pos2(area.center().x + 280.0, bottom));
     ui.scope_builder(UiBuilder::new().max_rect(rect).id_salt(id.to_owned()).accessibility_role(Role::Status).accessibility_label(format!("{title} {text}")), |ui| {
-        Frame::new().fill(TOAST_BG).stroke(egui::Stroke::new(1.0, TOAST_BORDER)).corner_radius(12.0).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+        theme::toast_frame().inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-                icons::paint(ui.painter(), r, icon, TOAST_TEXT);
+                icons::paint(ui.painter(), r, icon, if icon == Icon::Clock { WARNING } else { ACCENT_2 });
                 ui.vertical(|ui| {
                     ui.label(RichText::new(title).size(13.0).color(TOAST_TEXT).strong());
                     ui.add(egui::Label::new(RichText::new(text).size(11.0).color(MUTED)).wrap());
@@ -1336,9 +1355,10 @@ fn banner(ui: &mut Ui, bottom: f32, area: Rect, icon: Icon, title: &str, text: &
 }
 
 fn avatar(p: &egui::Painter, rect: Rect, radius: f32, name: &str) {
-    p.rect_filled(rect, radius, AVATAR_SPACE);
-    let r = (rect.width().min(rect.height()) * 0.18).clamp(12.0, 40.0);
-    p.circle_filled(rect.center(), r, AVATAR);
+    theme::avatar_space(p, rect, radius, false);
+    let r = (rect.width().min(rect.height()) * 0.18).clamp(12.0, 42.0);
+    theme::shadow(p, Rect::from_center_size(rect.center(), vec2(2.0 * r, 2.0 * r)), r, 10, 30, 80);
+    theme::avatar_disc(p, rect.center(), r);
     p.text(rect.center(), Align2::CENTER_CENTER, initial(name), font(r * 0.75), AVATAR_TEXT);
 }
 
@@ -1346,22 +1366,37 @@ fn avatar(p: &egui::Painter, rect: Rect, radius: f32, name: &str) {
 fn tile_overlay(p: &egui::Painter, rect: Rect, name: &str, mic_on: bool, own: bool, compact: bool, locally_muted: bool, radius: f32) {
     let m = if compact { 5.0 } else { 10.0 };
     let size = if compact { 9.0 } else { 11.0 };
-    let mic_box = if compact { 16.0 } else { 23.0 };
+    let mic_box = if compact { 18.0 } else { 28.0 };
     let mic_rect = Rect::from_min_size(pos2(rect.right() - m - mic_box, rect.bottom() - m - mic_box), vec2(mic_box, mic_box));
-    p.rect_filled(mic_rect, if compact { 4.0 } else { 6.0 }, if mic_on && !locally_muted { MIC_ON_BG } else { mic_off_bg() });
+    // `.tile-mic`: the accent gradient while the microphone is on, glass when off, the
+    // warning colour when muted only for me.
     let icon = if locally_muted { Icon::SpeakerOff } else if mic_on { Icon::Mic } else { Icon::MicOff };
-    icons::paint(p, mic_rect.shrink(if compact { 3.0 } else { 5.0 }), icon, if mic_on { MIC_ON_FG } else { MIC_OFF_FG });
+    let fg = if locally_muted {
+        p.circle(mic_rect.center(), mic_box / 2.0, WARNING, egui::Stroke::NONE);
+        ON_WARNING
+    } else if mic_on {
+        theme::accent_gradient(p, mic_rect, mic_box / 2.0);
+        MIC_ON_FG
+    } else {
+        theme::pill(p, mic_rect, mic_off_bg(), self_border());
+        MIC_OFF_FG
+    };
+    icons::paint(p, mic_rect.shrink(mic_box * 0.24), icon, fg);
     let max_w = (mic_rect.left() - 6.0 - (rect.left() + m)).max(20.0);
-    let g = elided(p, name, size, NAME_TEXT, max_w - 10.0);
-    let pad = if compact { vec2(5.0, 2.0) } else { vec2(7.0, 3.0) };
-    let name_rect = Rect::from_min_size(pos2(rect.left() + m, rect.bottom() - m - g.size().y - 2.0 * pad.y), g.size() + 2.0 * pad);
-    p.rect_filled(name_rect, 5.0, name_bg());
+    let pad = if compact { vec2(7.0, 2.0) } else { vec2(11.0, 4.0) };
+    let g = elided(p, name, size, NAME_TEXT, max_w - 2.0 * pad.x);
+    let name_rect = Rect::from_min_size(
+        pos2(rect.left() + m, mic_rect.center().y - g.size().y / 2.0 - pad.y),
+        g.size() + 2.0 * pad,
+    );
+    theme::pill(p, name_rect, name_bg(), self_border());
     p.galley(name_rect.min + pad, g, NAME_TEXT);
     if own {
-        let g = p.layout_no_wrap("Du".into(), font(if compact { 8.0 } else { 9.0 }), SELF_TEXT);
-        let badge = Rect::from_min_size(pos2(rect.left() + m, rect.top() + m), g.size() + vec2(10.0, 5.0));
-        p.rect(badge, 5.0, self_bg(), egui::Stroke::new(1.0, self_border()), StrokeKind::Inside);
-        p.galley(badge.min + vec2(5.0, 2.5), g, SELF_TEXT);
+        let g = p.layout_no_wrap("Du".into(), font(if compact { 8.0 } else { 10.0 }), SELF_TEXT);
+        let pad = if compact { vec2(6.0, 2.0) } else { vec2(9.0, 3.0) };
+        let badge = Rect::from_min_size(pos2(rect.left() + m, rect.top() + m), g.size() + 2.0 * pad);
+        theme::pill(p, badge, self_bg(), self_border());
+        p.galley(badge.min + pad, g, SELF_TEXT);
         p.rect_stroke(rect, radius, egui::Stroke::new(1.0, tile_border()), StrokeKind::Inside);
     }
 }
@@ -1390,7 +1425,7 @@ fn participant_row(ui: &mut Ui, id: &str, name: &str, sub: &str, mic_on: bool, a
         p.hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0, row_border()));
         let cy = rect.center().y;
         let av = pos2(rect.left() + 15.5, cy);
-        p.circle_filled(av, 15.5, ROW_AVATAR);
+        theme::avatar_disc(&p, av, 15.5);
         p.text(av, Align2::CENTER_CENTER, initial(name), font(12.0), ROW_AVATAR_TEXT);
         let text_x = rect.left() + 40.0;
         let right_space = if action.is_some() { 62.0 } else { 30.0 };
@@ -1404,7 +1439,11 @@ fn participant_row(ui: &mut Ui, id: &str, name: &str, sub: &str, mic_on: bool, a
             let r = Rect::from_center_size(pos2(rect.right() - 14.0, cy), vec2(26.0, 26.0));
             let resp = ui.interact(r, Id::unique((id, "local-mute")), Sense::click());
             let icon = if muted { Icon::SpeakerOff } else { Icon::Speaker };
-            if icon_button(ui, r, resp, icon, text, if muted { STOP_TEXT } else { REMOVE }).clicked() {
+            if muted {
+                // `.mute-trigger.local-muted`: muted only for me, in the warning colour.
+                ui.painter().circle_filled(r.center(), 13.0, WARNING);
+            }
+            if icon_button(ui, r, resp, icon, text, if muted { ON_WARNING } else { MUTED }).clicked() {
                 clicked = true;
             }
         }
@@ -1417,18 +1456,26 @@ fn chat_message(ui: &mut Ui, entry: &ChatEntry) {
     let text = if entry.deleted { "Vom Gastgeber für alle gelöscht.".to_owned() } else { entry.text.clone() };
     let label = format!("{}{who}, {}: {text}", if entry.host { "Gastgeber " } else { "" }, clock(entry.at));
     ui.scope_builder(UiBuilder::new().id_salt(("chat", entry.key.clone())).accessibility_role(Role::ListItem).accessibility_label(label), |ui| {
-        Frame::new()
-            .fill(if entry.own { Color32::from_rgb(0x2a, 0x45, 0x34) } else { Color32::from_rgb(0x22, 0x3a, 0x2d) })
-            .corner_radius(10.0)
-            .inner_margin(Margin::symmetric(10, 7))
+        let bubble = Frame::new()
+            .fill(if entry.own { CHAT_OWN } else { CHAT_OTHER })
+            .stroke(egui::Stroke::new(1.0, if entry.own { CHAT_OWN_BORDER } else { CHAT_OTHER_BORDER }))
+            .corner_radius(if entry.own { egui::CornerRadius { nw: 14, ne: 14, sw: 14, se: 4 } } else { egui::CornerRadius { nw: 14, ne: 14, sw: 4, se: 14 } })
+            .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
+                // Compact rows like `.chat-meta` and `.chat-text`.
+                ui.spacing_mut().interact_size.y = 18.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&who).size(11.0).color(ROW_TEXT).strong());
                     if entry.host {
-                        Frame::new().fill(MIC_ON_BG).corner_radius(5.0).inner_margin(Margin::symmetric(5, 1)).show(ui, |ui| {
-                            ui.label(RichText::new("Gastgeber").size(9.0).color(MIC_ON_FG));
-                        });
+                        // `.host-badge`: a warning-coloured pill behind the label.
+                        let slot = ui.painter().add(egui::Shape::Noop);
+                        ui.add_space(4.0);
+                        let badge = ui.label(RichText::new("Gastgeber").size(9.0).color(ON_WARNING));
+                        ui.add_space(4.0);
+                        let pill = badge.rect.expand2(vec2(6.0, 2.0));
+                        ui.painter().set(slot, egui::epaint::RectShape::filled(pill, pill.height() / 2.0, WARNING));
                     }
                     ui.label(RichText::new(clock(entry.at)).size(10.0).color(ROW_SUB));
                 });
@@ -1437,6 +1484,11 @@ fn chat_message(ui: &mut Ui, entry: &ChatEntry) {
                 // Plain text only, never interpreted.
                 ui.add(egui::Label::new(body).wrap().selectable(true));
             });
+        if entry.host {
+            // `.chat-message.from-host`: a warning-coloured bar on the left edge.
+            let r = bubble.response.rect;
+            ui.painter().vline(r.left() + 2.0, (r.top() + 7.0)..=(r.bottom() - 7.0), egui::Stroke::new(3.0, WARNING));
+        }
         ui.add_space(4.0);
     });
 }
@@ -1464,42 +1516,50 @@ fn combo(ui: &mut Ui, id: &str, label: &str, value: &mut Option<String>, options
 
 fn dialog_button(ui: &mut Ui, text: &str, danger: bool) -> Response {
     let b = if danger {
-        egui::Button::new(RichText::new(text).size(13.0).color(Color32::WHITE)).fill(LEAVE)
+        egui::Button::new(RichText::new(text).size(13.0).color(Color32::WHITE)).fill(LEAVE).stroke(egui::Stroke::new(1.0, stop_border()))
     } else {
-        egui::Button::new(RichText::new(text).size(13.0).color(QUIET_TEXT)).fill(Color32::TRANSPARENT).stroke(egui::Stroke::new(1.0, LINE))
+        egui::Button::new(RichText::new(text).size(13.0).color(QUIET_TEXT)).fill(BADGE_BG).stroke(egui::Stroke::new(1.0, quiet_panel_border()))
     };
-    button(ui, b.corner_radius(11.0).min_size(vec2(0.0, 44.0)), 11.0)
+    button(ui, b.corner_radius(22.0).min_size(vec2(96.0, 44.0)), 23.0)
 }
 
 fn primary_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
     let b = egui::Button::new(RichText::new(text).size(14.0).color(PRIMARY_TEXT))
-        .fill(ACCENT)
+        .fill(Color32::TRANSPARENT)
         .stroke(egui::Stroke::new(1.0, PRIMARY_BORDER))
-        .corner_radius(11.0)
-        .min_size(vec2(130.0, 42.0));
+        .corner_radius(22.0)
+        .min_size(vec2(130.0, 44.0));
+    // The accent gradient goes into a slot under the button's text.
+    let slot = ui.painter().add(egui::Shape::Noop);
     let resp = ui.add_enabled(enabled, b);
-    focus_ring(ui.painter(), &resp, resp.rect.expand(1.0), 12.0);
+    theme::paint_gradient_button(ui.painter(), slot, &resp);
     resp
 }
 
 fn quiet_button(ui: &mut Ui, text: &str) -> Response {
     let b = egui::Button::new(RichText::new(text).size(12.0).color(QUIET_PANEL_TEXT))
-        .fill(Color32::TRANSPARENT)
+        .fill(BADGE_BG)
         .stroke(egui::Stroke::new(1.0, quiet_panel_border()))
-        .corner_radius(11.0)
-        .min_size(vec2(0.0, 42.0));
-    button(ui, b, 11.0)
+        .corner_radius(22.0)
+        .min_size(vec2(0.0, 44.0));
+    button(ui, b, 23.0)
 }
 
 fn round_button(ui: &mut Ui, icon: Icon, off: bool, label: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(46.0, 46.0), Sense::click());
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
     let p = ui.painter();
-    let bg = if off { TOOLBAR_OFF_BG } else if resp.hovered() { TOOLBAR_HOVER_BG } else { BADGE_BG };
-    p.circle_filled(rect.center(), 23.0, bg);
-    icons::paint(p, rect.shrink(12.0), icon, if off { TOOLBAR_OFF_FG } else { TOOLBAR_FG });
+    // `.round-control`: glass, a strong danger tint when off.
+    let (bg, border) = match (off, resp.hovered()) {
+        (true, false) => (theme::DANGER_STRONG.gamma_multiply(0.85), theme::DANGER_SOFT_BORDER),
+        (true, true) => (theme::DANGER_STRONG_HOVER, theme::DANGER_SOFT_BORDER),
+        (false, false) => (BADGE_BG, quiet_panel_border()),
+        (false, true) => (TOOLBAR_HOVER_BG, quiet_panel_border()),
+    };
+    p.circle(rect.center(), 23.0, bg, egui::Stroke::new(1.0, border));
+    icons::paint(p, rect.shrink(12.5), icon, if off { Color32::WHITE } else { TOOLBAR_FG });
     if resp.has_focus() {
-        p.circle_stroke(rect.center(), 25.0, focus_stroke());
+        p.circle_stroke(rect.center(), 26.0, focus_stroke());
     }
     resp.on_hover_text(label)
 }
@@ -1569,26 +1629,30 @@ fn toolbar_button(ui: &mut Ui, id: &str, icon: Icon, caption: &str, a11y: &str, 
     let resp = ui.interact(rect, Id::unique(id), sense);
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, a11y));
     let p = ui.painter();
-    let box_w = if badge.is_some() { 64.0 } else { 47.0 };
-    let icon_box = Rect::from_center_size(pos2(rect.center().x, rect.top() + 19.0), vec2(box_w, 38.0));
-    let (bg, fg) = match state {
-        ToolState::Active => (Some(TOOLBAR_ACTIVE_BG), TOOLBAR_ACTIVE_FG),
-        ToolState::Off => (Some(TOOLBAR_OFF_BG), TOOLBAR_OFF_FG),
-        ToolState::Normal if resp.hovered() && enabled => (Some(TOOLBAR_HOVER_BG), TOOLBAR_HOVER_FG),
-        ToolState::Normal => (None, TOOLBAR_FG),
+    // `.toolbar-button > span`: a glass pill around the icon, tinted when active or off.
+    let box_w = if badge.is_some() { 64.0 } else { 46.0 };
+    let icon_box = Rect::from_center_size(pos2(rect.center().x, rect.top() + 20.0), vec2(box_w, 40.0));
+    let hovered = resp.hovered() && enabled;
+    let (bg, border, fg) = match state {
+        ToolState::Active => (TOOLBAR_ACTIVE_BG, theme::ACCENT_SOFT_BORDER, TOOLBAR_ACTIVE_FG),
+        ToolState::Off if hovered => (theme::DANGER_SOFT.gamma_multiply(1.4), theme::DANGER_SOFT_BORDER, TOOLBAR_OFF_FG),
+        ToolState::Off => (TOOLBAR_OFF_BG, theme::DANGER_SOFT_BORDER, TOOLBAR_OFF_FG),
+        ToolState::Normal if hovered => (TOOLBAR_HOVER_BG, theme::GLASS_BORDER_STRONG, TOOLBAR_HOVER_FG),
+        ToolState::Normal => (BADGE_BG, theme::LINE_SOFT, TOOLBAR_FG),
     };
-    let fg = if enabled { fg } else { fg.gamma_multiply(0.45) };
-    if let Some(bg) = bg {
-        p.rect_filled(icon_box, 10.0, bg);
-    }
+    let fade = if enabled { 1.0 } else { 0.45 };
+    let fg = fg.gamma_multiply(fade);
+    theme::pill(p, icon_box, bg.gamma_multiply(fade), border.gamma_multiply(fade));
+    theme::highlight(p, icon_box, 20.0);
     let icon_center = if badge.is_some() { icon_box.center() - vec2(10.0, 0.0) } else { icon_box.center() };
-    icons::paint(p, Rect::from_center_size(icon_center, vec2(23.0, 23.0)), icon, fg);
+    icons::paint(p, Rect::from_center_size(icon_center, vec2(22.0, 22.0)), icon, fg);
     if let Some(b) = badge {
-        p.text(icon_center + vec2(17.0, 0.0), Align2::LEFT_CENTER, b, font(10.0), fg);
+        p.text(icon_center + vec2(16.0, 0.0), Align2::LEFT_CENTER, b, font(11.0), fg);
     }
-    p.text(pos2(rect.center().x, icon_box.bottom() + 7.0), Align2::CENTER_TOP, caption, font(9.5), fg);
+    let caption_color = if state == ToolState::Active { TEXT } else { MUTED };
+    p.text(pos2(rect.center().x, icon_box.bottom() + 5.0), Align2::CENTER_TOP, caption, font(10.0), caption_color.gamma_multiply(fade));
     if resp.has_focus() {
-        p.rect_stroke(icon_box.expand(2.0), 12.0, focus_stroke(), StrokeKind::Outside);
+        p.rect_stroke(icon_box.expand(2.0), 22.0, focus_stroke(), StrokeKind::Outside);
     }
     resp.on_hover_text(a11y)
 }
@@ -1596,12 +1660,14 @@ fn toolbar_button(ui: &mut Ui, id: &str, icon: Icon, caption: &str, a11y: &str, 
 fn icon_button(ui: &Ui, rect: Rect, resp: Response, icon: Icon, label: &str, color: Color32) -> Response {
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
     let p = ui.painter();
+    // `.icon-button`: round, glass on hover.
+    let radius = rect.width().min(rect.height()) / 2.0;
     if resp.hovered() {
-        p.rect_filled(rect, 8.0, Color32::from_rgba_unmultiplied(0x8f, 0xa1, 0x8c, 0x30));
+        p.rect_filled(rect, radius, GLASS_HOVER);
     }
-    icons::paint(p, rect.shrink(rect.width() * 0.2), icon, color);
+    icons::paint(p, rect.shrink(rect.width() * 0.22), icon, color);
     if resp.has_focus() {
-        p.rect_stroke(rect, 8.0, focus_stroke(), StrokeKind::Inside);
+        p.rect_stroke(rect, radius, focus_stroke(), StrokeKind::Inside);
     }
     resp.on_hover_text(label)
 }
