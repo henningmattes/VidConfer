@@ -31,6 +31,7 @@ import {
   chatMode,
   initialState,
   isRoomState,
+  mediaMode,
   roomState,
   sameState,
   waitingRoomOn,
@@ -39,10 +40,12 @@ import {
   type AdminCommand,
   type ChatMode,
   type Invite,
+  type MediaMode,
   type PeerIdentity,
   type RoomInfo,
   type RoomState,
   type ServerMessage,
+  type SfuOffer,
   type WhiteboardMode,
 } from '../../../packages/protocol/index.ts';
 import {
@@ -82,10 +85,14 @@ import {
 import { Board, strokeKey, type BoardChange, type Stroke } from './whiteboard.ts';
 import { LocalMedia, type LocalStream } from './media/local.ts';
 import { Mesh, type ChatSender, type NetworkStats, type PeerView } from './media/mesh.ts';
+import { SfuTransport, encodedTransformSupport, type SfuStatus } from './media/sfu.ts';
+import type { Transport } from './media/transport.ts';
 import type { CameraStatus } from './media/camera.ts';
 import { isResolutionChoice, type ResolutionChoice } from './media/quality.ts';
 
 const RESOLUTION_KEY = 'vidconfer-resolution';
+export const SFU_UNSUPPORTED =
+  'Diese Konferenz läuft über den Server und ist Ende-zu-Ende-verschlüsselt. Dieser Browser kann das nicht; bitte einen aktuellen Chrome, Edge, Firefox oder Safari verwenden.';
 
 type AdmissionRequest = Pick<Admission, 'peer' | 'session' | 'name' | 'key'>;
 export interface WaitingGuest {
@@ -151,10 +158,17 @@ const boardPoint = (x: number, y: number) => [
 // A new room starts with a host-signed state of version 0 that already contains the
 // waiting-room choice. The host chooses the room ID for it, so the server can store the
 // signed state together with the room and hand it to the host link on any device.
-export async function prepareRoom(waitingRoom: boolean) {
+export async function prepareRoom(waitingRoom: boolean, media: MediaMode = 'p2p') {
   const keys = await createHostKeys();
   const roomId = crypto.randomUUID();
-  const state: RoomState = { ...initialState(), waitingRoom, chat: 'all', whiteboard: 'all' };
+  const state: RoomState = {
+    ...initialState(),
+    waitingRoom,
+    chat: 'all',
+    whiteboard: 'all',
+    // P2P rooms keep the state of earlier releases; only the server mode is written.
+    ...(media === 'sfu' ? { media } : {}),
+  };
   return {
     keys,
     roomId,
@@ -271,12 +285,19 @@ export class Conference {
     muteNotice: '',
     // Participants whose audio this device does not play. Nobody else is told.
     localMuted: [] as string[],
+    // How media travel in this room (host-signed) and, in the server mode, the state of
+    // the connection to the SFU and of the media keys.
+    mediaMode: 'p2p' as MediaMode,
+    sfu: undefined as SfuStatus | undefined,
+    // The media mode a new room gets; only offered when the server has the server mode.
+    createMediaMode: 'p2p' as MediaMode,
   });
   readonly board = new Board();
   private invite?: Invite;
   private identity?: PeerIdentity;
   private media?: LocalMedia;
-  private mesh?: Mesh;
+  // The media transport: P2P mesh or server mode, as the host-signed room state says.
+  private mesh?: Transport;
   private socket?: WebSocket;
   // The connection on which this device has proven its session key; `ready` waits for it.
   private provenSocket?: WebSocket;
@@ -290,7 +311,11 @@ export class Conference {
   private admissionTimer?: ReturnType<typeof setInterval>;
   private renewalTimer?: ReturnType<typeof setInterval>;
   private messageQueue = Promise.resolve();
-  private pendingPeers = new Map<string, string>();
+  private pendingPeers = new Map<string, { certificate: string; e2ee?: string }>();
+  // Every admitted participant the server announced, for a new transport after a switch
+  // of the media mode. In the server mode also its signed key for media keys.
+  private knownPeers = new Map<string, { certificate: string; e2ee?: string }>();
+  private transportConfig?: { iceServers: RTCIceServer[]; sfu?: SfuOffer };
   private issued = new Map<string, { admission: Admission; certificate: string }>();
   // Placeholder until the first real state arrives. It is no reference for consistency
   // checks: a room's version 0 may already carry a signed waiting-room setting.
@@ -435,7 +460,9 @@ export class Conference {
     try {
       if (!window.isSecureContext || !crypto.subtle)
         throw new Error('VidConfer benötigt HTTPS. Für lokale Tests ist localhost geeignet.');
-      const { keys, roomId, state, stateToken } = await prepareRoom(waitingRoom);
+      const media = this.state.createMediaMode;
+      if (media === 'sfu' && !encodedTransformSupport()) throw new Error(SFU_UNSUPPORTED);
+      const { keys, roomId, state, stateToken } = await prepareRoom(waitingRoom, media);
       const result = await this.json(
         await fetch('/api/rooms', {
           method: 'POST',
@@ -720,6 +747,8 @@ export class Conference {
     socket.onclose = (event) => {
       if (this.socket !== socket) return;
       this.state.signalOnline = false;
+      // The server ends the SFU session together with the signaling connection.
+      if (this.mesh instanceof SfuTransport) this.mesh.signalLost();
       if (this.stopped) return;
       // 1008 is a final rejection. Any other code, including 1013 for a socket the server
       // still holds open from before a network drop, leads to another attempt.
@@ -768,39 +797,10 @@ export class Conference {
       this.state.hostOnline = this.state.host || !!message.hostPeer;
       // An older server without version gets only commands signed from now on.
       if (this.state.host) void this.resumeAdmin(message.version ?? this.roomState.version);
-      for (const peer of message.peers) this.pendingPeers.set(peer.id, peer.certificate);
-      if (!this.mesh) {
-        this.mesh = new Mesh(
-          this.invite,
-          this.identity,
-          this.media!,
-          message.iceServers,
-          (to, token) => this.send({ type: 'signal', to, token }),
-        );
-        this.mesh.onPeers = (peers) => {
-          this.state.peers = peers;
-          this.state.hostOnline = this.state.host || peers.some((p) => p.role === 'host');
-        };
-        this.mesh.onStats = (network) => {
-          this.state.network = network;
-        };
-        this.mesh.onError = (text) => this.notify(text);
-        this.mesh.onState = (state) => this.applyState(state);
-        this.mesh.onControl = (token, secret) => {
-          void this.acceptAdmin(token, secret).catch(() =>
-            this.notify('Eine ungültige Gastgebernachricht wurde abgewiesen.'),
-          );
-        };
-        this.mesh.onControlReady = (id) => this.controlReady(id);
-        this.mesh.onChat = (sender, message) => this.receiveChat(sender, message);
-        this.mesh.onChatDelete = (token, from) => {
-          void this.receiveChatDeletion(token, from);
-        };
-        this.mesh.onWhiteboard = (sender, message) => this.receiveWhiteboard(sender, message);
-        this.mesh.onMute = (sender, token) => {
-          void this.receiveMute(sender, token);
-        };
-      }
+      for (const peer of message.peers) this.notePeer(peer.id, peer.certificate, peer.e2ee);
+      // The transport (P2P mesh or server mode) follows the host-signed room state; it is
+      // created once this device holds its admission.
+      this.transportConfig = { iceServers: message.iceServers, sfu: message.sfu };
       if (this.state.host)
         await this.installCertificate(
           await issueAdmission(
@@ -870,22 +870,31 @@ export class Conference {
         this.state.status = WAITING_TEXT;
       }
     } else if (message.type === 'peer') {
-      this.pendingPeers.set(message.id, message.certificate);
+      this.notePeer(message.id, message.certificate, message.e2ee);
       if (this.state.authenticated) await this.addPendingPeers();
     } else if (message.type === 'signal') {
-      if (this.state.authenticated)
-        await this.mesh?.receive(message.from, message.certificate, message.token);
+      if (this.state.authenticated && this.mesh instanceof Mesh)
+        await this.mesh.receive(message.from, message.certificate, message.token);
+    } else if (
+      message.type === 'relay' ||
+      message.type === 'e2ee-epoch' ||
+      message.type.startsWith('sfu-')
+    ) {
+      if (this.state.authenticated && this.mesh instanceof SfuTransport)
+        await this.mesh.handle(message);
     } else if (message.type === 'host-available') {
       this.state.hostOnline = true;
       if (!this.state.authenticated) await this.requestAdmission();
       else await this.renew();
     } else if (message.type === 'left') {
       this.pendingPeers.delete(message.id);
+      this.knownPeers.delete(message.id);
       this.dropWaiting(message.id);
       // A peer whose media path is up may only have lost its signaling socket and stays;
       // one still connecting can never finish without signaling and would hang forever.
+      // In the server mode the SFU session ended with the signaling connection.
       const peer = this.state.peers.find((p) => p.id === message.id);
-      if (peer?.status !== 'connected') this.mesh?.remove(message.id);
+      if (peer?.status !== 'connected' || this.mesh?.kind === 'sfu') this.mesh?.remove(message.id);
       this.state.hostOnline =
         this.state.host || this.state.peers.some((p) => p.role === 'host' && p.id !== message.id);
     } else if (message.type === 'admin') await this.acceptAdmin(message.token, undefined, true);
@@ -963,16 +972,114 @@ export class Conference {
       () => this.leave('Die Konferenz ist abgelaufen.'),
       Math.max(0, this.state.room.expiresAt - Date.now()),
     );
-    // A connection still waiting for its `hello` reports `ready` after its proof.
-    if (this.provenSocket === this.socket) this.send({ type: 'ready', certificate });
+    if (!this.ensureTransport()) return;
+    await this.reportReady();
     await this.addPendingPeers();
   }
+  // A connection still waiting for its `hello` reports `ready` after its proof. In the
+  // server mode it also hands over its signed key for receiving media keys and joins the SFU.
+  private async reportReady() {
+    const certificate = this.certificate;
+    const socket = this.socket;
+    if (!certificate || this.provenSocket !== socket) return;
+    const e2ee = this.mesh instanceof SfuTransport ? await this.mesh.e2eeToken() : undefined;
+    if (this.socket !== socket || this.stopped) return;
+    this.send({ type: 'ready', certificate, ...(e2ee ? { e2ee } : {}) });
+    if (this.mesh instanceof SfuTransport) this.mesh.signalReady();
+  }
+  private notePeer(id: string, certificate: string, e2ee?: string) {
+    this.pendingPeers.set(id, { certificate, e2ee });
+    this.knownPeers.set(id, { certificate, e2ee });
+  }
+  // Creates the transport the host-signed room state asks for, or replaces the current
+  // one after a switch of the media mode. Returns false if this device cannot take part.
+  private ensureTransport(): boolean {
+    if (!this.invite || !this.identity || !this.media || !this.transportConfig || this.stopped)
+      return false;
+    const mode = mediaMode(this.roomState);
+    this.state.mediaMode = mode;
+    if (this.mesh?.kind === mode) return true;
+    if (this.mesh) {
+      const previous = this.mesh;
+      previous.onPeers = undefined;
+      previous.dispose();
+      this.mesh = undefined;
+      this.state.peers = [];
+      this.state.sfu = undefined;
+      // Everybody known so far is registered again with the new transport.
+      for (const [id, peer] of this.knownPeers) this.pendingPeers.set(id, peer);
+      this.notify(
+        mode === 'sfu'
+          ? 'Die Konferenz läuft jetzt über den Server, Ende-zu-Ende-verschlüsselt.'
+          : 'Die Konferenz läuft jetzt direkt zwischen den Geräten.',
+      );
+    }
+    let transport: Transport;
+    if (mode === 'sfu') {
+      if (!this.transportConfig.sfu) {
+        this.leave(
+          'Dieser Server bietet den Servermodus nicht mehr an. Bitte den Gastgeber fragen.',
+        );
+        return false;
+      }
+      if (!encodedTransformSupport()) {
+        this.leave(SFU_UNSUPPORTED);
+        return false;
+      }
+      const sfu = new SfuTransport(
+        this.invite,
+        this.identity,
+        this.media,
+        this.transportConfig.sfu,
+        (message) => this.send(message),
+        this.state.host,
+      );
+      sfu.onStatus = (status) => {
+        this.state.sfu = status;
+      };
+      this.state.sfu = sfu.status;
+      transport = sfu;
+    } else
+      transport = new Mesh(
+        this.invite,
+        this.identity,
+        this.media,
+        this.transportConfig.iceServers,
+        (to, token) => this.send({ type: 'signal', to, token }),
+      );
+    transport.onPeers = (peers) => {
+      this.state.peers = peers;
+      this.state.hostOnline = this.state.host || peers.some((p) => p.role === 'host');
+    };
+    transport.onStats = (network) => {
+      this.state.network = network;
+    };
+    transport.onError = (text) => this.notify(text);
+    transport.onState = (state) => this.applyState(state);
+    transport.onControl = (token, secret) => {
+      void this.acceptAdmin(token, secret).catch(() =>
+        this.notify('Eine ungültige Gastgebernachricht wurde abgewiesen.'),
+      );
+    };
+    transport.onControlReady = (id) => this.controlReady(id);
+    transport.onChat = (sender, message) => this.receiveChat(sender, message);
+    transport.onChatDelete = (token, from) => {
+      void this.receiveChatDeletion(token, from);
+    };
+    transport.onWhiteboard = (sender, message) => this.receiveWhiteboard(sender, message);
+    transport.onMute = (sender, token) => {
+      void this.receiveMute(sender, token);
+    };
+    this.mesh = transport;
+    transport.applyRevocations(this.roomState.revoked);
+    return true;
+  }
   private async addPendingPeers() {
-    for (const [id, certificate] of this.pendingPeers) {
+    for (const [id, { certificate, e2ee }] of this.pendingPeers) {
       this.pendingPeers.delete(id);
       if (this.roomState.revoked.includes(id)) continue;
       try {
-        await this.mesh?.register(certificate);
+        await this.mesh?.register(certificate, e2ee);
         if (this.state.host && this.invite) {
           const admission = await verifyAdmission(
             certificate,
@@ -1050,6 +1157,9 @@ export class Conference {
     this.roomState = roomState(state);
     this.state.locked = state.locked;
     this.syncSettings();
+    // A signed switch of the media mode replaces the transport during the call.
+    if (this.mesh && this.mesh.kind !== mediaMode(this.roomState) && this.ensureTransport())
+      void this.reportReady().then(() => this.addPendingPeers());
     this.mesh?.applyRevocations(state.revoked);
     if (state.revoked.length) this.board.removeAuthors(state.revoked);
     if (this.state.host && this.invite)
@@ -1071,7 +1181,7 @@ export class Conference {
   private queueAdmin(
     action: AdminCommand['action'],
     target?: string,
-    settings: Pick<RoomState, 'waitingRoom' | 'chat' | 'whiteboard'> = {},
+    settings: Pick<RoomState, 'waitingRoom' | 'chat' | 'whiteboard' | 'media'> = {},
   ): Promise<void> {
     const task = this.outgoingAdminQueue.then(() => this.sendAdmin(action, target, settings));
     this.outgoingAdminQueue = task.catch(() =>
@@ -1090,6 +1200,22 @@ export class Conference {
     if (this.state.host && mode !== chatMode(this.roomState))
       await this.queueAdmin('chat', undefined, { chat: mode });
   }
+  // Moves the running conference between P2P and the server mode (signed like the other
+  // settings). Every device follows the signed state and replaces its transport.
+  async setMediaMode(mode: MediaMode) {
+    if (!this.state.host || this.stopped || mode === mediaMode(this.roomState)) return;
+    if (mode === 'sfu' && (!this.transportConfig?.sfu || !encodedTransformSupport())) {
+      this.notify(
+        this.transportConfig?.sfu ? SFU_UNSUPPORTED : 'Dieser Server bietet keinen Servermodus an.',
+      );
+      return;
+    }
+    await this.queueAdmin('media', undefined, { media: mode });
+  }
+  // Whether the server offers the server mode (from `hello`).
+  get sfuOffered(): boolean {
+    return !!this.transportConfig?.sfu;
+  }
   async setWhiteboardMode(mode: WhiteboardMode) {
     if (this.state.host && mode !== whiteboardMode(this.roomState))
       await this.queueAdmin('whiteboard', undefined, { whiteboard: mode });
@@ -1097,7 +1223,7 @@ export class Conference {
   private async sendAdmin(
     action: AdminCommand['action'],
     target?: string,
-    settings: Pick<RoomState, 'waitingRoom' | 'chat' | 'whiteboard'> = {},
+    settings: Pick<RoomState, 'waitingRoom' | 'chat' | 'whiteboard' | 'media'> = {},
   ) {
     if (!this.invite || !this.state.host || this.stopped) return;
     const command: AdminCommand = {
@@ -2070,6 +2196,9 @@ export class Conference {
     this.stopBoardSync();
     this.certificate = undefined;
     this.pendingPeers.clear();
+    this.knownPeers.clear();
+    this.transportConfig = undefined;
+    this.state.sfu = undefined;
     this.waitingRequests.clear();
     this.state.waiting = [];
     this.state.inWaitingRoom = false;

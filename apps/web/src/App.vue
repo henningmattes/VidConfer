@@ -3,6 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Conference } from './conference.ts';
 import Icon from './components/Icon.vue';
 import VideoTile from './components/VideoTile.vue';
+import MediaModeChoice from './components/MediaModeChoice.vue';
+import ServerModeStatus from './components/ServerModeStatus.vue';
 import AudioSink from './components/AudioSink.vue';
 import Dialog from './components/Dialog.vue';
 import Whiteboard from './components/Whiteboard.vue';
@@ -244,11 +246,13 @@ const PEER_STATUS: Record<string, string> = {
 const peerRoute = (p: (typeof state.peers)[number]) =>
   p.status !== 'connected'
     ? PEER_STATUS[p.status] || p.status
-    : p.route === 'relay'
-      ? 'Über Relay (verschlüsselt)'
-      : p.route === 'direct'
-        ? 'Direkt'
-        : 'Verbunden';
+    : p.route === 'sfu'
+      ? 'Über Server (Ende-zu-Ende-verschlüsselt)'
+      : p.route === 'relay'
+        ? 'Über Relay (verschlüsselt)'
+        : p.route === 'direct'
+          ? 'Direkt'
+          : 'Verbunden';
 const resolutionHint = computed(() => {
   const { choice, width, height, frameRate } = state.resolution;
   const now = `${width} × ${height}, höchstens ${frameRate} Bilder/s`;
@@ -755,7 +759,11 @@ onBeforeUnmount(() => {
         </div>
         <button class="security-badge" @click="modal = 'network'">
           <Icon name="shield" :size="17" /><span>{{
-            state.authenticated ? 'Direkt & verschlüsselt' : 'Zugang wird geprüft'
+            !state.authenticated
+              ? 'Zugang wird geprüft'
+              : state.mediaMode === 'sfu'
+                ? 'Über Server & Ende-zu-Ende'
+                : 'Direkt & verschlüsselt'
           }}</span>
         </button>
       </header>
@@ -1336,6 +1344,7 @@ onBeforeUnmount(() => {
             >Warteraum: Gäste erst nach meiner Zulassung hereinlassen</span
           ></label
         >
+        <MediaModeChoice v-model="state.createMediaMode" />
         <p v-if="state.error" class="alert alert-error" role="alert">{{ state.error }}</p>
         <button
           class="button button-primary button-full button-large"
@@ -1559,14 +1568,19 @@ onBeforeUnmount(() => {
       </div></Dialog
     >
     <Dialog v-if="modal === 'network'" title="Deine Verbindung" @close="modal = ''"
-      ><div class="connection-summary">
+      ><ServerModeStatus :conference="conference" />
+      <div class="connection-summary">
         <Icon name="shield" :size="25" />
         <div>
           <strong>{{ connected }} von {{ state.peers.length }} Gegenstellen verbunden</strong
           ><span v-if="relayed"
             >{{ relayed }} davon über das TURN-Relay des Servers; es leitet nur verschlüsselte
             Pakete weiter.</span
-          ><span v-else>Medien werden direkt zwischen Geräten übertragen.</span>
+          ><span v-else>{{
+            state.mediaMode === 'sfu'
+              ? 'Medien laufen Ende-zu-Ende-verschlüsselt über den Server.'
+              : 'Medien werden direkt zwischen Geräten übertragen.'
+          }}</span>
         </div>
       </div>
       <dl v-if="state.peers.length" class="network-list" data-testid="peer-routes">

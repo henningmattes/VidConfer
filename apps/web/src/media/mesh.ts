@@ -8,6 +8,7 @@ import {
 } from '../../../../packages/protocol/index.ts';
 import type { LocalMedia } from './local.ts';
 import { isProtectedCameraTrack } from './camera.ts';
+import type { Transport } from './transport.ts';
 
 export interface PeerView {
   id: string;
@@ -19,7 +20,7 @@ export interface PeerView {
   cameraOn: boolean;
   // How the media path runs once connected: directly between devices or through the
   // operator's TURN relay (which only forwards DTLS-SRTP packets it cannot decrypt).
-  route?: 'direct' | 'relay';
+  route?: 'direct' | 'relay' | 'sfu';
 }
 // Only STUN, or TURN with the time-limited credentials the signaling server issues to
 // authenticated members. Anything else (other schemes, credentials on STUN) is refused.
@@ -99,7 +100,8 @@ interface Peer {
   route?: PeerView['route'];
   connectionTimer?: ReturnType<typeof setTimeout>;
 }
-export class Mesh {
+export class Mesh implements Transport {
+  readonly kind = 'p2p' as const;
   private peers = new Map<string, Peer>();
   private departed = new Set<string>();
   private statsTimer: ReturnType<typeof setInterval>;
