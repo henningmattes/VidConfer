@@ -3,6 +3,7 @@
 // reverse proxy to decide who may create rooms, exactly as before.
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { addressKey } from './address.ts';
 import { UUID } from '../../packages/protocol/index.ts';
 import {
   AccountStore,
@@ -225,20 +226,20 @@ export function registerOrganizerAuth(
       body.password.length > PASSWORD_MAX
     )
       return reply.code(400).send({ error: TEXT.invalid });
-    const wait = throttle.wait(request.ip, body.name);
+    const wait = throttle.wait(addressKey(request.ip), body.name);
     if (wait > 0)
       return reply
         .code(429)
         .header('Retry-After', String(Math.ceil(wait / 1000)))
         .send({ error: TEXT.locked });
-    throttle.attempt(request.ip, body.name);
+    throttle.attempt(addressKey(request.ip), body.name);
     const found = isAccountName(body.name) ? store.byName(body.name) : undefined;
     const valid = await verifyAccountPassword(body.password, found?.passwordHash);
     // The account may have changed during the check; only its current state counts.
     const account = found && store.byId(found.id);
     if (!valid || !account || account.passwordHash !== found?.passwordHash)
       return reply.code(401).send({ error: TEXT.login });
-    throttle.succeeded(request.ip, body.name);
+    throttle.succeeded(addressKey(request.ip), body.name);
     if (account.disabled) return reply.code(403).send({ error: TEXT.disabled });
     return signIn(request, reply, account);
   });

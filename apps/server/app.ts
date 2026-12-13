@@ -6,6 +6,7 @@ import type WebSocket from 'ws';
 import { resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import { createHmac, randomUUID } from 'node:crypto';
+import { addressKey } from './address.ts';
 import {
   MAX_CATCH_UP,
   MAX_PARTICIPANTS,
@@ -446,6 +447,7 @@ export async function buildServer(options: ServerOptions = {}) {
     global: false,
     max: 100,
     timeWindow: '1 minute',
+    keyGenerator: (request) => addressKey(request.ip),
     errorResponseBuilder: () => ({ statusCode: 429, error: tooMany }),
   });
   await app.register(websocket, { options: { maxPayload: 128_000, perMessageDeflate: false } });
@@ -649,12 +651,12 @@ export async function buildServer(options: ServerOptions = {}) {
                 return;
               }
               authenticating = true;
-              const attempt = authAttempts.get(request.ip);
+              const attempt = authAttempts.get(addressKey(request.ip));
               if (attempt && attempt.until > Date.now() && attempt.count >= 100) {
                 fail(socket, 'unavailable', RETRY_LATER);
                 return;
               }
-              authAttempts.set(request.ip, {
+              authAttempts.set(addressKey(request.ip), {
                 count: (attempt && attempt.until > Date.now() ? attempt.count : 0) + 1,
                 until: Date.now() + 60_000,
               });
