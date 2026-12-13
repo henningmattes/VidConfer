@@ -182,6 +182,36 @@ fn the_device_dialog_offers_the_sending_resolution() {
 }
 
 #[test]
+fn a_new_version_is_offered_quietly_and_never_during_a_call() {
+    use vidconfer_app::update::{UpdateState, Updater};
+    let engine = engine();
+    let updater = Updater::with_state(UpdateState::Available { version: "0.2.0".into() });
+    let (for_app, app_engine) = (updater.clone(), engine.clone());
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 860.0)).build_eframe(move |_cc| {
+        let mut app = VidConferApp::with_render_state(app_engine.clone(), None, None);
+        app.updater = Some(for_app.clone());
+        app
+    });
+    h.run();
+    h.get_by_role_and_label(Role::Status, "Eine neue Version ist verfügbar (0.2.0).");
+    h.get_by_label("Herunterladen und neu starten");
+    // In a call the notice is gone.
+    engine.shared().update(|v| {
+        v.stage = Stage::Call;
+        v.name = "Alex".into();
+    });
+    h.run();
+    assert_eq!(h.query_all_by_label("Herunterladen und neu starten").count(), 0);
+    // "Später" hides it for this start.
+    engine.shared().update(|v| v.stage = Stage::Start);
+    h.run();
+    h.get_by_label("Später").click();
+    h.run();
+    assert!(updater.dismissed());
+    assert_eq!(h.query_all_by_label("Herunterladen und neu starten").count(), 0);
+}
+
+#[test]
 fn screen_shares_are_picked_shown_large_and_stopped() {
     let engine = engine();
     let remote = vidconfer_core::VideoSlot::new();

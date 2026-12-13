@@ -7,6 +7,7 @@ pub mod icons;
 mod png;
 pub mod settings;
 pub mod theme;
+pub mod update;
 
 pub use app::VidConferApp;
 

@@ -25,6 +25,7 @@ use crate::theme::{self, *};
 mod background;
 mod quality;
 mod share;
+mod update;
 mod whiteboard;
 
 const NOTE_PRIVACY: &str = "Kein Konto. Keine Telemetrie. Direkte Verbindungen.";
@@ -79,6 +80,11 @@ pub struct VidConferApp {
     share_ui: share::ShareUi,
     whiteboard_ui: whiteboard::WhiteboardUi,
     background_ui: background::BackgroundUi,
+    /// The update check of this start (main.rs); `None` in tests.
+    pub updater: Option<Arc<crate::update::Updater>>,
+    /// Diagnostics: download a found update and restart at once (outside a call).
+    pub auto_update: bool,
+    update_ui: update::UpdateUi,
 }
 
 impl VidConferApp {
@@ -135,6 +141,9 @@ impl VidConferApp {
             share_ui: Default::default(),
             whiteboard_ui: Default::default(),
             background_ui: Default::default(),
+            updater: None,
+            auto_update: false,
+            update_ui: Default::default(),
         };
         app.apply_stored_resolution();
         if let Some(link) = link.filter(|l| !l.trim().is_empty()) {
@@ -1244,6 +1253,7 @@ impl eframe::App for VidConferApp {
         }
         self.dialogs(&ctx);
         self.toasts(&ctx);
+        self.update_notice(&ctx, stage);
         self.end_video();
         self.diagnostics(&ctx, stage);
     }

@@ -23,6 +23,10 @@ pub struct Settings {
     /// Sending resolution: "auto", "360p", "540p" or "720p" (the web app's
     /// `vidconfer-resolution`); missing or unknown means "auto".
     pub resolution: Option<String>,
+    /// Where updates come from instead of the built-in source (update.rs): an `https://`
+    /// address of a Velopack release folder or a GitHub repository, or "off".
+    /// `VIDCONFER_UPDATE_URL` overrides it.
+    pub update_url: Option<String>,
 }
 
 impl Settings {
