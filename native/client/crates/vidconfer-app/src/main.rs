@@ -34,7 +34,8 @@ fn main() -> eframe::Result {
     // (or VIDCONFER_PANEL=share: open the screen share picker), VIDCONFER_SHARE=monitor:N|window:TITLE|synthetic
     // (once admitted, share this monitor, 0 = primary; the window titled TITLE, else the first whose title contains it;
     // or a moving test screen), VIDCONFER_PANEL=whiteboard (open the whiteboard),
-    // VIDCONFER_PANEL=devices|leave (open the device or the leave dialog) and
+    // VIDCONFER_PANEL=devices|leave|host (open the device, the leave or the host dialog),
+    // VIDCONFER_PANEL=create (open "Deine Konferenz starten" on the start page) and
     // VIDCONFER_DRAW=X1;Y1;X2;Y2[;COLOR;WIDTH]|… (draw these whiteboard strokes in board units
     // 0..10000 once a participant is connected).
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());

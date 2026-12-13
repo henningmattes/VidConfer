@@ -27,6 +27,10 @@ pub struct Settings {
     /// address of a Velopack release folder or a GitHub repository, or "off".
     /// `VIDCONFER_UPDATE_URL` overrides it.
     pub update_url: Option<String>,
+    /// The server a host last created a room on (address only), and the login name for it.
+    /// The login password is never stored.
+    pub server: Option<String>,
+    pub server_user: Option<String>,
 }
 
 impl Settings {

@@ -372,3 +372,70 @@ fn waiting_room_and_mute_notice_are_status_regions() {
     h.get_by_label("Hinweis zur Stummschaltung schließen");
     h.get_by_label("Zugang wird geprüft – Verbindungsdetails");
 }
+
+#[test]
+fn host_sees_the_waiting_room_and_its_controls() {
+    use vidconfer_core::view::WaitingGuest;
+    let engine = engine();
+    engine.shared().update(|v| {
+        v.stage = Stage::Call;
+        v.authenticated = true;
+        v.signal_online = true;
+        v.name = "Alex".into();
+        v.host = true;
+        v.waiting_room = true;
+        v.waiting = vec![WaitingGuest { id: "w1".into(), name: "Browser-Gast".into(), since: 1_700_000_000_000 }];
+        v.peers = vec![peer("a", "Anna", PeerRole::Guest, PeerStatus::Connected, Some(Route::Direct), true)];
+        v.chat = vec![message("m1", "Anna", false, "Hallo", false)];
+        v.chat_incoming = 1;
+    });
+    let mut h = harness(engine.clone());
+    h.run();
+    h.get_by_label("Gastgeber-Einstellungen, 1 im Warteraum").click();
+    h.run();
+    h.get_by_role_and_label(Role::RadioGroup, "Warteraum");
+    h.get_by_role_and_label(Role::RadioGroup, "Chat");
+    h.get_by_role_and_label(Role::RadioGroup, "Wer darf zeichnen?");
+    h.get_by_label("Raum sperren");
+    h.get_by_label("Alle Teilnehmer stummschalten");
+    h.get_by_label("Einladungslink erneuern");
+    h.get_by_label("Für alle beenden").click();
+    h.run();
+    h.get_by_label_contains("Alle Verbindungen werden getrennt");
+    h.get_by_label("Abbrechen").click();
+    h.run();
+
+    h.get_by_label("Teilnehmerliste öffnen").click();
+    h.run();
+    h.get_by_role_and_label(Role::Group, "Warteraum");
+    h.get_by_label("Browser-Gast zulassen");
+    h.get_by_label("Browser-Gast ablehnen");
+    h.get_by_label("Browser-Gast ablehnen und Einladungslink erneuern");
+    h.get_by_label("Anna stummschalten");
+    h.get_by_label("Anna entfernen").click();
+    h.run();
+    h.get_by_label_contains("Anna verlässt die Konferenz sofort");
+    h.get_by_label("Abbrechen").click();
+    h.run();
+
+    // The host may delete other participants' chat messages.
+    h.get_all_by_label("Teilnehmerliste schließen").next().unwrap().click();
+    h.run();
+    h.get_by_label("Chat, 1 ungelesene Nachricht").click();
+    h.run();
+    h.get_by_label("Nachricht von Anna löschen");
+}
+
+#[test]
+fn start_page_offers_to_create_a_room() {
+    let mut h = harness(engine());
+    h.run();
+    h.get_by_label("Konferenz starten").click();
+    h.run();
+    for label in ["VidConfer-Server", "Benutzername", "Passwort der Anmeldung", "Name der Konferenz", "Passwort (optional)"] {
+        h.get_by_label(label);
+    }
+    assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Einladung gültig für").accesskit_node().role(), Role::ComboBox);
+    h.get_by_label_contains("Warteraum: Gäste erst nach meiner Zulassung");
+    assert!(h.get_by_label("Raum erstellen").accesskit_node().is_disabled());
+}

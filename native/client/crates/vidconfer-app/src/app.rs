@@ -23,6 +23,7 @@ use crate::settings::Settings;
 use crate::theme::{self, *};
 
 mod background;
+mod host;
 mod quality;
 mod share;
 mod update;
@@ -36,6 +37,14 @@ enum Dialog {
     Leave,
     Share,
     ClearBoard,
+    /// Host: settings of the running conference.
+    Host,
+    /// Host: remove the participant in `host_ui.remove`.
+    RemovePeer,
+    /// Host: end the conference for everybody.
+    EndForAll,
+    /// Start page: create a room as its host.
+    CreateRoom,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,6 +94,7 @@ pub struct VidConferApp {
     /// Diagnostics: download a found update and restart at once (outside a call).
     pub auto_update: bool,
     update_ui: update::UpdateUi,
+    host_ui: host::HostUi,
 }
 
 impl VidConferApp {
@@ -111,6 +121,7 @@ impl VidConferApp {
             media.set_microphone(false, Some(settings.microphone.clone()));
         }
         media.set_speaker(settings.speaker.clone());
+        let host_ui = host::HostUi::new(&settings);
         let mut app = VidConferApp {
             name_input: settings.name.clone(),
             settings,
@@ -144,6 +155,7 @@ impl VidConferApp {
             updater: None,
             auto_update: false,
             update_ui: Default::default(),
+            host_ui,
         };
         app.apply_stored_resolution();
         if let Some(link) = link.filter(|l| !l.trim().is_empty()) {
@@ -279,6 +291,7 @@ impl VidConferApp {
                     ui.add(egui::Spinner::new().color(ACCENT));
                 }
             });
+            self.create_room_entry(ui, checking);
             ui.add_space(26.0);
             privacy_note(ui, NOTE_PRIVACY);
             ui.add_space(6.0);
@@ -381,7 +394,8 @@ impl VidConferApp {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(17.0, 17.0), Sense::hover());
                 icons::paint(ui.painter(), r, Icon::Link, BADGE_TEXT);
-                ui.label(RichText::new("Du bist eingeladen").size(12.0).color(BADGE_TEXT));
+                let host = self.engine.host_link().is_some();
+                ui.label(RichText::new(if host { "Deine Konferenz" } else { "Du bist eingeladen" }).size(12.0).color(BADGE_TEXT));
             });
             ui.add_space(4.0);
             ui.label(RichText::new("Wie dürfen wir dich nennen?").size(20.0).color(TEXT));
@@ -400,7 +414,9 @@ impl VidConferApp {
                 self.focus_input = false;
             }
             let mut submitted = name.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if room.password_required {
+            // The host link authenticates without the conference password.
+            let is_host = self.engine.host_link().is_some();
+            if room.password_required && !is_host {
                 ui.add_space(8.0);
                 let label = ui.label(RichText::new("Konferenzpasswort").size(12.0).color(TEXT));
                 let pw = ui.add(
@@ -419,7 +435,7 @@ impl VidConferApp {
                 alert(ui, &error);
                 ui.add_space(8.0);
             }
-            let ready = !self.name_input.trim().is_empty() && (!room.password_required || !self.password_input.is_empty());
+            let ready = !self.name_input.trim().is_empty() && (!room.password_required || is_host || !self.password_input.is_empty());
             let slot = ui.painter().add(egui::Shape::Noop);
             let join = ui.add_enabled(
                 ready,
@@ -439,6 +455,9 @@ impl VidConferApp {
             ui.add_space(6.0);
             if room.expires_at > 0 {
                 note(ui, Icon::Clock, &format!("Einladung gültig bis {}", clock(room.expires_at)));
+            }
+            if is_host {
+                self.preview_host_links(ui);
             }
             ui.add_space(10.0);
             if quiet_button(ui, "Anderen Einladungslink verwenden").clicked() {
@@ -537,7 +556,9 @@ impl VidConferApp {
         theme::surface(ui.painter(), dock, RADIUS_XL, theme::Surface::Panel);
         let gap = 12.0;
         let left = Rect::from_min_size(rect.min, vec2(260.0, rect.height()));
-        let center = Rect::from_center_size(rect.center(), vec2(5.0 * 65.0 + 4.0 * gap + 20.0, rect.height()));
+        let (host, waiting) = { let v = self.engine.view(); (v.host, v.waiting.len()) };
+        let buttons = if host { 6.0 } else { 5.0 };
+        let center = Rect::from_center_size(rect.center(), vec2(buttons * 65.0 + (buttons - 1.0) * gap + 20.0, rect.height()));
         let right = Rect::from_min_max(pos2(rect.right() - 160.0, rect.top()), rect.max);
         let group = |label: &str, r: Rect, align: Layout| {
             UiBuilder::new()
@@ -612,6 +633,9 @@ impl VidConferApp {
             }
             if toolbar_button(ui, "tool-devices", Icon::Settings, "Geräte", "Geräte auswählen", ToolState::Normal, None, true).clicked() {
                 self.open_dialog(Dialog::Devices);
+            }
+            if host {
+                self.host_button(ui, waiting);
             }
         });
         ui.scope_builder(group("Konferenz verlassen", right, Layout::right_to_left(Align::Center)), |ui| {
@@ -806,9 +830,16 @@ impl VidConferApp {
         });
         ui.add_space(8.0);
         let mic_on = self.engine.media().state().microphone_on;
+        let (host, waiting, waiting_room, locked) = {
+            let v = self.engine.view();
+            (v.host, v.waiting.clone(), v.waiting_room, v.locked)
+        };
+        if host {
+            self.waiting_section(ui, &waiting, waiting_room, locked);
+        }
         egui::ScrollArea::vertical().id_salt("participants-scroll").auto_shrink([false, false]).max_height((ui.available_height() - 60.0).max(80.0)).show(ui, |ui| {
             ui.scope_builder(UiBuilder::new().accessibility_role(Role::List).accessibility_label("Teilnehmerliste"), |ui| {
-                participant_row(ui, "row-self", &format!("{self_name} (Du)"), "Teilnehmer", mic_on, None);
+                participant_row(ui, "row-self", &format!("{self_name} (Du)"), if host { "Gastgeber" } else { "Teilnehmer" }, mic_on, None);
                 for peer in peers {
                     let status = peer_status_text(peer);
                     let sub = if peer.status == PeerStatus::Connected && peer.role == PeerRole::Host { format!("Gastgeber · {status}") } else { status.to_owned() };
@@ -816,6 +847,9 @@ impl VidConferApp {
                     let clicked = participant_row(ui, &format!("row-{}", peer.id), &peer.name, &sub, peer.microphone_on, Some((action, peer.locally_muted)));
                     if clicked {
                         self.engine.command(Command::LocalMute(peer.id.clone()));
+                    }
+                    if host {
+                        self.host_peer_actions(ui, peer);
                     }
                 }
             });
@@ -868,8 +902,11 @@ impl VidConferApp {
                     if chat.is_empty() {
                         ui.label(RichText::new("Noch keine Nachrichten.").size(11.0).color(ROW_SUB));
                     }
+                    let host = self.engine.view().host;
                     for entry in chat {
-                        chat_message(ui, entry);
+                        if chat_message(ui, entry, host && !entry.own && !entry.deleted) {
+                            self.engine.host(vidconfer_core::HostCommand::DeleteChat(entry.key.clone()));
+                        }
                     }
                 });
             });
@@ -926,6 +963,10 @@ impl VidConferApp {
             Dialog::Leave => "Konferenz verlassen?",
             Dialog::Share => "Bildschirm freigeben",
             Dialog::ClearBoard => "Whiteboard für alle löschen?",
+            Dialog::Host => "Gastgeber",
+            Dialog::RemovePeer => "Teilnehmer entfernen?",
+            Dialog::EndForAll => "Konferenz für alle beenden?",
+            Dialog::CreateRoom => "Deine Konferenz starten",
         };
         let id = Id::unique("dialog");
         let frame = theme::dialog_frame().inner_margin(Margin::same(28));
@@ -937,7 +978,11 @@ impl VidConferApp {
             .backdrop_color(backdrop())
             .frame(frame)
             .show(ctx, |ui| {
-                ui.set_width(if dialog == Dialog::Share { 560.0 } else { 440.0 });
+                ui.set_width(match dialog {
+                    Dialog::Share => 560.0,
+                    Dialog::Host | Dialog::CreateRoom => 500.0,
+                    _ => 440.0,
+                });
                 ui.visuals_mut().override_text_color = Some(DIALOG_TITLE);
                 let mut close = false;
                 ui.horizontal(|ui| {
@@ -994,6 +1039,9 @@ impl VidConferApp {
                                 self.engine.leave();
                                 close = true;
                             }
+                            if self.engine.view().host && dialog_button(ui, "Für alle beenden", true).clicked() {
+                                self.open_dialog(Dialog::EndForAll);
+                            }
                             let cancel = dialog_button(ui, "Abbrechen", false);
                             if just_opened {
                                 cancel.request_focus();
@@ -1005,10 +1053,14 @@ impl VidConferApp {
                     }
                     Dialog::Share => close |= self.share_dialog(ui, just_opened),
                     Dialog::ClearBoard => close |= self.clear_board_dialog(ui, just_opened),
+                    Dialog::Host => close |= self.host_dialog(ui, just_opened),
+                    Dialog::RemovePeer => close |= self.remove_dialog(ui, just_opened),
+                    Dialog::EndForAll => close |= self.end_dialog(ui, just_opened),
+                    Dialog::CreateRoom => close |= self.create_room_dialog(ui, just_opened),
                 }
                 close
             });
-        if response.inner || response.should_close() {
+        if (response.inner || response.should_close()) && self.dialog == Some(dialog) {
             self.dialog = None;
         }
     }
@@ -1079,8 +1131,13 @@ impl VidConferApp {
                 self.join(ctx);
             }
         }
+        if stage == Stage::Start && self.open_panel.as_deref() == Some("create") {
+            self.open_panel = None;
+            self.open_dialog(Dialog::CreateRoom);
+        }
         if stage == Stage::Call {
             match self.open_panel.take().as_deref() {
+                Some("host") => self.open_dialog(Dialog::Host),
                 Some("chat") => self.chat_open = true,
                 Some("participants") => self.participants_open = true,
                 Some("share") => self.open_share_picker(),
@@ -1176,7 +1233,10 @@ impl eframe::App for VidConferApp {
                     self.engine.set_camera(true);
                 }
             }
-            if stage == Stage::Left || stage == Stage::Start {
+            if stage == Stage::Preview && self.last_stage == Stage::Creating {
+                self.room_created();
+            }
+            if stage == Stage::Left || (stage == Stage::Start && self.last_stage != Stage::Creating) {
                 self.chat_open = false;
                 self.participants_open = false;
                 self.dialog = None;
@@ -1203,9 +1263,11 @@ impl eframe::App for VidConferApp {
         theme::paint_background(ui.painter(), ui.max_rect());
 
         match stage {
-            Stage::Start | Stage::Checking => {
+            Stage::Start | Stage::Checking | Stage::Creating => {
                 egui::CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
-                    self.start_page(ui, stage == Stage::Checking, &error);
+                    // Errors of a room creation are shown in its dialog.
+                    let error = if self.dialog == Some(Dialog::CreateRoom) { String::new() } else { error.clone() };
+                    self.start_page(ui, stage != Stage::Start, &error);
                 });
             }
             Stage::Preview => {
@@ -1457,7 +1519,9 @@ fn participant_row(ui: &mut Ui, id: &str, name: &str, sub: &str, mic_on: bool, a
     clicked
 }
 
-fn chat_message(ui: &mut Ui, entry: &ChatEntry) {
+/// One chat message; with `can_delete` (host) a delete button. Returns true when clicked.
+fn chat_message(ui: &mut Ui, entry: &ChatEntry, can_delete: bool) -> bool {
+    let mut delete = false;
     let who = if entry.own { format!("{} (Du)", entry.name) } else { entry.name.clone() };
     let text = if entry.deleted { "Vom Gastgeber für alle gelöscht.".to_owned() } else { entry.text.clone() };
     let label = format!("{}{who}, {}: {text}", if entry.host { "Gastgeber " } else { "" }, clock(entry.at));
@@ -1484,6 +1548,15 @@ fn chat_message(ui: &mut Ui, entry: &ChatEntry) {
                         ui.painter().set(slot, egui::epaint::RectShape::filled(pill, pill.height() / 2.0, WARNING));
                     }
                     ui.label(RichText::new(clock(entry.at)).size(10.0).color(ROW_SUB));
+                    if can_delete {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                            let label = format!("Nachricht von {} löschen", entry.name);
+                            if icon_button(ui, r, resp, Icon::Trash, &label, DANGER_TEXT).clicked() {
+                                delete = true;
+                            }
+                        });
+                    }
                 });
                 let body = RichText::new(&text).size(12.0);
                 let body = if entry.deleted { body.italics().color(ROW_SUB) } else { body.color(TEXT) };
@@ -1497,6 +1570,7 @@ fn chat_message(ui: &mut Ui, entry: &ChatEntry) {
         }
         ui.add_space(4.0);
     });
+    delete
 }
 
 fn combo(ui: &mut Ui, id: &str, label: &str, value: &mut Option<String>, options: Vec<(String, String)>) -> Response {
