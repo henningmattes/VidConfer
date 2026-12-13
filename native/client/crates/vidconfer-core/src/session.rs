@@ -37,6 +37,7 @@ use crate::media::LocalMedia;
 use crate::quality::{AUDIO_BITRATE, Room};
 use crate::video::{VideoSlot, YuvFrame};
 use crate::view::{AudioLevel, ChatEntry, PeerStatus, PeerView, Route, ScreenView};
+use crate::whiteboard::{self, Whiteboard};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const CONTROL_LABEL: &str = "vidconfer-control";
@@ -63,6 +64,21 @@ pub enum Command {
     RetryConnections,
     DismissMuteNotice,
     Leave,
+    /// Whiteboard: starts a stroke at board coordinates (0 to 10 000 on both axes) with
+    /// indices into the fixed colour and width lists.
+    WhiteboardBegin { color: u8, width: u8, x: f64, y: f64 },
+    /// Continues the stroke in progress through these board coordinates.
+    WhiteboardExtend(Vec<(f64, f64)>),
+    WhiteboardEnd,
+    /// Removes this device's newest own stroke ("Rückgängig").
+    WhiteboardUndo,
+    /// Removes this device's own stroke at this board point (eraser).
+    WhiteboardErase { x: f64, y: f64 },
+    /// "Alles löschen" (host only).
+    WhiteboardClear,
+    /// Diagnostics for interop checks only: sends a whiteboard message as is, bypassing the
+    /// local rules, to show that receivers enforce them.
+    WhiteboardSendUnchecked(Value),
 }
 
 /// How the call ended.
@@ -216,6 +232,7 @@ pub struct Session {
     mute_toggle: bool,
     joined_at: i64,
     local_muted: HashSet<String>,
+    whiteboard: Whiteboard,
 }
 
 /// Connects to every resolved address at once and keeps the first that answers. "localhost"
@@ -315,6 +332,7 @@ impl Session {
         let (tx, rx) = mpsc::unbounded_channel();
         let media_changes = media.subscribe();
         let expires_at = cfg.expires_at;
+        let whiteboard = Whiteboard::new(&cfg.identity.id, &cfg.link.invite.room_id, cfg.link.invite.host_public.clone());
         Session {
             cfg,
             factory,
@@ -354,6 +372,7 @@ impl Session {
             mute_toggle: false,
             joined_at: proto::now_ms(),
             local_muted: HashSet::new(),
+            whiteboard,
         }
     }
 
@@ -543,6 +562,13 @@ impl Session {
                     None => std::future::pending().await,
                 }
             };
+            let whiteboard_at = self.whiteboard.next_deadline();
+            let whiteboard_due = async move {
+                match whiteboard_at {
+                    Some(at) => tokio::time::sleep(Duration::from_millis((at - proto::now_ms()).max(0) as u64)).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 message = next_message => match message {
                     Some(Ok(Message::Text(text))) => {
@@ -590,6 +616,7 @@ impl Session {
                     }
                 }
                 _ = expiry => self.leave_with("Die Konferenz ist abgelaufen."),
+                _ = whiteboard_due => self.with_whiteboard(|wb, ctx, mesh| wb.tick(ctx, mesh)),
             }
         }
         let outcome = self.stop.clone().unwrap_or(Outcome { reason: LEFT_TEXT.into(), rejected: None });
@@ -808,6 +835,9 @@ impl Session {
         self.authenticated = true;
         self.in_waiting_room = false;
         if !self.joined {
+            // Whoever is first in the room has the board. Everybody else asks for it once the
+            // first data channels are open.
+            self.whiteboard.begin_sync(!self.pending_peers.is_empty(), proto::now_ms());
             self.joined = true;
             self.joined_at = proto::now_ms();
         }
@@ -824,6 +854,8 @@ impl Session {
             }
         });
         self.publish_flags();
+        let ctx = self.wb_ctx();
+        self.publish_whiteboard(&ctx);
         // A connection still waiting for its `hello` reports `ready` after its proof.
         if self.proven {
             self.send(json!({ "type": "ready", "certificate": certificate })).await;
@@ -877,6 +909,10 @@ impl Session {
         if removed {
             self.publish();
         }
+        // Strokes of removed participants disappear; the mode may have changed.
+        let revoked = self.revoked.clone();
+        self.whiteboard.remove_authors(&revoked);
+        self.with_whiteboard(|wb, ctx, mesh| wb.set_mode(ctx, mesh));
         self.publish_flags();
         if state.ended {
             self.leave_with("Der Gastgeber hat die Konferenz beendet.");
@@ -1442,6 +1478,8 @@ impl Session {
                 self.send_control(&last.token, last.secret.as_deref(), Some(id), None);
             }
         }
+        // The participant gets this device's own strokes, and a newcomer asks for the board.
+        self.with_whiteboard(|wb, ctx, mesh| wb.control_ready(ctx, mesh, id));
     }
 
     async fn negotiate(&mut self, id: &str) -> Result<(), String> {
@@ -1557,7 +1595,11 @@ impl Session {
                 self.remove_peer(id);
                 self.publish();
             }
-            // Whiteboard messages (`wb-*`) are not supported by this client and ignored.
+            // Whiteboard messages; the author is the channel's admitted peer, never a field.
+            Some(kind) if kind.starts_with("wb-") && !revoked => {
+                let Some(role) = self.peers.get(id).map(|p| p.admission.role) else { return };
+                self.with_whiteboard(|wb, ctx, mesh| wb.receive(ctx, mesh, id, role, &m));
+            }
             _ => {}
         }
     }
@@ -1914,10 +1956,35 @@ impl Session {
             Command::RetryConnections => self.retry().await,
             Command::DismissMuteNotice => self.shared.update(|v| v.mute_notice.clear()),
             Command::Leave => self.leave_with(LEFT_TEXT),
+            Command::WhiteboardBegin { color, width, x, y } => {
+                self.with_whiteboard(|wb, ctx, mesh| wb.begin_stroke(ctx, mesh, color, width, x, y));
+            }
+            Command::WhiteboardExtend(points) => self.with_whiteboard(|wb, ctx, mesh| {
+                for (x, y) in points {
+                    wb.extend_stroke(ctx, mesh, x, y);
+                }
+            }),
+            Command::WhiteboardEnd => self.with_whiteboard(|wb, ctx, mesh| wb.end_stroke(ctx, mesh)),
+            Command::WhiteboardUndo => {
+                self.with_whiteboard(|wb, ctx, mesh| wb.undo(ctx, mesh));
+            }
+            Command::WhiteboardErase { x, y } => {
+                self.with_whiteboard(|wb, ctx, mesh| wb.erase_at(ctx, mesh, x, y));
+            }
+            Command::WhiteboardClear => {
+                let invite = self.cfg.link.invite.clone();
+                if let Err(error) = self.with_whiteboard(|wb, ctx, mesh| wb.clear_all(ctx, mesh, &invite)) {
+                    self.notify(error);
+                }
+            }
+            Command::WhiteboardSendUnchecked(message) => {
+                self.with_whiteboard(|wb, _, mesh| wb.send_unchecked(mesh, &message));
+            }
         }
     }
 
     async fn leave(&mut self) {
+        self.whiteboard.stop();
         // conference.ts announces the departure on every open control channel.
         let announced = self.broadcast(&json!({ "type": "leave" }), None) > 0;
         if announced {
@@ -1937,6 +2004,96 @@ impl Session {
             v.authenticated = false;
             v.in_waiting_room = false;
         });
+    }
+}
+
+// -------------------------------------------------------------------- whiteboard
+
+impl Session {
+    /// What the whiteboard needs to know about the call right now.
+    fn wb_ctx(&self) -> whiteboard::Ctx {
+        whiteboard::Ctx {
+            now: proto::now_ms(),
+            mode: self.room_state.as_ref().map(|s| s.whiteboard_mode()).unwrap_or_default(),
+            // This client is admitted as a guest only (install_certificate). A host session
+            // passes its own role here; the whiteboard then clears and answers like a host.
+            role: Role::Guest,
+            admitted: self.authenticated,
+            stopped: self.stop.is_some(),
+            joined: self.joined,
+        }
+    }
+
+    /// Runs `f` on the whiteboard with the current call and publishes what changed.
+    fn with_whiteboard<R>(
+        &mut self,
+        f: impl FnOnce(&mut Whiteboard, &whiteboard::Ctx, &mut dyn whiteboard::Mesh) -> R,
+    ) -> R {
+        let ctx = self.wb_ctx();
+        let mut mesh = WhiteboardMesh { peers: &self.peers, revoked: &self.revoked };
+        let result = f(&mut self.whiteboard, &ctx, &mut mesh);
+        self.publish_whiteboard(&ctx);
+        result
+    }
+
+    fn publish_whiteboard(&mut self, ctx: &whiteboard::Ctx) {
+        let notices = self.whiteboard.take_notices();
+        let view = self.whiteboard.take_view(ctx);
+        if notices.is_empty() && view.is_none() {
+            return;
+        }
+        self.shared.update(|v| {
+            for notice in notices {
+                v.notify(notice);
+            }
+            if let Some(view) = view {
+                v.whiteboard = view;
+            }
+        });
+    }
+}
+
+/// The session's direct connections as the whiteboard sees them (mesh.ts `openPeers`,
+/// `sendTo`, `broadcast`).
+struct WhiteboardMesh<'a> {
+    peers: &'a HashMap<String, Peer>,
+    revoked: &'a HashSet<String>,
+}
+
+impl WhiteboardMesh<'_> {
+    fn channel(&self, id: &str) -> Option<&DataChannel> {
+        if self.revoked.contains(id) {
+            return None;
+        }
+        self.peers.get(id)?.channel.as_ref().filter(|c| c.state() == DataChannelState::Open)
+    }
+}
+
+impl whiteboard::Mesh for WhiteboardMesh<'_> {
+    fn open_peers(&self) -> Vec<(String, Role)> {
+        self.peers
+            .iter()
+            .filter(|(id, _)| self.channel(id).is_some())
+            .map(|(id, p)| (id.clone(), p.admission.role))
+            .collect()
+    }
+    fn is_known(&self, peer: &str) -> bool {
+        self.peers.contains_key(peer)
+    }
+    fn is_revoked(&self, peer: &str) -> bool {
+        self.revoked.contains(peer)
+    }
+    fn send_to(&mut self, peer: &str, message: &Value) -> bool {
+        self.channel(peer).is_some_and(|c| c.send(message.to_string().as_bytes(), false).is_ok())
+    }
+    fn broadcast(&mut self, message: &Value, except: Option<&str>) -> usize {
+        let data = message.to_string();
+        self.peers
+            .keys()
+            .filter(|id| except != Some(id.as_str()))
+            .filter_map(|id| self.channel(id))
+            .filter(|c| c.send(data.as_bytes(), false).is_ok())
+            .count()
     }
 }
 

@@ -11,6 +11,7 @@ use vidconfer_protocol::{ChatMode, Role};
 
 use crate::media::Devices;
 use crate::video::VideoSlot;
+use crate::whiteboard::WhiteboardView;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -148,6 +149,8 @@ pub struct View {
     pub relay_connections: u32,
     /// Host commands that renewed the invitation (removal or `rotate`) in this call.
     pub invite_renewals: u32,
+    /// The shared whiteboard (strokes, mode, hints).
+    pub whiteboard: WhiteboardView,
 }
 
 impl Default for View {
@@ -179,6 +182,7 @@ impl Default for View {
             certificates: 0,
             relay_connections: 0,
             invite_renewals: 0,
+            whiteboard: WhiteboardView::default(),
         }
     }
 }
@@ -212,5 +216,6 @@ impl View {
         self.certificates = 0;
         self.relay_connections = 0;
         self.invite_renewals = 0;
+        self.whiteboard = WhiteboardView::default();
     }
 }

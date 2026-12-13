@@ -23,6 +23,7 @@ pub mod session;
 pub mod synthetic;
 pub mod video;
 pub mod view;
+pub mod whiteboard;
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
