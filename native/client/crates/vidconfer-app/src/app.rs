@@ -23,6 +23,7 @@ use crate::settings::Settings;
 use crate::theme::{self, *};
 
 mod background;
+mod quality;
 mod share;
 mod whiteboard;
 
@@ -135,6 +136,7 @@ impl VidConferApp {
             whiteboard_ui: Default::default(),
             background_ui: Default::default(),
         };
+        app.apply_stored_resolution();
         if let Some(link) = link.filter(|l| !l.trim().is_empty()) {
             app.link_input = link.trim().to_owned();
             app.engine.open_link(&app.link_input);
@@ -943,14 +945,8 @@ impl VidConferApp {
                             self.settings.speaker = speaker;
                             self.settings.save();
                         }
+                        self.resolution_section(ui);
                         self.background_section(ui);
-                        ui.add_space(8.0);
-                        let p = self.engine.media().profile();
-                        ui.label(
-                            RichText::new(format!("Gesendet wird höchstens {} × {}, {} Bilder/s.", p.width, p.height, p.frame_rate))
-                                .size(11.0)
-                                .color(DIALOG_TEXT),
-                        );
                         ui.add_space(16.0);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if dialog_button(ui, "Fertig", false).clicked() {

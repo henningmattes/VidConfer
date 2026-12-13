@@ -64,6 +64,19 @@ pub struct EngineOptions {
     pub background: Option<Arc<background::Background>>,
 }
 
+/// The background replacement's average time per composed frame since the last call, like the
+/// browser's `workerMs` (only while a replacement is chosen and frames are composed).
+fn background_load_probe(background: Arc<background::Background>) -> media::LoadProbe {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut last = (0u64, 0u64);
+    Box::new(move || {
+        let now = (background.stats.compose_us.load(Relaxed), background.stats.composed_frames.load(Relaxed));
+        let (micros, frames) = (now.0.saturating_sub(last.0), now.1.saturating_sub(last.1));
+        last = now;
+        (background.choice().replaces() && frames > 0).then(|| micros as f64 / frames as f64 / 1000.0)
+    })
+}
+
 impl Default for EngineOptions {
     fn default() -> Self {
         EngineOptions { media: MediaOptions::default(), processor: Arc::new(|| Box::new(media::PassThrough)), background: None }
@@ -103,6 +116,9 @@ impl Engine {
             None => options.processor,
         };
         let media = LocalMedia::new(factory.clone(), options.media, runtime.handle().clone(), repaint.clone(), processor);
+        if let Some(background) = &options.background {
+            media.set_load_probe(background_load_probe(background.clone()));
+        }
         let shared = Arc::new(Shared { view: Mutex::new(View::default()), repaint });
         let engine = Arc::new(Engine {
             runtime,

@@ -34,7 +34,7 @@ use vidconfer_protocol::{
 use crate::Shared;
 use crate::link::Link;
 use crate::media::LocalMedia;
-use crate::quality::{AUDIO_BITRATE, Room};
+use crate::quality::{self, AUDIO_BITRATE, Room};
 use crate::video::{VideoSlot, YuvFrame};
 use crate::view::{AudioLevel, ChatEntry, PeerStatus, PeerView, Route, ScreenView};
 use crate::whiteboard::{self, Whiteboard};
@@ -1706,18 +1706,30 @@ impl Session {
         self.publish();
     }
 
+    /// mesh.ts `collectStats()`: connection routes, and the network statistics that the
+    /// "auto" sending resolution reacts to (a change goes to every sender).
     async fn collect_routes(&mut self) {
         let mut changed = false;
         let pcs: Vec<(String, PeerConnection)> =
             self.peers.iter().filter_map(|(id, p)| p.pc.clone().map(|pc| (id.clone(), pc))).collect();
+        let camera = self.media.camera_track_id();
+        let mut sample = quality::NetworkSample::default();
         for (id, pc) in pcs {
             let Ok(stats) = pc.get_stats().await else { continue };
+            sample.merge(&quality::network_sample(&stats, &camera));
             let route = route_of(&stats);
             if let Some(peer) = self.peers.get_mut(&id) {
                 if peer.route != route {
                     peer.route = route;
                     changed = true;
                 }
+            }
+        }
+        sample.peers = self.peers.values().filter(|p| p.status == PeerStatus::Connected).count();
+        if self.media.observe(sample) {
+            let ids: Vec<String> = self.peers.keys().cloned().collect();
+            for id in ids {
+                self.apply_quality(&id);
             }
         }
         if changed {

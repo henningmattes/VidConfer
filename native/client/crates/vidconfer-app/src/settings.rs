@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use vidconfer_core::background::BackgroundChoice;
+use vidconfer_core::quality::ResolutionChoice;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
@@ -19,6 +20,15 @@ pub struct Settings {
     pub background: Option<String>,
     /// Path of the own background picture (a local file; the picture itself is not copied).
     pub background_image: Option<String>,
+    /// Sending resolution: "auto", "360p", "540p" or "720p" (the web app's
+    /// `vidconfer-resolution`); missing or unknown means "auto".
+    pub resolution: Option<String>,
+}
+
+impl Settings {
+    pub fn resolution_choice(&self) -> ResolutionChoice {
+        self.resolution.as_deref().and_then(ResolutionChoice::parse).unwrap_or_default()
+    }
 }
 
 impl Settings {
@@ -91,5 +101,18 @@ mod tests {
         // Hand-edited nonsense falls back to the default.
         settings.background = Some("none".into());
         assert_eq!(settings.background_choice(), BackgroundChoice::default());
+    }
+
+    #[test]
+    fn the_resolution_is_stored_with_the_web_values() {
+        let mut settings: Settings = serde_json::from_str(r#"{"name":"Alex"}"#).unwrap();
+        assert_eq!(settings.resolution_choice(), ResolutionChoice::Auto);
+        settings.resolution = Some(ResolutionChoice::P720.as_str().into());
+        let text = serde_json::to_string(&settings).unwrap();
+        assert!(text.contains(r#""resolution":"720p""#), "{text}");
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.resolution_choice(), ResolutionChoice::P720);
+        settings.resolution = Some("1080p".into());
+        assert_eq!(settings.resolution_choice(), ResolutionChoice::Auto);
     }
 }

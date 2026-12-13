@@ -163,6 +163,25 @@ fn call_shows_participants_routes_and_chat_rules() {
 }
 
 #[test]
+fn the_device_dialog_offers_the_sending_resolution() {
+    let engine = engine();
+    engine.shared().update(|v| {
+        v.stage = Stage::Call;
+        v.authenticated = true;
+        v.signal_online = true;
+        v.name = "Alex".into();
+    });
+    let mut h = harness(engine.clone());
+    h.run();
+    h.get_by_label("Geräte auswählen").click();
+    h.run();
+    h.get_by_role_and_label(Role::ComboBox, "Kameraauflösung");
+    // The hint names the current sending profile (the stored choice of this computer).
+    let p = engine.media().profile();
+    h.get_by_label_contains(&format!("{} × {}, höchstens {} Bilder/s", p.width, p.height, p.frame_rate));
+}
+
+#[test]
 fn screen_shares_are_picked_shown_large_and_stopped() {
     let engine = engine();
     let remote = vidconfer_core::VideoSlot::new();

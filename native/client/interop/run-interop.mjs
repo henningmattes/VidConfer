@@ -3,7 +3,7 @@
 // VidConfer room on the repository's own Node server.
 //
 //   node native/client/interop/run-interop.mjs [--rounds main,waiting] [--port 4861]
-//        [--headless-bin PATH] [--repo PATH] [--headed]
+//        [--headless-bin PATH] [--repo PATH] [--headed] [--resolution-stages 360p,720p,auto]
 //
 // Round "main" (native client makes the first offer, stays ~100 s so that its admission is
 // renewed): video and audio in both directions, chat in both directions, a host deletion of
@@ -11,6 +11,7 @@
 // carried out by the native client, departure.
 // Round "waiting" (browser makes the first offer): waiting room on, the host admits the native
 // client, media and chat flow.
+// Round "resolution" (not in the default set): the sending resolution 360p, 720p and auto.
 //
 // Starts the server of `--repo` (default: this repository; build it first or let the script
 // run `npm ci --ignore-scripts && npm run build`) on an unused port in 4861-4899 with its own
@@ -258,10 +259,19 @@ async function checkBrowserMedia(page, round, native) {
       for (let i = 0; i < data.length; i += 97) hash = (hash * 31 + data[i]) | 0;
       return { width: v.videoWidth, height: v.videoHeight, currentTime: v.currentTime, frames: v.getVideoPlaybackQuality().totalVideoFrames, hash };
     });
-  const first = await sample();
+  // The encoder may start smaller while its bandwidth estimate ramps up (the "auto" profile
+  // for a 640x360 pattern allows 300 kbit/s); wait up to 30 s for the full size.
+  const sizes = [];
+  let first = await sample();
+  for (const until = Date.now() + 30_000; !(first.width === 640 && first.height === 360) && Date.now() < until; ) {
+    if (sizes.at(-1) !== `${first.width}x${first.height}`) sizes.push(`${first.width}x${first.height}`);
+    await sleep(500);
+    first = await sample();
+  }
+  sizes.push(`${first.width}x${first.height}`);
   await sleep(3000);
   const second = await sample();
-  check(`${round}: browser renders the native test pattern at 640x360`, first.width === 640 && first.height === 360, `${first.width}x${first.height}`);
+  check(`${round}: browser renders the native test pattern at 640x360`, first.width === 640 && first.height === 360, sizes.join(' -> '));
   check(
     `${round}: native video is progressing in the browser`,
     second.currentTime > first.currentTime + 2 && second.frames > first.frames + 10 && second.hash !== first.hash,
@@ -464,6 +474,84 @@ async function roundRenew(browser) {
   }
 }
 
+// The sending resolution chosen like in the web app (`--resolution`): a 1280x720 test pattern
+// is sent with 360p (the browser must receive 640x360), with 720p (1280x720 arrives unscaled)
+// and with auto (two participants: starts at 540p, may step up to 720p with headroom).
+async function roundResolution(browser) {
+  const round = 'resolution';
+  log(`=== round ${round}: 360p, 720p and auto from a 1280x720 test pattern`);
+  const context = await browser.newContext({ permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 860 } });
+  await context.addInitScript(instrument, { image: personImage });
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on('pageerror', (e) => pageErrors.push(e.message));
+  const reports = {};
+  let native;
+  try {
+    const invite = await createRoom(page, false);
+    const only = option('resolution-stages', '360p,720p,auto').split(',');
+    const stages = [
+      { choice: '360p', size: [640, 360], duration: 20 },
+      { choice: '720p', size: [1280, 720], duration: 80 },
+      { choice: 'auto', size: [960, 540], duration: 45 },
+    ].filter((s) => only.includes(s.choice));
+    for (const { choice, size, duration } of stages) {
+      native = startNative(`${round}-${choice}`, [
+        '--role', 'offerer', '--duration', String(duration), '--timeout', '90', '--microphone', 'off',
+        '--size', '1280x720', '--fps', '20', '--resolution', choice,
+      ], invite);
+      const tile = page.locator(tileSelector).first();
+      await page.locator(`${tileSelector}[data-status="connected"]`).first().waitFor({ timeout: 60_000 });
+      // The encoder may start smaller while the bandwidth estimate ramps up; wait for the size.
+      const [w, h] = size;
+      const seen = [];
+      const deadline = Date.now() + 75_000;
+      let current = { width: 0, height: 0 };
+      while (Date.now() < deadline) {
+        current = await tile.locator('video').evaluate((v) => ({ width: v.videoWidth, height: v.videoHeight })).catch(() => current);
+        const key = `${current.width}x${current.height}`;
+        if (seen.at(-1) !== key) seen.push(key);
+        if (current.width === w && current.height === h) break;
+        await sleep(500);
+      }
+      check(`${round}: ${choice}: browser receives ${w}x${h}`, current.width === w && current.height === h, `sizes seen: ${seen.join(' -> ')}`);
+      const stats = await inboundStats(page);
+      const video = stats.find((s) => s.kind === 'video' && s.framesDecoded > 0 && s.frameWidth);
+      check(
+        `${round}: ${choice}: inbound-rtp decodes ${w}x${h}`,
+        video?.frameWidth === w && video?.frameHeight === h,
+        video ? `${video.frameWidth}x${video.frameHeight} at ${video.framesPerSecond} fps, ${video.framesDecoded} frames` : 'none',
+      );
+      const { code, report } = await native.finish(150_000);
+      reports[choice] = report.quality;
+      check(`${round}: ${choice}: native client exited successfully`, code === 0, `exit code ${code}`);
+      const q = report.quality || {};
+      const changes = (q.changes || []).map((c) => `${c.width}x${c.height}@${c.frameRate} ${c.level}${c.reason ? ` (${c.reason})` : ''}`);
+      if (choice === 'auto') {
+        const levels = (q.changes || []).filter((c) => c.choice === 'auto').map((c) => c.level);
+        check(
+          `${round}: auto: starts at 540p for two participants, only 540p/720p afterwards`,
+          levels[0] === '540p' && levels.every((l) => l === '540p' || l === '720p'),
+          `${changes.join(' -> ')}; last sample ${JSON.stringify(q.lastSample)}`,
+        );
+      } else {
+        check(
+          `${round}: ${choice}: native report keeps the fixed level`,
+          q.choice === choice && q.profile?.width === w && q.profile?.height === h,
+          `${changes.join(' -> ')}; last sample ${JSON.stringify(q.lastSample)}`,
+        );
+      }
+      check(`${round}: ${choice}: no protocol errors in the native client`, (report.errors || []).length === 0, (report.errors || []).join(' | '));
+      await soft(`${round}: ${choice}: browser removed the native participant`, page.locator(tileSelector).waitFor({ state: 'detached', timeout: 15_000 }));
+    }
+    check(`${round}: no page errors`, pageErrors.length === 0, pageErrors.join(' | '));
+    return reports;
+  } finally {
+    if (native?.child.exitCode === null) native.child.kill();
+    await context.close();
+  }
+}
+
 await rm(artifacts, { recursive: true, force: true });
 await mkdir(artifacts, { recursive: true });
 const personImage = `data:image/png;base64,${(await readFile(resolve(repo, 'tests/fixtures/astronaut.png'))).toString('base64')}`;
@@ -480,6 +568,7 @@ try {
     if (round === 'main') reports.main = await roundMain(browser);
     else if (round === 'waiting') reports.waiting = await roundWaiting(browser);
     else if (round === 'renew') reports.renew = await roundRenew(browser);
+    else if (round === 'resolution') reports.resolution = await roundResolution(browser);
     else throw new Error(`unknown round ${round}`);
   }
 } catch (error) {
