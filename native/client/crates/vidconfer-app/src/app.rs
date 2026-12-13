@@ -24,6 +24,7 @@ use crate::theme::{self, *};
 
 mod background;
 mod share;
+mod whiteboard;
 
 const NOTE_PRIVACY: &str = "Kein Konto. Keine Telemetrie. Direkte Verbindungen.";
 
@@ -32,6 +33,7 @@ enum Dialog {
     Devices,
     Leave,
     Share,
+    ClearBoard,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,7 +73,10 @@ pub struct VidConferApp {
     screenshot_state: Arc<std::sync::atomic::AtomicU8>,
     /// Diagnostics: share this source once admitted (`monitor:N`, `window:TITLE`, `synthetic`).
     pub auto_share: Option<String>,
+    /// Diagnostics: draw these whiteboard strokes once connected (see whiteboard.rs).
+    pub auto_draw: Option<String>,
     share_ui: share::ShareUi,
+    whiteboard_ui: whiteboard::WhiteboardUi,
     background_ui: background::BackgroundUi,
 }
 
@@ -125,7 +130,9 @@ impl VidConferApp {
             screenshot: None,
             screenshot_state: Default::default(),
             auto_share: None,
+            auto_draw: None,
             share_ui: Default::default(),
+            whiteboard_ui: Default::default(),
             background_ui: Default::default(),
         };
         if let Some(link) = link.filter(|l| !l.trim().is_empty()) {
@@ -503,7 +510,7 @@ impl VidConferApp {
         ui.painter().hline((rect.left() - 27.0)..=(rect.right() + 27.0), rect.top() - 13.0, egui::Stroke::new(1.0, toolbar_border()));
         let gap = 12.0;
         let left = Rect::from_min_size(rect.min, vec2(260.0, rect.height()));
-        let center = Rect::from_center_size(rect.center(), vec2(4.0 * 65.0 + 3.0 * gap + 20.0, rect.height()));
+        let center = Rect::from_center_size(rect.center(), vec2(5.0 * 65.0 + 4.0 * gap + 20.0, rect.height()));
         let right = Rect::from_min_max(pos2(rect.right() - 160.0, rect.top()), rect.max);
         let group = |label: &str, r: Rect, align: Layout| {
             UiBuilder::new()
@@ -542,6 +549,9 @@ impl VidConferApp {
         });
         ui.scope_builder(group("Konferenz", center, Layout::left_to_right(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = gap;
+            // The whiteboard comes first, as in App.vue.
+            let authenticated = self.engine.view().authenticated;
+            self.whiteboard_button(ui, authenticated);
             let count_text = count.to_string();
             let a11y = if self.participants_open { "Teilnehmerliste schließen" } else { "Teilnehmerliste öffnen" };
             let state = if self.participants_open { ToolState::Active } else { ToolState::Normal };
@@ -674,7 +684,9 @@ impl VidConferApp {
         }
         let focused = self.focus_peer.as_ref().and_then(|f| peers.iter().find(|p| &p.id == f)).cloned();
         let mut gallery = inner;
-        if !screens.is_empty() || focused.is_some() {
+        if self.whiteboard_ui.open {
+            gallery.min.y = self.whiteboard_stage(ui, inner, &screens, focused.as_ref());
+        } else if !screens.is_empty() || focused.is_some() {
             gallery.min.y = self.shared_stage(ui, inner, &screens, focused.as_ref());
         }
         let count = peers.len() + 1;
@@ -875,6 +887,7 @@ impl VidConferApp {
             Dialog::Devices => "Geräte",
             Dialog::Leave => "Konferenz verlassen?",
             Dialog::Share => "Bildschirm freigeben",
+            Dialog::ClearBoard => "Whiteboard für alle löschen?",
         };
         let id = Id::unique("dialog");
         let frame = Frame::new()
@@ -964,6 +977,7 @@ impl VidConferApp {
                         });
                     }
                     Dialog::Share => close |= self.share_dialog(ui, just_opened),
+                    Dialog::ClearBoard => close |= self.clear_board_dialog(ui, just_opened),
                 }
                 close
             });
@@ -1027,6 +1041,8 @@ impl VidConferApp {
                 self.chat_open = false;
             } else if self.participants_open {
                 self.participants_open = false;
+            } else if self.whiteboard_ui.open {
+                self.toggle_whiteboard();
             }
         }
     }
@@ -1044,10 +1060,15 @@ impl VidConferApp {
                 Some("chat") => self.chat_open = true,
                 Some("participants") => self.participants_open = true,
                 Some("share") => self.open_share_picker(),
+                Some("whiteboard") => self.toggle_whiteboard(),
                 _ => {}
             }
-            let authenticated = self.engine.view().authenticated;
+            let (authenticated, connected) = {
+                let v = self.engine.view();
+                (v.authenticated, v.peers.iter().any(|p| p.status == PeerStatus::Connected))
+            };
             self.share_diagnostics(authenticated);
+            self.whiteboard_diagnostics(connected);
         }
         let Some((path, at)) = self.screenshot.clone() else { return };
         ctx.request_repaint_after(Duration::from_millis(200));
@@ -1151,6 +1172,7 @@ impl eframe::App for VidConferApp {
         let unread = incoming.saturating_sub(self.chat_seen);
         self.background_poll();
         self.shortcuts(&ctx, stage == Stage::Call);
+        self.whiteboard_frame(&ctx, stage == Stage::Call);
         self.begin_video();
 
         match stage {

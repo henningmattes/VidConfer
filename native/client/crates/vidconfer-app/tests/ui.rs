@@ -215,6 +215,96 @@ fn screen_shares_are_picked_shown_large_and_stopped() {
     assert_eq!(h.query_all_by_label_contains("Freigabe beenden").count(), 0);
 }
 
+fn board_stroke(author: &str, id: &str, color: u8) -> Arc<vidconfer_core::whiteboard::Stroke> {
+    Arc::new(vidconfer_core::whiteboard::Stroke {
+        key: format!("{author}:{id}"),
+        author: author.into(),
+        id: id.into(),
+        color,
+        width: 1,
+        points: vec![1000, 1000, 9000, 9000],
+        next_part: 1,
+    })
+}
+
+#[test]
+fn the_whiteboard_opens_on_the_stage_with_tools_and_the_hints_of_the_mode() {
+    use vidconfer_core::protocol::WhiteboardMode;
+    let engine = engine();
+    engine.shared().update(|v| {
+        v.stage = Stage::Call;
+        v.authenticated = true;
+        v.signal_online = true;
+        v.name = "Alex".into();
+        v.peers = vec![peer("a", "Anna", PeerRole::Host, PeerStatus::Connected, Some(Route::Direct), true)];
+        v.whiteboard.me = "me".into();
+        v.whiteboard.strokes = Arc::new(vec![board_stroke("a", "1", 1), board_stroke("me", "2", 2)]);
+        v.whiteboard.own = 1;
+        v.whiteboard.may_draw = true;
+        v.whiteboard.activity = 1;
+    });
+    let mut h = harness(engine.clone());
+    h.run();
+    // New drawings of others are announced on the closed board's button.
+    h.get_by_label("Whiteboard, neue Zeichnungen").click();
+    h.run();
+    h.get_by_role_and_label(Role::Image, "Gemeinsames Whiteboard, 2 Striche, davon 1 von dir");
+    // The toolbar toggle and the board's own close button.
+    assert_eq!(h.get_all_by_label("Whiteboard schließen").count(), 2);
+    h.get_by_label("Zeichne mit Maus, Stift oder Finger. Alle Verbundenen sehen es direkt.");
+    for label in ["Stift", "Radierer: entfernt eigene Striche", "Deinen letzten Strich entfernen (Strg+Z)", "Als PNG exportieren"] {
+        let node = h.get_by_label(label);
+        assert_eq!(node.accesskit_node().role(), Role::Button, "{label}");
+        assert!(!node.accesskit_node().is_disabled(), "{label}");
+    }
+    for label in ["Farbe Schwarz", "Farbe Rot", "Farbe Blau", "Farbe Grün", "Farbe Orange", "Strichstärke Dünn", "Strichstärke Dick"] {
+        h.get_by_label(label);
+    }
+    assert_eq!(h.get_by_label("Farbe Schwarz").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    h.get_by_label("Farbe Blau").click();
+    h.run();
+    assert_eq!(h.get_by_label("Farbe Blau").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    assert_eq!(h.get_by_label("Farbe Schwarz").accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    // Guests cannot clear for everybody.
+    assert_eq!(h.query_all_by_label("Whiteboard für alle löschen").count(), 0);
+    h.get_by_label("Radierer: entfernt eigene Striche").click();
+    h.run();
+    h.get_by_label("Radierer: Tippe oder fahre über einen deiner Striche, um ihn zu entfernen.");
+
+    // "Nur Gastgeber": the tools are disabled and the hint says why.
+    engine.shared().update(|v| {
+        v.whiteboard.mode = WhiteboardMode::Host;
+        v.whiteboard.may_draw = false;
+    });
+    h.run();
+    h.get_by_label("Nur der Gastgeber kann gerade zeichnen. Du siehst zu.");
+    assert!(h.get_by_label("Stift").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Als PNG exportieren").accesskit_node().is_disabled());
+
+    // "Aus": the board closes for guests; the button tells why.
+    engine.shared().update(|v| v.whiteboard.mode = WhiteboardMode::Off);
+    h.run();
+    h.run();
+    assert_eq!(h.query_all_by_role_and_label(Role::Image, "Gemeinsames Whiteboard, 2 Striche, davon 1 von dir").count(), 0);
+    h.get_by_label("Whiteboard, vom Gastgeber ausgeschaltet");
+
+    // A host clears for everybody after confirming.
+    engine.shared().update(|v| {
+        v.whiteboard.mode = WhiteboardMode::All;
+        v.whiteboard.host = true;
+        v.whiteboard.may_draw = true;
+    });
+    h.run();
+    h.get_by_label("Whiteboard öffnen").click();
+    h.run();
+    h.get_by_label("Whiteboard für alle löschen").click();
+    h.run();
+    h.get_by_label_contains("Alle Striche verschwinden bei allen verbundenen Teilnehmern.");
+    h.get_by_label("Abbrechen").click();
+    h.run();
+    assert_eq!(h.query_all_by_label("Abbrechen").count(), 0);
+}
+
 #[test]
 fn waiting_room_and_mute_notice_are_status_regions() {
     let engine = engine();

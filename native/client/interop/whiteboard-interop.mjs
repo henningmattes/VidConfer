@@ -291,7 +291,8 @@ async function roundMain(browser, image) {
     const blue = await until(async () => (await strokes(page)) >= 1 && (await ink(page, BLUE, [0.15, 0.25])) > 300, 30_000);
     check(`${round}: the browser shows the native stroke`, blue, `data-strokes ${await strokes(page)}`);
     check(`${round}: the native stroke lies where it was drawn (y = 20 %)`, (await ink(page, BLUE, [0.3, 1])) === 0, `blue below: ${await ink(page, BLUE, [0.3, 1])}`);
-    const thick = await until(async () => (await ink(page, BLUE)) > 2000, 10_000);
+    // About 4 px wide and 400 px long on a board of about 510 px; a thin line has less than half.
+    const thick = await until(async () => (await ink(page, BLUE)) > 900, 10_000);
     check(`${round}: the native stroke is thick and long`, thick, `${await ink(page, BLUE)} blue pixels`);
     await page.locator('.whiteboard').screenshot({ path: resolve(shots, 'whiteboard-browser-sees-native.png') });
     // Browser -> native.

@@ -33,18 +33,22 @@ fn main() -> eframe::Result {
     // VIDCONFER_SCREENSHOT_AFTER=Sekunden (write a screenshot, then close), VIDCONFER_PANEL=chat|participants
     // (or VIDCONFER_PANEL=share: open the screen share picker), VIDCONFER_SHARE=monitor:N|window:TITLE|synthetic
     // (once admitted, share this monitor, 0 = primary; the window titled TITLE, else the first whose title contains it;
-    // or a moving test screen).
+    // or a moving test screen), VIDCONFER_PANEL=whiteboard (open the whiteboard) and
+    // VIDCONFER_DRAW=X1;Y1;X2;Y2[;COLOR;WIDTH]|… (draw these whiteboard strokes in board units
+    // 0..10000 once a participant is connected).
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let synthetic = env("VIDCONFER_SYNTHETIC").is_some();
     let join_as = env("VIDCONFER_JOIN_AS");
     let open_panel = env("VIDCONFER_PANEL");
     let auto_share = env("VIDCONFER_SHARE");
+    let auto_draw = env("VIDCONFER_DRAW");
     let screenshot = env("VIDCONFER_SCREENSHOT").map(|path| {
         let after = env("VIDCONFER_SCREENSHOT_AFTER").and_then(|s| s.parse().ok()).unwrap_or(5.0);
         (std::path::PathBuf::from(path), std::time::Instant::now() + std::time::Duration::from_secs_f64(after))
     });
     let run = |backend: &str, link: Option<String>| {
-        let (join_as, screenshot, open_panel, auto_share) = (join_as.clone(), screenshot.clone(), open_panel.clone(), auto_share.clone());
+        let (join_as, screenshot, open_panel, auto_share, auto_draw) =
+            (join_as.clone(), screenshot.clone(), open_panel.clone(), auto_share.clone(), auto_draw.clone());
         eframe::run_native(
             "VidConfer",
             native_options(backend),
@@ -65,6 +69,7 @@ fn main() -> eframe::Result {
                 app.open_panel = open_panel;
                 app.screenshot = screenshot;
                 app.auto_share = auto_share;
+                app.auto_draw = auto_draw;
                 Ok(Box::new(app))
             }),
         )

@@ -27,6 +27,11 @@ pub enum Icon {
     Clock,
     SpeakerOff,
     Speaker,
+    Whiteboard,
+    Pen,
+    Eraser,
+    Undo,
+    Download,
 }
 
 /// Paints `icon` into `rect` (the 24x24 design grid is scaled to the rect).
@@ -169,6 +174,33 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             path(vec![p(3.0, 9.0), p(7.0, 9.0), p(12.0, 5.0), p(12.0, 19.0), p(7.0, 15.0), p(3.0, 15.0)], true);
             line(p(16.0, 9.0), p(22.0, 15.0));
             line(p(22.0, 9.0), p(16.0, 15.0));
+        }
+        // The whiteboard icons follow Icon.vue's paths.
+        Icon::Whiteboard => {
+            rrect(3.0, 4.0, 21.0, 16.0, 0.5);
+            line(p(12.0, 16.0), p(12.0, 19.0));
+            path(vec![p(8.0, 21.0), p(12.0, 19.0), p(16.0, 21.0)], false);
+            path(vec![p(7.0, 12.0), p(10.0, 9.0), p(12.0, 11.0), p(16.0, 7.0)], false);
+        }
+        Icon::Pen => {
+            path(vec![p(4.0, 20.0), p(5.0, 16.0), p(16.0, 5.0), p(19.0, 8.0), p(8.0, 19.0)], true);
+            line(p(14.0, 7.0), p(17.0, 10.0));
+        }
+        Icon::Eraser => {
+            line(p(8.0, 20.0), p(20.0, 20.0));
+            path(vec![p(4.0, 15.0), p(13.0, 5.0), p(20.0, 12.0), p(12.0, 20.0), p(8.0, 20.0)], true);
+            line(p(9.0, 9.0), p(16.0, 16.0));
+        }
+        Icon::Undo => {
+            path(vec![p(9.0, 14.0), p(4.0, 9.0), p(9.0, 4.0)], false);
+            line(p(4.0, 9.0), p(14.0, 9.0));
+            path(arc(14.0, 15.0, 6.0, -PI * 0.5, PI * 0.5), false);
+            line(p(14.0, 21.0), p(11.0, 21.0));
+        }
+        Icon::Download => {
+            line(p(12.0, 3.0), p(12.0, 15.0));
+            path(vec![p(7.0, 10.0), p(12.0, 15.0), p(17.0, 10.0)], false);
+            path(vec![p(3.0, 15.0), p(3.0, 21.0), p(21.0, 21.0), p(21.0, 15.0)], false);
         }
     }
 }

@@ -261,7 +261,7 @@ impl VidConferApp {
         top.max.y + 12.0
     }
 
-    fn share_tile(&mut self, ui: &mut Ui, rect: Rect, share: &StageShare) {
+    pub(super) fn share_tile(&mut self, ui: &mut Ui, rect: Rect, share: &StageShare) {
         let resp = ui.interact(rect, Id::unique(("screen", share.key)), Sense::hover());
         resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, format!("Bildschirmfreigabe: {}", share.label)));
         let p = ui.painter_at(rect);
