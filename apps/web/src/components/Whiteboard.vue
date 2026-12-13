@@ -58,7 +58,9 @@ const description = computed(() => {
 // Painting. The board is a white 16:9 surface; coordinates scale with the canvas.
 function paint(ctx: CanvasRenderingContext2D, stroke: Stroke, w: number, h: number, from = 0) {
   const p = stroke.points;
-  const line = Math.max(1, (WHITEBOARD_WIDTHS[stroke.width].value / WHITEBOARD_SCALE) * w);
+  // At least two device pixels: a thinner line is spread over two pixel rows by
+  // antialiasing and shows only as a pale tint of its colour.
+  const line = Math.max(2, (WHITEBOARD_WIDTHS[stroke.width].value / WHITEBOARD_SCALE) * w);
   const x = (i: number) => (p[i] / WHITEBOARD_SCALE) * w;
   const y = (i: number) => (p[i + 1] / WHITEBOARD_SCALE) * h;
   ctx.strokeStyle = ctx.fillStyle = WHITEBOARD_COLORS[stroke.color].value;
