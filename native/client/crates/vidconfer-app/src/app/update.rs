@@ -53,44 +53,33 @@ impl VidConferApp {
             _ => return,
         };
         let mut later = false;
-        egui::Area::new(Id::new("update-notice"))
+        egui::Area::new(Id::unique("update-notice"))
             .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -20.0))
             .order(egui::Order::Foreground)
             .role(Role::Status)
             .accessible_name(text.clone())
             .show(ctx, |ui| {
-                Frame::new()
-                    .fill(TOAST_BG)
-                    .stroke(egui::Stroke::new(1.0, TOAST_BORDER))
-                    .corner_radius(12.0)
-                    .inner_margin(Margin::symmetric(14, 8))
-                    .show(ui, |ui| {
-                        ui.set_max_width(420.0);
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                            icons::paint(ui.painter(), r, Icon::Info, TOAST_TEXT);
-                            ui.label(RichText::new(&text).size(12.0).color(TOAST_TEXT));
-                        });
-                        ui.horizontal(|ui| {
-                            let small = |label: &str| {
-                                egui::Button::new(RichText::new(label).size(12.0).color(TOAST_TEXT))
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(egui::Stroke::new(1.0, TOAST_BORDER))
-                                    .corner_radius(9.0)
-                                    .min_size(vec2(0.0, 30.0))
-                            };
-                            if let Some(action) = action {
-                                if button(ui, small(action), 9.0).clicked() {
-                                    self.update_ui.restart = true;
-                                    self.update_ui.error = None;
-                                    updater.download();
-                                }
-                            }
-                            if button(ui, small("Später"), 9.0).clicked() {
-                                later = true;
-                            }
-                        });
+                toast_frame().show(ui, |ui| {
+                    ui.set_max_width(440.0);
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                        icons::paint(ui.painter(), r, Icon::Info, TOAST_TEXT);
+                        ui.label(RichText::new(&text).size(12.0).color(TOAST_TEXT));
                     });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if let Some(action) = action {
+                            if primary_button(ui, action, true).clicked() {
+                                self.update_ui.restart = true;
+                                self.update_ui.error = None;
+                                updater.download();
+                            }
+                        }
+                        if quiet_button(ui, "Später").clicked() {
+                            later = true;
+                        }
+                    });
+                });
             });
         if later {
             updater.dismiss();
