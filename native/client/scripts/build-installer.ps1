@@ -1,3 +1,6 @@
+﻿# Saved as UTF-8 with BOM: Windows PowerShell 5.1 reads files without BOM in the ANSI code page
+# and would garble the umlauts it writes into THIRD_PARTY_NOTICES.txt.
+#
 # Builds vidconfer.exe in release mode and packs it with Velopack into a per-user installer:
 # Setup.exe installs to %LOCALAPPDATA%\VidConfer without administrator rights, adds a Start
 # menu entry and an entry under "Apps" in the Windows settings for uninstalling.
