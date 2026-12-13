@@ -918,6 +918,10 @@ impl Session {
             self.leave_with("Der Gastgeber hat die Konferenz beendet.");
         } else if state.revoked.contains(&self.cfg.identity.id) {
             self.leave_with(REMOVED_TEXT);
+        } else if state.media_mode() == proto::MediaMode::Sfu {
+            // The host switched the room to the server mode (or admitted us into one): this
+            // client only speaks P2P, so it leaves with an explanation instead of waiting.
+            self.leave_with(crate::link::SFU_UNSUPPORTED);
         }
         Ok(())
     }

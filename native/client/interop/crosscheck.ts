@@ -417,6 +417,26 @@ const cases = [
     token: await signAdmin(invite, { ...lock, action: 'whiteboard', whiteboard: 'host' }),
     expect: true,
   },
+  // Server mode: states carry `media`, and the `media` command needs a valid mode.
+  {
+    name: 'admin media mode',
+    kind: 'admin',
+    token: await signAdmin(invite, { ...lock, action: 'media', media: 'sfu' }),
+    expect: true,
+  },
+  { name: 'admin media without mode', kind: 'admin', token: await signAdmin(invite, { ...lock, action: 'media' }), expect: false },
+  {
+    name: 'admin lock in a server-mode room',
+    kind: 'admin',
+    token: await signAdmin(invite, { ...lock, media: 'p2p' }),
+    expect: true,
+  },
+  {
+    name: 'admin media with unknown mode',
+    kind: 'admin',
+    token: await signAdmin(invite, { ...lock, action: 'media', media: 'mesh' as never }),
+    expect: false,
+  },
   { name: 'chat deletion ok', kind: 'chatDeletion', token: deletion, expect: true },
   {
     name: 'chat deletion other room',

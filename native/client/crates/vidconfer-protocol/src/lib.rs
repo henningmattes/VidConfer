@@ -584,6 +584,7 @@ pub fn verify_admin_at(
         AdminAction::Whiteboard => {
             p.get("whiteboard").and_then(Value::as_str).and_then(WhiteboardMode::parse).is_some()
         }
+        AdminAction::Media => p.get("media").and_then(Value::as_str).and_then(MediaMode::parse).is_some(),
         _ => true,
     };
     if !str_eq(p.get("room"), room) || !RoomState::is_room_state(&as_value) || !action_ok {

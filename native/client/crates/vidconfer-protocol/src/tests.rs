@@ -275,12 +275,13 @@ fn room_state_settings_round_trip_and_stay_absent() {
     assert_eq!(serde_json::to_value(&state).unwrap(), old);
     let new = serde_json::json!({
         "version": 4, "locked": true, "ended": false, "revoked": [],
-        "waitingRoom": true, "chat": "host", "whiteboard": "off",
+        "waitingRoom": true, "chat": "host", "whiteboard": "off", "media": "sfu",
     });
     let state = RoomState::from_value(&new).unwrap();
     assert!(state.waiting_room_on());
     assert_eq!(state.chat_mode(), ChatMode::Host);
     assert_eq!(state.whiteboard_mode(), WhiteboardMode::Off);
+    assert_eq!(state.media_mode(), MediaMode::Sfu);
     assert_eq!(serde_json::to_value(&state).unwrap(), new);
     for (field, value) in [
         ("waitingRoom", serde_json::Value::Null),
@@ -288,6 +289,8 @@ fn room_state_settings_round_trip_and_stay_absent() {
         ("chat", "everyone".into()),
         ("chat", serde_json::Value::Null),
         ("whiteboard", 1.into()),
+        ("media", "mesh".into()),
+        ("media", serde_json::Value::Null),
     ] {
         let mut bad = new.clone();
         bad[field] = value;
@@ -299,6 +302,11 @@ fn room_state_settings_round_trip_and_stay_absent() {
     b.chat = Some(ChatMode::All);
     b.waiting_room = Some(false);
     assert!(a.same(&b));
+    b.media = Some(MediaMode::P2p);
+    assert!(a.same(&b));
+    b.media = Some(MediaMode::Sfu);
+    assert!(!a.same(&b));
+    b.media = None;
     b.whiteboard = Some(WhiteboardMode::Host);
     assert!(!a.same(&b));
     a.revoked = vec![uuid::Uuid::new_v4().to_string()];
@@ -322,13 +330,14 @@ fn newer_admin_actions_need_their_setting() {
         command(AdminAction::WaitingRoom, RoomState { waiting_room: Some(true), ..base.clone() }),
         command(AdminAction::Chat, RoomState { chat: Some(ChatMode::Off), ..base.clone() }),
         command(AdminAction::Whiteboard, RoomState { whiteboard: Some(WhiteboardMode::Host), ..base.clone() }),
+        command(AdminAction::Media, RoomState { media: Some(MediaMode::Sfu), ..base.clone() }),
     ];
     for c in &ok {
         let token = sign_admin(&f.invite, c).unwrap();
         let verified = verify_admin(&token, &f.invite.host_public, room).unwrap();
         assert_eq!(verified, *c);
     }
-    for action in [AdminAction::WaitingRoom, AdminAction::Chat, AdminAction::Whiteboard] {
+    for action in [AdminAction::WaitingRoom, AdminAction::Chat, AdminAction::Whiteboard, AdminAction::Media] {
         let token = sign_admin(&f.invite, &command(action, base.clone())).unwrap();
         assert!(verify_admin(&token, &f.invite.host_public, room).is_err(), "{action:?}");
     }

@@ -29,6 +29,9 @@ pub const LINK_INVALID: &str = "Bitte einen vollständigen VidConfer-Einladungsl
 pub const HTTPS_REQUIRED: &str = "VidConfer benötigt HTTPS. Für lokale Tests ist localhost geeignet.";
 pub const HOST_LINK: &str = "Das ist ein persönlicher Gastgeberlink. Die Windows-App tritt in diesem Stand als Gast bei; bitte den Teilnehmerlink verwenden und den Gastgeberlink im Browser öffnen.";
 
+/// The room uses the server mode (SFU with SFrame), which this client does not speak yet.
+pub const SFU_UNSUPPORTED: &str = "Diese Konferenz nutzt den Servermodus. VidConfer für Windows unterstützt bisher nur direkte Verbindungen; bitte im Browser teilnehmen.";
+
 fn is_local(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1") || host.ends_with(".localhost")
 }
@@ -97,6 +100,10 @@ pub fn fetch_room(link: &Link) -> Result<RoomInfo, String> {
     let id = body["id"].as_str().unwrap_or_default();
     if id != link.invite.room_id {
         return Err("Die Antwort des Servers passt nicht zu dieser Einladung.".into());
+    }
+    // Only a hint before joining; the host-signed state in the admission decides (session.rs).
+    if body["media"].as_str() == Some("sfu") {
+        return Err(SFU_UNSUPPORTED.into());
     }
     Ok(RoomInfo {
         id: id.to_owned(),

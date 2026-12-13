@@ -185,6 +185,26 @@ impl WhiteboardMode {
     }
 }
 
+/// `MediaMode` from index.ts (added with the server mode): media directly between the devices
+/// (P2P mesh) or through the operator's SFU. Absent means P2P. This client only speaks P2P.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaMode {
+    #[default]
+    P2p,
+    Sfu,
+}
+
+impl MediaMode {
+    pub fn parse(value: &str) -> Option<MediaMode> {
+        match value {
+            "p2p" => Some(MediaMode::P2p),
+            "sfu" => Some(MediaMode::Sfu),
+            _ => None,
+        }
+    }
+}
+
 /// `RoomState` from index.ts. The optional fields were added later: states, certificates
 /// and commands without them stay valid and mean "no waiting room", "everybody may chat"
 /// and "everybody may draw". Absent fields stay absent when serialized.
@@ -201,6 +221,8 @@ pub struct RoomState {
     pub chat: Option<ChatMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whiteboard: Option<WhiteboardMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaMode>,
 }
 
 impl RoomState {
@@ -227,6 +249,11 @@ impl RoomState {
                 Some(Value::String(mode)) => WhiteboardMode::parse(mode).is_some(),
                 Some(_) => false,
             }
+            && match s.get("media") {
+                None => true,
+                Some(Value::String(mode)) => MediaMode::parse(mode).is_some(),
+                Some(_) => false,
+            }
     }
     /// The bare room state of `value` (`roomState(s)`): command fields such as `action` are
     /// dropped, absent optional fields stay absent.
@@ -248,6 +275,7 @@ impl RoomState {
             waiting_room: s.get("waitingRoom").and_then(Value::as_bool),
             chat: s.get("chat").and_then(Value::as_str).and_then(ChatMode::parse),
             whiteboard: s.get("whiteboard").and_then(Value::as_str).and_then(WhiteboardMode::parse),
+            media: s.get("media").and_then(Value::as_str).and_then(MediaMode::parse),
         })
     }
     /// `waitingRoomOn(s)`.
@@ -262,6 +290,10 @@ impl RoomState {
     pub fn whiteboard_mode(&self) -> WhiteboardMode {
         self.whiteboard.unwrap_or_default()
     }
+    /// `mediaMode(s)`.
+    pub fn media_mode(&self) -> MediaMode {
+        self.media.unwrap_or_default()
+    }
     /// `sameState(a, b)`: equal versions, flags, settings and revocation sets.
     pub fn same(&self, other: &RoomState) -> bool {
         self.version == other.version
@@ -270,6 +302,7 @@ impl RoomState {
             && self.waiting_room_on() == other.waiting_room_on()
             && self.chat_mode() == other.chat_mode()
             && self.whiteboard_mode() == other.whiteboard_mode()
+            && self.media_mode() == other.media_mode()
             && self.revoked.len() == other.revoked.len()
             && self.revoked.iter().all(|id| other.revoked.contains(id))
     }
@@ -397,6 +430,8 @@ pub enum AdminAction {
     Whiteboard,
     /// Renews access token and invitation secret like `Remove`, without removing anybody.
     Rotate,
+    /// Switches the room between P2P and the server mode (SFU).
+    Media,
 }
 
 impl AdminAction {
@@ -411,6 +446,7 @@ impl AdminAction {
             "chat" => Some(AdminAction::Chat),
             "whiteboard" => Some(AdminAction::Whiteboard),
             "rotate" => Some(AdminAction::Rotate),
+            "media" => Some(AdminAction::Media),
             _ => None,
         }
     }
