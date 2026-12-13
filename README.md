@@ -1,6 +1,6 @@
 # VidConfer
 
-Selbst hostbare Videokonferenzen mit Vue 3 und WebRTC: ohne Konten, mit Einladungslinks, optionalem Konferenzpasswort, lokaler Personenfreistellung und direkt verschlüsselten Medienverbindungen.
+Selbst hostbare Videokonferenzen mit Vue 3 und WebRTC: ohne Konten, mit Einladungslinks, optionalem Konferenzpasswort, lokaler Personenfreistellung und direkt verschlüsselten Medienverbindungen. Optional bietet der Betreiber einen Servermodus an, in dem die Medien Ende-zu-Ende-verschlüsselt über eine eigene SFU laufen und Teilnehmer die IP-Adressen der anderen nicht sehen.
 
 Teilnehmer öffnen ausschließlich einen Link. Sie installieren weder Node.js noch Modelle oder Entwicklerwerkzeuge. Die Anwendung kann zusätzlich als PWA mit eigenem App-Symbol verwendet werden.
 
@@ -90,6 +90,18 @@ Beim Entfernen wird die Einladung erneuert. **Danach ist nur der aktuelle Gastge
 - PWA-Manifest, Icons, Service Worker und versionierter lokaler Cache; kein automatischer Clientwechsel während einer laufenden Konferenz.
 - SQLite-Raumablage, selbst gehostetes STUN, Docker-Compose-/HTTPS-Konfiguration, Lizenzinventar, automatisierte Prüfungen und Release-Paketierung.
 
+## Servermodus (optional)
+
+Ohne weitere Einstellung verbindet sich jedes Gerät direkt mit allen anderen (P2P). Der Betreiber kann zusätzlich einen Servermodus einschalten (`MEDIA_MODES=p2p,sfu`, nur Servermodus mit `MEDIA_MODES=sfu`; in der nginx-/systemd-Variante `einrichten.sh --sfu` beziehungsweise `--nur-sfu`). Dann leitet eine eigene SFU (`native/sfu`, Rust auf str0m) die Medien weiter, ähnlich wie bei Zoom:
+
+- Jedes Gerät lädt Kamera und Mikrofon nur einmal hoch und verbindet sich nur mit dem Server. Teilnehmer sehen die IP-Adressen der anderen nicht.
+- Die Medien bleiben Ende-zu-Ende-verschlüsselt: Jeder Browser verschlüsselt jedes Bild und jedes Audiopaket mit SFrame (RFC 9605), bevor es den Rechner verlässt. Den Schlüssel erzeugt der Gastgeber und verpackt ihn für jeden Teilnehmer einzeln; die SFU und der Vermittlungsdienst erhalten ihn nie. Chat, Whiteboard und Stummschaltbitten laufen signiert und verschlüsselt über den Vermittlungsdienst, der sie nicht lesen kann.
+- Browser, die Medien nicht selbst verschlüsseln können (ohne Encoded Transform), werden im Servermodus abgewiesen, statt unverschlüsselt zu senden.
+- Bietet der Server beide Modi an, wählt der Gastgeber beim Anlegen „Direkt zwischen den Geräten“ oder „Über den Server“ und kann im Verbindungsdialog umschalten. Der Modus ist Teil des vom Gastgeber signierten Raumzustands.
+- Die Sicherheitsanzeige im Kopf und der Verbindungsdialog zeigen „Über Server“ und den Stand der Schlüssel.
+
+Was die SFU dennoch sieht (Metadaten, Paketgrößen, wer wann spricht) und welche Grenzen gelten, steht in `SECURITY.md`. Betrieb, Ports und Ressourcengrenzen: `deploy/nginx-systemd/README.md`; Aufbau: `docs/ARCHITECTURE.md`.
+
 ## Windows-App (Vorabversion)
 
 Unter `native/client` liegt **VidConfer für Windows**: ein nativer Client in Rust (egui, libwebrtc) mit Installationsprogramm, der Konferenzen über den Teilnehmerlink als Gast beitritt, Kamera und Mikrofon sendet, alle Teilnehmer zeigt und hört und den Chat beherrscht. Warteraum, Zertifikatserneuerung, Wiederverbindung, TURN aus `hello`, Stummschaltbitten und Linkerneuerung folgen dem Browser. **In dieser Version ersetzt die App den Hintergrund noch nicht**; Whiteboard, Bildschirmfreigabe und Gastgeberfunktionen fehlen. Bauen, Installer und Grenzen: [`native/client/README.md`](native/client/README.md).
@@ -150,6 +162,17 @@ Die Browserprüfungen starten den gebauten Dienst auf Port 4310 und für die Ver
 
 Die Browserprüfungen verwenden getrennte Browser-Kontexte, synthetische Kamera-/Fensterquellen und das echte lokale ONNX-Modell. Das NASA-Personenbild unter `tests/fixtures` ist gemeinfrei und dient ausschließlich Tests. Private Kamera-IDs werden im Test mit an WebRTC übergebenen Tracks verglichen, um eine Weitergabe der unbearbeiteten Quelle zu erkennen.
 
+Der Servermodus hat eigene Prüfungen, weil sie die SFU in Rust bauen (im CI ein eigener Job):
+
+```sh
+cargo test --locked --manifest-path native/sfu/Cargo.toml
+cargo build --release --locked --manifest-path native/sfu/Cargo.toml
+node --import tsx --test native/sfu/interop/sframe-interop.test.ts
+npx playwright test -c playwright.sfu.config.ts
+```
+
+Die Browserprüfungen des Servermodus starten die SFU (UDP auf `E2E_PORT`+2, Steuerung auf `E2E_PORT`+3) und einen Dienst mit `MEDIA_MODES=p2p,sfu` auf `E2E_PORT`. Drei Browser sehen und hören einander über die SFU, ein Client mit falschem Schlüssel entschlüsselt nichts, eine Entfernung beendet die SFU-Sitzung sofort, der Chat funktioniert, und kein Client erhält Kandidaten oder Adressen außer denen der SFU. `CARGO_TARGET_DIR` wird beachtet.
+
 Der zusätzliche Belastungstest ist bewusst getrennt:
 
 ```sh
@@ -160,7 +183,7 @@ Standard: 30 Browser-Kontexte, tatsächliche WebRTC-Verbindungen und lokale Frei
 
 ## Grenzen der bisherigen Abnahme
 
-Die Software ist auf ein vollständiges P2P-Netz mit maximal 30 Teilnehmern ausgelegt. Im lokalen Test liefen alle 30 Kameras und zwei Freigaben mit 0 oder 2 offenen Mikrofonen. Bei 6 offenen Mikrofonen stockten einzelne Bilder; bei 30 offenen Mikrofonen blieben Verbindungen unvollständig. Unter hoher Last reduziert die Anwendung die Bildraten bis auf 2 beziehungsweise 3 Bilder/s, ohne Kameras auszublenden oder Mikrofone zu sperren. Die genauen Profile stehen in `docs/ARCHITECTURE.md`.
+Die Software ist auf ein vollständiges P2P-Netz mit maximal 30 Teilnehmern ausgelegt; der optionale Servermodus ist für dieselbe Größe gedacht, aber bisher nur lokal mit drei Browsern und im Prototyp mit bis zu 30 künstlichen Teilnehmern gemessen. Im lokalen Test liefen alle 30 Kameras und zwei Freigaben mit 0 oder 2 offenen Mikrofonen. Bei 6 offenen Mikrofonen stockten einzelne Bilder; bei 30 offenen Mikrofonen blieben Verbindungen unvollständig. Unter hoher Last reduziert die Anwendung die Bildraten bis auf 2 beziehungsweise 3 Bilder/s, ohne Kameras auszublenden oder Mikrofone zu sperren. Die genauen Profile stehen in `docs/ARCHITECTURE.md`.
 
 Eine allgemeine Zusage für 30 laufende Kameras einschließlich lokaler Freistellung auf Android, iPhone, iPad und allen Desktopgeräten ist **noch nicht durch echte Geräte- und WAN-Tests belegt**. Auch reale Auswahl-/Minimierabläufe zweier Fenster sind je Desktopbetriebssystem zu prüfen. Der vollständige nachgewiesene Stand steht in `docs/VERIFICATION.md`.
 

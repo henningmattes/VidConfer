@@ -14,6 +14,12 @@
 | `apps/web/src/media/quality.ts`                | Auflösungsstufen, Raumgrenzen und automatische Auflösungswahl                                                                                       |
 | `apps/web/src/media/local.ts`                  | Mikrofon, geschützte Kamera und bis zu zwei bewusst gewählte Freigaben                                                                              |
 | `apps/web/src/media/mesh.ts`                   | Authentifizierte direkte Peer-Verbindungen, geordnete Signalisierung, Qualitätsbudgets, Chat, Whiteboard und Stummschalten über `vidconfer-control` |
+| `apps/web/src/media/transport.ts`              | Gemeinsame Schnittstelle von P2P-Mesh und Servermodus; der signierte Raumzustand wählt                                                              |
+| `apps/web/src/media/sfu.ts`                    | Servermodus: eine Verbindung zur SFU, Simulcast-Wahl, Epochenschlüssel, verschlüsselte Nachrichten über die Vermittlung                             |
+| `apps/web/src/media/e2ee.worker.ts`            | SFrame-Ver- und Entschlüsselung jedes Bildes im Worker, KID-Prüfung, Schutz vor Wiedereinspielung                                                   |
+| `packages/protocol/e2ee.ts`, `sframe.ts`       | Schlüsselverteilung (ECDH, JWE, signierte Epochen), Nachrichtenverschlüsselung, SFrame (RFC 9605)                                                   |
+| `apps/server/sfu.ts`                           | Steuerverbindung zur SFU (Wiederverbindung, Ereignisse)                                                                                             |
+| `native/sfu`                                   | SFU in Rust (str0m): UDP-Medien, lokale Steuerschnittstelle, Simulcast, Grenzen                                                                     |
 | `packages/protocol`                            | Nachrichtentypen, Raumzustand, Eingabegrenzen, Chat- und Whiteboard-Nachrichtenform und JOSE-Authentifizierung                                      |
 | `apps/server`                                  | HTTP, WebSocket-Vermittlung und SQLite-Raumablage; keine Medienverarbeitung, keine Chat- und keine Whiteboard-Inhalte                               |
 | `apps/server/organizers.ts`, `accounts.ts`     | Nur mit `ORGANIZER_AUTH=app`: Anmeldung, Sitzungen, CSRF, Einrichtungslinks, Admin-API und Kontoablage `accounts.sqlite`                            |
@@ -66,6 +72,30 @@ Gemessen auf dem Entwicklungsrechner (i7-13700KF, Chromium 158, WASM mit einem T
 
 Freigaben erhalten separate Videotracks mit einem Budget bis 1,2 Mbit/s und 10 Bildern/s je Empfänger. Kamera und Freigaben sind getrennte Quellen. Das Beenden einer Freigabe wählt nie automatisch eine andere Quelle aus. Audio bekommt ein kleines getrenntes Budget. Die Mikrofon-Stummschaltung senkt die Kameraqualität nur noch in Räumen mit mehr als acht Teilnehmern.
 
+## Servermodus (SFU)
+
+Optional und nur, wenn der Betreiber `MEDIA_MODES` um `sfu` erweitert. Der Raummodus (`media` im signierten Raumzustand) wählt im Browser die Transportschicht: `Mesh` (oben) oder `SfuTransport`. Beide erfüllen dieselbe Schnittstelle (`transport.ts`); `conference.ts` merkt sich die Zertifikate aller angekündigten Teilnehmer und ersetzt die Transportschicht bei einem signierten Moduswechsel während der Konferenz.
+
+```
+ Browser A                       Node (Vermittlung)                 SFU (Rust, str0m)            Browser B
+ Worker: SFrame-Encrypt ─RTP──────────────────────────────────────► UDP :4421 ──────RTP──────► Worker: SFrame-Decrypt
+ sfu-join/answer/layer ─WSS──►  Zulassung prüfen ─ws://127.0.0.1──► Steuerung :4422
+ relay (JWE+JWS) ───────WSS──►  an zugelassene Teilnehmer ─────────────────────────────WSS──► Nachricht prüfen
+ Gastgeber: e2ee-epoch ─WSS──►  nur an Zugelassene ────────────────────────────────────WSS──► Epoche öffnen
+```
+
+**Verbindung.** Nach `ready` (mit dem signierten ECDH-Schlüssel `e2ee`) öffnet der Browser eine `RTCPeerConnection` mit vier vorab ausgehandelten Sendern: Mikrofon, Kamera mit Simulcast (`l` halbe Auflösung bis 150 kbit/s, `h` volle bis `SFU_MAX_KBPS`) und zwei Freigaben. Quellen wechseln mit `replaceTrack`, ohne neue Aushandlung. Das Angebot geht ohne Kandidaten als `sfu-join` an den Server, der es mit einer zufälligen Sitzungskennung an die SFU weitergibt (`join`). Fremde Spuren fügt die SFU per Neuverhandlung hinzu (`sfu-offer`), und zwar erst beim ersten Bild einer Spur. Stream- und Track-ID sind `<Teilnehmer>.<mid des Senders>`; der Sender meldet seine mids im verschlüsselten Medienstatus, so ordnet der Empfänger Spuren Kamera, Mikrofon und Freigaben zu. Die SFU spricht nur Opus und VP8.
+
+**Simulcast.** Standard ist `l`. Alle 1,5 Sekunden misst der Browser die Breite der Videoelemente je Teilnehmer: ab 480 Gerätepixeln `h`, für den aktiven Sprecher (höchster Audiopegel laut `getStats`) schon ab 280. Die SFU schaltet am nächsten Schlüsselbild der Zielebene um und rechnet die Zeitstempel fortlaufend um. Die Kamera sendet im Servermodus wie für einen einzigen Empfänger; „Auto“ wertet nur die Verbindung zur SFU aus.
+
+**Schlüssel.** Der Gastgeber führt die Mitgliederliste: sich selbst und alle Teilnehmer mit gültigem `e2ee`-Schlüssel, die nicht gesperrt sind. Ändert sie sich oder wird der Link erneuert, erzeugt er nach 250 ms eine neue Epoche (zufällige 32-Bit-Nummer, 256-Bit-Geheimnis) und schickt jedem Mitglied seine versiegelte Kopie (`e2ee-epoch`). Neue Epochen gelten sofort zum Empfang, zum Senden nach einer Sekunde. KID = Epoche · 256 + Position in der Mitgliederliste. Der Worker behält sechs, die Seite vier Epochen. Nach Schlüsselwechseln fordert der Worker für Empfänger, die mangels Schlüssel verwerfen mussten, ein Schlüsselbild an.
+
+**Nachrichten.** `SfuTransport` bietet dieselben Funktionen wie die Datenkanäle (`broadcast`, `sendTo`, `sendControl`, `openPeers`), aber über `relay`: an alle mit dem Nachrichtenschlüssel der Sendeepoche, an einen Teilnehmer mit dessen ECDH-Schlüssel. Erreichbar ist, wer in der Sendeepoche Mitglied ist. Nachrichten für eine noch nicht eingetroffene Epoche warten bis zu vier Sekunden.
+
+**Server.** Der Vermittlungsdienst hält eine Steuerverbindung zur SFU (`apps/server/sfu.ts`, Neuverbindung mit Rückoff bis 5 s) und eine Zuordnung Sitzung → Vermittlungsverbindung. Er schließt die SFU-Sitzung mit der Vermittlungsverbindung, schickt bei Entfernungen `kick`, bei Ende oder Wechsel zu P2P `close-room`, prüft die Teilnehmerzahl (`SFU_ROOM_LIMIT`) und meldet Ergebnisse als `sfu-closed` mit Grund. Fällt die Steuerverbindung aus, sind alle Sitzungen beendet; die Browser treten mit Rückoff neu bei.
+
+**SFU.** `native/sfu/crates/vidconfer-sfu`: ein Medienthread besitzt den UDP-Socket und alle `Rtc`-Instanzen (Frame-Modus, NACK/RTX, TWCC), ein Thread die lokale HTTP-/WebSocket-Steuerung. Grenzen: Sitzungen gesamt, Größe je Raum, höchstens vier Spuren je Teilnehmer, eingehende Rate je Sitzung (darüber verwirft sie Video und schließt nach 10 s). DTLS-Pakete, die vor dem Abschluss der eigenen ICE-Prüfung eintreffen, hält sie bis zu 2 s statt sie zu verwerfen. Messungen und Entwurfsgeschichte: `native/sfu/PROTOTYPE.md`.
+
 ## Whiteboard
 
 Die Zeichenfläche hat ein festes Seitenverhältnis von 16:9 und Koordinaten von 0 bis 10 000 auf beiden Achsen; jedes Gerät rechnet sie in seine Canvas-Größe um (höchstens doppelte Pixeldichte). Striche liegen in einem eigenen Datenmodell außerhalb des reaktiven Vue-Zustands. Vue erhält nur Zähler (Striche, eigene Striche, voll, Aktivität), Regel und Ansagen. Die Komponente zeichnet neue Punkte schrittweise auf das Canvas und malt die ganze Fläche nur nach Entfernen, Löschen oder Größenänderung neu; gebündelt per `requestAnimationFrame`, mit einem kurzen Zeitgeber für Hintergrund-Tabs.
@@ -84,12 +114,12 @@ Der Node-Dienst hält aktive Sockets im Speicher und speichert Raumdaten in SQLi
 
 `native/client` ist ein eigener Cargo-Workspace (Rust) und tritt Räumen als Gast bei, mit demselben Protokoll wie der Browser; Server und Browser bleiben unverändert. Einzelheiten, Bauen und Grenzen: [`native/client/README.md`](../native/client/README.md).
 
-| Ort                               | Verantwortung                                                                                                                                                   |
-| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `crates/vidconfer-protocol`       | Rust-Portierung von `packages/protocol` (Einladungen, JOSE-Nachweise, Zulassungen, signierte Signale, Besitznachweis, Chat-Regeln, Löschungen, Stummschaltbitten) |
-| `crates/vidconfer-core`           | Gastseite von `conference.ts`/`mesh.ts` auf libwebrtc (LiveKit-Bindings), Kamera über Media Foundation, Mikrofon/Lautsprecher über libwebrtcs Audio-Geräte-Modul  |
-| `crates/vidconfer-app`            | egui-Oberfläche `vidconfer.exe`, Videodarstellung über wgpu/Direct3D 12 (YUV im Shader), Einstellungen                                                           |
-| `interop/`                        | Gegenprüfung TypeScript ⇄ Rust, Interop-Läufe mit dem Browser als Gastgeber, Oberflächenprüfung mit Bildschirmfotos                                             |
+| Ort                         | Verantwortung                                                                                                                                                     |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/vidconfer-protocol` | Rust-Portierung von `packages/protocol` (Einladungen, JOSE-Nachweise, Zulassungen, signierte Signale, Besitznachweis, Chat-Regeln, Löschungen, Stummschaltbitten) |
+| `crates/vidconfer-core`     | Gastseite von `conference.ts`/`mesh.ts` auf libwebrtc (LiveKit-Bindings), Kamera über Media Foundation, Mikrofon/Lautsprecher über libwebrtcs Audio-Geräte-Modul  |
+| `crates/vidconfer-app`      | egui-Oberfläche `vidconfer.exe`, Videodarstellung über wgpu/Direct3D 12 (YUV im Shader), Einstellungen                                                            |
+| `interop/`                  | Gegenprüfung TypeScript ⇄ Rust, Interop-Läufe mit dem Browser als Gastgeber, Oberflächenprüfung mit Bildschirmfotos                                               |
 
 Ein Task besitzt den gesamten Sitzungszustand; WebRTC-Rückrufe reichen nur Ereignisse weiter, sodass Signale wie in den Warteschlangen von `mesh.ts` in Eingangsreihenfolge geprüft werden. Die Oberfläche liest einen gemeinsamen Anzeigezustand und je Videostrom ein Ein-Platz-Postfach („neuestes Bild gewinnt“). Medien sind wie im Browser-P2P-Modus Ende-zu-Ende per DTLS-SRTP geschützt; die Fingerprints stehen in signierter SDP. SFrame wird im P2P-Modus nicht verwendet. Die Kamerakette hat eine Bearbeitungsstufe vor WebRTC und Vorschau, in die eine spätere Hintergrundersetzung eingesetzt wird; in diesem Stand sendet sie das Kamerabild unbearbeitet und sagt das in der Oberfläche.
 
@@ -108,4 +138,4 @@ Endpunkte: `GET /api/auth/session`, `POST /api/auth/login`, `POST /api/auth/logo
 
 ## Offene Abnahme
 
-Die Architektur setzt die gewünschte reine P2P-Verteilung um. Ihre Eignung für 30 Kameras auf allen Referenzgeräten bleibt ein Mess- und Abnahmethema. Ein erfolgreiches lokales Browserexperiment ist keine Zusage für Mobilgeräte oder restriktive Internetanschlüsse. Eine zusätzliche SFU oder ein TURN-Fallback wurde nicht eingeführt.
+Die Architektur setzt die gewünschte reine P2P-Verteilung um. Ihre Eignung für 30 Kameras auf allen Referenzgeräten bleibt ein Mess- und Abnahmethema. Ein erfolgreiches lokales Browserexperiment ist keine Zusage für Mobilgeräte oder restriktive Internetanschlüsse. TURN ist als Rückfallebene für P2P optional. Der Servermodus mit SFU ist optional und lokal mit drei Chromium-Browsern geprüft; Messungen auf einem Linux-Server, mit Firefox und Safari und in echten Netzen stehen aus.

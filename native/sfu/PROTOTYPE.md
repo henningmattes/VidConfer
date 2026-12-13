@@ -1,5 +1,7 @@
 # Prototyp: eigene SFU auf str0m mit SFrame-Ende-zu-Ende-Verschlüsselung
 
+> **Stand Dezember 2026, Branch `feature/sfu`:** Der Prototyp ist zum optionalen Servermodus geworden. Die öffentliche Prototyp-Signalisierung, die Testseite (`web/`) und ihre Playwright-Tests gibt es nicht mehr; die SFU wird nur noch vom Vermittlungsdienst über eine lokale Steuerschnittstelle angesprochen, und die Schlüsselverteilung durch den Gastgeber ist umgesetzt. Den aktuellen Aufbau beschreiben `docs/ARCHITECTURE.md` (Abschnitt „Servermodus (SFU)“) und `SECURITY.md`, den Betrieb `deploy/nginx-systemd/README.md`. Die Optionen unter „Ausführen“ und die Messungen unten beziehen sich auf den Prototyp; die SFrame-Gegenprüfung mit der Crate läuft jetzt als `node --import tsx --test native/sfu/interop/sframe-interop.test.ts`. Von den offenen Risiken sind 3 (Schlüsselbilder nach Schlüsselwechsel, teilweise), 5 (sichtbare Metadaten, dokumentiert), 6 (KID-Zuordnung und Wiedereinspielung) und 8 (Signalisierung, Authentifizierung) bearbeitet; 1, 2, 4 und 7 bleiben offen.
+
 Stand: Dezember 2026, Branch `proto/str0m-sfu`. Ziel war der Nachweis, dass eine minimale SFU in Rust auf
 [str0m](https://github.com/algesten/str0m) Audio und Video mit Simulcast zwischen mehreren Browsern weiterleiten kann
 und dabei ausschließlich Chiffretext sieht. Schlüsselverteilung (Gastgeber verpackt einen Epochenschlüssel je
