@@ -48,6 +48,15 @@ usage: vidconfer-headless [options] (--invite-stdin | --invite-file PATH | INVIT
   --model-delay SECONDS  hold the segmentation model back this long (loading phase)
   --person PATH          draw this picture (e.g. tests/fixtures/astronaut.png) into the test
                          pattern, bottom centre
+
+Whiteboard script actions (board coordinates 0..10000 on both axes, COLOR 0..4 =
+Schwarz, Rot, Blau, Grün, Orange, WIDTH 0..1 = Dünn, Dick):
+  wb-line=X1;Y1;X2;Y2[;COLOR;WIDTH]   draw a straight stroke like a pointer would (16 steps)
+  wb-undo | wb-erase=X;Y | wb-clear   undo the own newest stroke, erase at a point, clear for
+                                      everybody (host only; a guest is refused locally)
+  wb-raw-line=X1;Y1;X2;Y2[;COLOR;WIDTH]  send a stroke without the local checks (shows that
+                                      receivers enforce the host-signed mode themselves)
+The whiteboard section of the report lists the board at the end, its history and who drew what.
 ";
 
 struct Args {
@@ -392,6 +401,10 @@ fn main() -> ExitCode {
     let reason;
     let mut last_progress = Instant::now();
     let mut seen: Vec<(String, vidconfer_core::PeerView)> = Vec::new();
+    let mut board_history: Vec<Value> = Vec::new();
+    let mut board_revision = 0u64;
+    let mut board_max = 0usize;
+    let mut board_announcements: Vec<String> = Vec::new();
     loop {
         std::thread::sleep(Duration::from_millis(50));
         let (stage, remote_frames, chat_result) = {
@@ -414,6 +427,23 @@ fn main() -> ExitCode {
             for p in v.peers.iter() {
                 seen.retain(|(id, _)| *id != p.id);
                 seen.push((p.id.clone(), p.clone()));
+            }
+            let board = &v.whiteboard;
+            if board.revision != board_revision {
+                board_revision = board.revision;
+                board_max = board_max.max(board.strokes.len());
+                if board_history.len() < 500 {
+                    board_history.push(json!({
+                        "atMs": started.elapsed().as_millis() as u64,
+                        "strokes": board.strokes.len(),
+                        "own": board.own,
+                    }));
+                }
+            }
+            let announcement = board.announcement.trim_end_matches('\u{a0}');
+            if !announcement.is_empty() && board_announcements.last().map(String::as_str) != Some(announcement) {
+                log(started, format!("whiteboard: {announcement}"));
+                board_announcements.push(announcement.to_owned());
             }
             let now_ms = started.elapsed().as_millis() as u64;
             let current: Vec<(String, vidconfer_core::view::ScreenView)> =
@@ -493,6 +523,10 @@ fn main() -> ExitCode {
                                     }
                                     (None, _) => log(started, "background switch needs --background"),
                                     (_, Err(error)) => log(started, error),
+                                }
+                            } else if other.starts_with("wb-") {
+                                if let Err(error) = whiteboard_action(&engine, other) {
+                                    log(started, format!("whiteboard: {error}"));
                                 }
                             } else if let Some(text) = other.strip_prefix("chat=") {
                                 chat_request += 1;
@@ -578,6 +612,8 @@ fn main() -> ExitCode {
             "removedMs": s.removed_ms,
         })).collect::<Vec<_>>(),
         "peersAtEnd": peers,
+        "toasts": v.toasts,
+        "whiteboard": whiteboard_report(&v.whiteboard, &seen, &peer_id, &args.name, board_max, &board_history, &board_announcements),
         "elapsedMs": started.elapsed().as_millis() as u64,
     });
     drop(v);
@@ -590,6 +626,122 @@ fn main() -> ExitCode {
         }
     }
     if report["ok"] == true { ExitCode::SUCCESS } else { ExitCode::from(2) }
+}
+
+/// `wb-line=…`, `wb-raw-line=…`, `wb-undo`, `wb-erase=X;Y`, `wb-clear`.
+fn whiteboard_action(engine: &Engine, action: &str) -> Result<(), String> {
+    let numbers = |spec: &str| -> Result<Vec<f64>, String> {
+        spec.split(';').map(|n| n.trim().parse::<f64>().map_err(|_| format!("bad number {n:?} in {action}"))).collect()
+    };
+    let line = |spec: &str| -> Result<([f64; 4], u8, u8), String> {
+        let n = numbers(spec)?;
+        if n.len() != 4 && n.len() != 6 {
+            return Err(format!("{action}: expected X1;Y1;X2;Y2[;COLOR;WIDTH]"));
+        }
+        let (color, width) = if n.len() == 6 { (n[4] as u8, n[5] as u8) } else { (0, 0) };
+        Ok(([n[0], n[1], n[2], n[3]], color, width))
+    };
+    const STEPS: usize = 16;
+    let at = |p: [f64; 4], i: usize| {
+        let t = i as f64 / STEPS as f64;
+        (p[0] + (p[2] - p[0]) * t, p[1] + (p[3] - p[1]) * t)
+    };
+    if let Some(spec) = action.strip_prefix("wb-line=") {
+        // Like a pointer: the first point, then movements every 25 ms, then release.
+        let (p, color, width) = line(spec)?;
+        engine.command(Command::WhiteboardBegin { color, width, x: p[0], y: p[1] });
+        for i in 1..=STEPS {
+            std::thread::sleep(Duration::from_millis(25));
+            engine.command(Command::WhiteboardExtend(vec![at(p, i)]));
+        }
+        engine.command(Command::WhiteboardEnd);
+    } else if let Some(spec) = action.strip_prefix("wb-raw-line=") {
+        let (p, color, width) = line(spec)?;
+        let points: Vec<u16> = (0..=STEPS)
+            .flat_map(|i| {
+                let (x, y) = at(p, i);
+                vidconfer_core::whiteboard::board_point(x, y)
+            })
+            .collect();
+        let message = json!({
+            "type": "wb-stroke", "id": uuid_v4(), "part": 0, "color": color, "width": width, "points": points,
+        });
+        engine.command(Command::WhiteboardSendUnchecked(message));
+    } else if let Some(spec) = action.strip_prefix("wb-erase=") {
+        let n = numbers(spec)?;
+        let [x, y] = n[..] else { return Err(format!("{action}: expected X;Y")) };
+        engine.command(Command::WhiteboardErase { x, y });
+    } else if action == "wb-undo" {
+        engine.command(Command::WhiteboardUndo);
+    } else if action == "wb-clear" {
+        engine.command(Command::WhiteboardClear);
+    } else {
+        return Err(format!("unknown whiteboard action {action}"));
+    }
+    Ok(())
+}
+
+fn uuid_v4() -> String {
+    // A fresh identity carries random v4 ids; borrowing one avoids another dependency here.
+    vidconfer_core::protocol::create_identity("x").session
+}
+
+/// The board at the end: who drew how many strokes, the last strokes, and its history.
+fn whiteboard_report(
+    board: &vidconfer_core::whiteboard::WhiteboardView,
+    seen: &[(String, vidconfer_core::PeerView)],
+    me: &str,
+    my_name: &str,
+    max: usize,
+    history: &[Value],
+    announcements: &[String],
+) -> Value {
+    let name = |author: &str| {
+        if author == me {
+            my_name.to_owned()
+        } else {
+            seen.iter().find(|(id, _)| id == author).map(|(_, p)| p.name.clone()).unwrap_or_default()
+        }
+    };
+    let role = |author: &str| seen.iter().find(|(id, _)| id == author).map(|(_, p)| p.role);
+    let mut authors: Vec<(String, usize)> = Vec::new();
+    for s in board.strokes.iter() {
+        match authors.iter_mut().find(|(a, _)| *a == s.author) {
+            Some(entry) => entry.1 += 1,
+            None => authors.push((s.author.clone(), 1)),
+        }
+    }
+    let stroke = |s: &vidconfer_core::whiteboard::Stroke| {
+        let n = s.points.len();
+        json!({
+            "author": name(&s.author),
+            "own": s.author == me,
+            "role": role(&s.author),
+            "color": s.color,
+            "width": s.width,
+            "points": n / 2,
+            "first": [s.points[0], s.points[1]],
+            "last": [s.points[n - 2], s.points[n - 1]],
+        })
+    };
+    let skip = board.strokes.len().saturating_sub(10);
+    json!({
+        "mode": board.mode,
+        "mayDraw": board.may_draw,
+        "strokes": board.strokes.len(),
+        "own": board.own,
+        "maxStrokes": max,
+        "full": board.full,
+        "loading": board.loading,
+        "activity": board.activity,
+        "refused": board.refused,
+        "clears": board.clears,
+        "sent": board.sent,
+        "byAuthor": authors.iter().map(|(a, n)| json!({ "author": name(a), "own": a == me, "role": role(a), "strokes": n })).collect::<Vec<_>>(),
+        "last": board.strokes.iter().skip(skip).map(|s| stroke(s)).collect::<Vec<_>>(),
+        "history": history,
+        "announcements": announcements,
+    })
 }
 
 /// Remote media of every participant seen during the call (the view drops participants
