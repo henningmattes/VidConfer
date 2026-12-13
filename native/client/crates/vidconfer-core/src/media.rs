@@ -1,7 +1,7 @@
 //! Local media: the camera pipeline, the microphone and the speaker.
 //!
-//! Camera chain: capture (Media Foundation, or a synthetic test pattern) → I420 → scale to the
-//! sending profile → [`FrameProcessor`] → WebRTC video source and self view. Only the
+//! Camera chain: capture (Media Foundation, or a synthetic test pattern) â†’ I420 â†’ scale to the
+//! sending profile â†’ [`FrameProcessor`] â†’ WebRTC video source and self view. Only the
 //! processor's output reaches WebRTC and the preview, so a later background replacement
 //! slots in as a processor without touching capture or signalling. This milestone ships the
 //! [`PassThrough`] processor: the camera is sent without background replacement, and the
@@ -12,8 +12,8 @@
 //! participants mixed by WebRTC. Tests use synthetic sources instead (a tone), without any
 //! audio device.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use libwebrtc::audio_source::native::NativeAudioSource;
@@ -24,7 +24,7 @@ use tokio::sync::watch;
 use vidconfer_protocol::{StreamInfo, StreamKind};
 
 use crate::camera::{self, CameraCapture, CameraDevice, Nv12Frame};
-use crate::quality::{self, Profile, Room};
+use crate::quality::{self, NetworkSample, Profile, ResolutionChoice, Room, SendQuality};
 use crate::video::{VideoSlot, YuvFrame};
 use crate::Repaint;
 
@@ -50,6 +50,31 @@ impl FrameProcessor for PassThrough {
 
 pub type ProcessorFactory = Arc<dyn Fn() -> Box<dyn FrameProcessor> + Send + Sync>;
 
+/// Average processing time per camera frame (background replacement) since the last call, in
+/// milliseconds; `None` while no frames are processed. Feeds the "auto" resolution like the
+/// browser's segmentation time (`workerMs`).
+pub type LoadProbe = Box<dyn FnMut() -> Option<f64> + Send>;
+
+/// A change of the sending profile or of the choice, for diagnostics and the headless report.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QualityChange {
+    /// Milliseconds since the process started (monotonic).
+    pub at_ms: u64,
+    pub choice: ResolutionChoice,
+    /// Ladder level the profile is based on ("180p" â€¦ "720p"), before room limits.
+    pub level: &'static str,
+    pub profile: Profile,
+    /// Why "auto" changed it ("Netzwerk", "Rechenzeit", "Reserven", "Teilnehmerzahl oder
+    /// Kamera"), else empty.
+    pub reason: &'static str,
+}
+
+/// Monotonic milliseconds for the quality logic.
+fn quality_now() -> f64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioDevice {
     pub id: String,
@@ -70,7 +95,7 @@ pub struct MediaState {
     pub camera_device: Option<String>,
     pub microphone_device: Option<String>,
     pub speaker_device: Option<String>,
-    /// Shown instead of the camera, e.g. "Die Kamera ist belegt oder nicht verfügbar."
+    /// Shown instead of the camera, e.g. "Die Kamera ist belegt oder nicht verfÃ¼gbar."
     pub camera_error: String,
     /// Whether the platform audio device module could be started.
     pub audio_available: bool,
@@ -108,20 +133,37 @@ struct Pipeline {
     preview: Arc<VideoSlot>,
     profile: Arc<Mutex<Profile>>,
     processor: Box<dyn FrameProcessor>,
+    /// When the next frame is due (the profile's frame rate).
     last_sent: Option<Instant>,
     repaint: Repaint,
     counters: Arc<Counters>,
+    /// Height the camera delivers; the media owner hears about every change ("auto" never
+    /// sends more than the camera delivers).
+    camera_height: Arc<AtomicU32>,
+    media: Weak<LocalMedia>,
+    generation: u64,
 }
 
 impl Pipeline {
     fn push(&mut self, buffer: I420Buffer) {
+        let height = buffer.height();
+        if self.camera_height.swap(height, Ordering::Relaxed) != height {
+            if let Some(media) = self.media.upgrade() {
+                media.camera_size_known(self.generation, height);
+            }
+        }
         let profile = *self.profile.lock().unwrap();
         let now = Instant::now();
         let interval = Duration::from_secs_f64(1.0 / profile.frame_rate.max(1) as f64);
-        if self.last_sent.is_some_and(|t| now.duration_since(t) + Duration::from_millis(4) < interval) {
+        // Frames are due on a grid of the profile's interval, so a 30 frames/s camera gives 20
+        // frames/s at 720p (not every second frame, 15/s) and 20/s gives 15/s at 540p.
+        if self.last_sent.is_some_and(|due| now + Duration::from_millis(4) < due) {
             return;
         }
-        self.last_sent = Some(now);
+        self.last_sent = Some(match self.last_sent {
+            Some(due) if now.saturating_duration_since(due) <= interval => due + interval,
+            _ => now + interval,
+        });
         let (w, h) = quality::fit(buffer.width(), buffer.height(), profile);
         let mut buffer = buffer;
         let scaled = if (w, h) != (buffer.width(), buffer.height()) {
@@ -171,6 +213,15 @@ pub struct LocalMedia {
     synthetic_video: Mutex<Option<tokio::task::JoinHandle<()>>>,
     camera_generation: AtomicU64,
     profile: Arc<Mutex<Profile>>,
+    /// The resolution choice, "auto" and the room; `profile` follows it.
+    quality: Mutex<SendQuality>,
+    /// Height of the running camera's frames (0: not known yet or off).
+    camera_height: Arc<AtomicU32>,
+    /// Size and frame rate the running camera was opened with.
+    capture_request: Mutex<Option<(u32, u32, u32)>>,
+    quality_log: Mutex<Vec<QualityChange>>,
+    last_sample: Mutex<Option<NetworkSample>>,
+    load_probe: Mutex<Option<LoadProbe>>,
     processor: ProcessorFactory,
     pub preview: Arc<VideoSlot>,
     pub counters: Arc<Counters>,
@@ -209,7 +260,13 @@ impl LocalMedia {
             capture: Mutex::new(None),
             synthetic_video: Mutex::new(None),
             camera_generation: AtomicU64::new(0),
-            profile: Arc::new(Mutex::new(quality::LADDER[quality::DEFAULT_LEVEL])),
+            profile: Arc::new(Mutex::new(SendQuality::default().profile())),
+            quality: Mutex::new(SendQuality::default()),
+            camera_height: Arc::new(AtomicU32::new(0)),
+            capture_request: Mutex::new(None),
+            quality_log: Mutex::new(Vec::new()),
+            last_sample: Mutex::new(None),
+            load_probe: Mutex::new(None),
             processor,
             preview: VideoSlot::new(),
             counters: Arc::new(Counters::default()),
@@ -282,7 +339,16 @@ impl LocalMedia {
             task.abort();
         }
         self.preview.clear();
+        self.camera_height.store(0, Ordering::Relaxed);
+        *self.capture_request.lock().unwrap() = None;
         if on {
+            let request = {
+                let mut quality = self.quality.lock().unwrap();
+                quality.camera_started(None, quality_now());
+                quality.capture_request()
+            };
+            self.apply_profile();
+            *self.capture_request.lock().unwrap() = Some(request);
             let mut pipeline = Pipeline {
                 source: self.video_source.clone(),
                 preview: self.preview.clone(),
@@ -291,6 +357,9 @@ impl LocalMedia {
                 last_sent: None,
                 repaint: self.repaint.clone(),
                 counters: self.counters.clone(),
+                camera_height: self.camera_height.clone(),
+                media: Arc::downgrade(self),
+                generation,
             };
             if self.options.synthetic {
                 let (w, h) = self.options.synthetic_size;
@@ -309,11 +378,10 @@ impl LocalMedia {
                 }));
             } else {
                 let device = self.state.lock().unwrap().camera_device.clone();
-                let profile = *self.profile.lock().unwrap();
                 let weak = Arc::downgrade(self);
                 let capture = CameraCapture::start(
                     device,
-                    (profile.width, profile.height, 15),
+                    request,
                     Box::new(move |frame| pipeline.push_nv12(frame)),
                     Box::new(move |error| {
                         if let Some(media) = weak.upgrade() {
@@ -336,6 +404,8 @@ impl LocalMedia {
             state.camera_on = false;
             state.camera_error = error;
         }
+        self.camera_height.store(0, Ordering::Relaxed);
+        *self.capture_request.lock().unwrap() = None;
         // The capture thread reports its own end; release the handle from elsewhere.
         let media = self.clone();
         self.runtime.spawn_blocking(move || {
@@ -465,15 +535,127 @@ impl LocalMedia {
 
     /// Applies the room size to the sending profile. Returns true if it changed.
     pub fn update_room(&self, room: Room) -> bool {
-        let next = quality::profile(room);
-        let mut profile = self.profile.lock().unwrap();
-        let changed = *profile != next;
-        *profile = next;
-        changed
+        self.quality.lock().unwrap().set_room(room, self.camera_height(), quality_now());
+        self.apply_profile()
     }
 
     pub fn profile(&self) -> Profile {
         *self.profile.lock().unwrap()
+    }
+
+    // ------------------------------------------------------------------ sending quality
+
+    /// Height of the running camera's frames, once known.
+    fn camera_height(&self) -> Option<u32> {
+        Some(self.camera_height.load(Ordering::Relaxed)).filter(|h| *h > 0)
+    }
+
+    /// Copies the quality's profile into the pipeline. Returns true if it changed.
+    fn apply_profile(&self) -> bool {
+        let (next, choice, level, reason) = {
+            let quality = self.quality.lock().unwrap();
+            (quality.profile(), quality.choice(), quality.level(), quality.reason())
+        };
+        let changed = {
+            let mut profile = self.profile.lock().unwrap();
+            let changed = *profile != next;
+            *profile = next;
+            changed
+        };
+        let mut log = self.quality_log.lock().unwrap();
+        // The log also starts with the first choice, so it always shows the level in use.
+        if !changed && log.last().is_some_and(|c| c.choice == choice) {
+            return false;
+        }
+        if log.len() >= 200 {
+            log.remove(0);
+        }
+        log.push(QualityChange {
+            at_ms: quality_now() as u64,
+            choice,
+            level: quality::LEVEL_NAMES[level],
+            profile: next,
+            reason,
+        });
+        changed
+    }
+
+    /// The user's choice of sending resolution, applied at once: the profile changes, the
+    /// camera is reopened only if it was opened smaller than the choice may need, and a
+    /// running call updates its encodings (through the change notification). Returns true if
+    /// the profile changed.
+    pub fn set_resolution(self: &Arc<Self>, choice: ResolutionChoice) -> bool {
+        let want = {
+            let mut quality = self.quality.lock().unwrap();
+            quality.set_choice(choice, self.camera_height(), quality_now());
+            quality.capture_request()
+        };
+        let changed = self.apply_profile();
+        let opened = *self.capture_request.lock().unwrap();
+        let reopen = !self.options.synthetic
+            && self.state.lock().unwrap().camera_on
+            && opened.is_some_and(|o| want.0 > o.0 || want.1 > o.1 || want.2 > o.2);
+        if reopen {
+            self.set_camera(true, None);
+        } else if changed {
+            self.changed();
+        }
+        changed
+    }
+
+    pub fn resolution(&self) -> ResolutionChoice {
+        self.quality.lock().unwrap().choice()
+    }
+
+    /// The participants the profile was last chosen for (for the interface's hint).
+    pub fn quality_room(&self) -> Room {
+        self.quality.lock().unwrap().room()
+    }
+
+    /// Why "auto" last changed the level ("Netzwerk", …), empty otherwise.
+    pub fn quality_reason(&self) -> &'static str {
+        self.quality.lock().unwrap().reason()
+    }
+
+    /// Every change of the sending profile so far (the newest 200).
+    pub fn quality_changes(&self) -> Vec<QualityChange> {
+        self.quality_log.lock().unwrap().clone()
+    }
+
+    /// The statistics of the last interval, if a call collected any.
+    pub fn last_network_sample(&self) -> Option<NetworkSample> {
+        *self.last_sample.lock().unwrap()
+    }
+
+    /// Measures the processing time per frame for "auto" (see [`LoadProbe`]).
+    pub fn set_load_probe(&self, probe: LoadProbe) {
+        *self.load_probe.lock().unwrap() = Some(probe);
+    }
+
+    /// Network statistics of the last interval (session.rs, every 5 s like mesh.ts). Lets
+    /// "auto" step down on overload and up with headroom; returns true when the profile
+    /// changed and the encodings need updating.
+    pub fn observe(&self, sample: NetworkSample) -> bool {
+        // The probe always runs, so its interval matches the statistics interval.
+        let load = self.load_probe.lock().unwrap().as_mut().and_then(|probe| probe());
+        let running = self.state.lock().unwrap().camera_on;
+        let worker_ms = if running { load } else { None };
+        let camera_height = if running { self.camera_height() } else { None };
+        self.quality.lock().unwrap().observe(&sample, camera_height, worker_ms, quality_now());
+        *self.last_sample.lock().unwrap() = Some(sample);
+        self.apply_profile()
+    }
+
+    /// The first frame (or a new size) of the running camera: "auto" never sends more than
+    /// the camera delivers.
+    fn camera_size_known(&self, generation: u64, height: u32) {
+        if self.camera_generation.load(Ordering::Relaxed) != generation {
+            return;
+        }
+        self.quality.lock().unwrap().camera_size(Some(height).filter(|h| *h > 0), quality_now());
+        if self.apply_profile() {
+            self.changed();
+        }
     }
 
     /// Stops camera and tone, releases devices. Called when the client closes.
@@ -484,6 +666,8 @@ impl LocalMedia {
         if let Some(task) = self.synthetic_video.lock().unwrap().take() {
             task.abort();
         }
+        self.camera_height.store(0, Ordering::Relaxed);
+        *self.capture_request.lock().unwrap() = None;
         if let Some(audio) = self.audio.lock().unwrap().take() {
             audio.track.set_enabled(false);
             if let Some(tone) = audio.tone {

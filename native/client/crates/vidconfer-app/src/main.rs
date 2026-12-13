@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use vidconfer_app::{VidConferApp, native_options};
+use vidconfer_app::{VidConferApp, native_options, update};
 use vidconfer_core::{Engine, EngineOptions, background};
 
 fn main() -> eframe::Result {
@@ -38,6 +38,16 @@ fn main() -> eframe::Result {
     // VIDCONFER_DRAW=X1;Y1;X2;Y2[;COLOR;WIDTH]|… (draw these whiteboard strokes in board units
     // 0..10000 once a participant is connected).
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    // At most one update check per start, in the background and only for an installed app
+    // (update.rs). VIDCONFER_UPDATE_URL=https://…|off chooses the source; for automated checks
+    // VIDCONFER_UPDATE_REPORT=datei.json writes the result and VIDCONFER_UPDATE_AUTO=1 downloads
+    // a found update and restarts right away (outside a call).
+    let update_url = vidconfer_app::settings::Settings::load().update_url;
+    let updater = match update::select_source(env(update::ENV_URL).as_deref(), update_url.as_deref()) {
+        Ok(source) => update::Updater::start(source, env(update::ENV_REPORT).map(Into::into)),
+        Err(_) => update::Updater::start(update::Source::Off, env(update::ENV_REPORT).map(Into::into)),
+    };
+    let auto_update = env("VIDCONFER_UPDATE_AUTO").is_some();
     let synthetic = env("VIDCONFER_SYNTHETIC").is_some();
     let join_as = env("VIDCONFER_JOIN_AS");
     let open_panel = env("VIDCONFER_PANEL");
@@ -50,6 +60,7 @@ fn main() -> eframe::Result {
     let run = |backend: &str, link: Option<String>| {
         let (join_as, screenshot, open_panel, auto_share, auto_draw) =
             (join_as.clone(), screenshot.clone(), open_panel.clone(), auto_share.clone(), auto_draw.clone());
+        let updater = updater.clone();
         eframe::run_native(
             "VidConfer",
             native_options(backend),
@@ -64,8 +75,12 @@ fn main() -> eframe::Result {
                     .and_then(|spec| background::BackgroundChoice::parse(&spec).ok())
                     .unwrap_or_else(|| vidconfer_app::settings::Settings::load().background_choice());
                 options.background = Some(background::Background::new(choice));
+                let repaint = ctx.clone();
+                updater.set_repaint(Arc::new(move || repaint.request_repaint()));
                 let engine = Engine::new(options, Arc::new(move || ctx.request_repaint()));
                 let mut app = VidConferApp::new(cc, engine, link);
+                app.updater = Some(updater.clone());
+                app.auto_update = auto_update;
                 app.auto_join = join_as;
                 app.open_panel = open_panel;
                 app.screenshot = screenshot;

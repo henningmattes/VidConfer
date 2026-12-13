@@ -23,7 +23,9 @@ use crate::settings::Settings;
 use crate::theme::{self, *};
 
 mod background;
+mod quality;
 mod share;
+mod update;
 mod whiteboard;
 
 const NOTE_PRIVACY: &str = "Kein Konto. Keine Telemetrie. Direkte Verbindungen.";
@@ -78,6 +80,11 @@ pub struct VidConferApp {
     share_ui: share::ShareUi,
     whiteboard_ui: whiteboard::WhiteboardUi,
     background_ui: background::BackgroundUi,
+    /// The update check of this start (main.rs); `None` in tests.
+    pub updater: Option<Arc<crate::update::Updater>>,
+    /// Diagnostics: download a found update and restart at once (outside a call).
+    pub auto_update: bool,
+    update_ui: update::UpdateUi,
 }
 
 impl VidConferApp {
@@ -134,7 +141,11 @@ impl VidConferApp {
             share_ui: Default::default(),
             whiteboard_ui: Default::default(),
             background_ui: Default::default(),
+            updater: None,
+            auto_update: false,
+            update_ui: Default::default(),
         };
+        app.apply_stored_resolution();
         if let Some(link) = link.filter(|l| !l.trim().is_empty()) {
             app.link_input = link.trim().to_owned();
             app.engine.open_link(&app.link_input);
@@ -965,14 +976,8 @@ impl VidConferApp {
                             self.settings.speaker = speaker;
                             self.settings.save();
                         }
+                        self.resolution_section(ui);
                         self.background_section(ui);
-                        ui.add_space(8.0);
-                        let p = self.engine.media().profile();
-                        ui.label(
-                            RichText::new(format!("Gesendet wird höchstens {} × {}, {} Bilder/s.", p.width, p.height, p.frame_rate))
-                                .size(11.0)
-                                .color(DIALOG_TEXT),
-                        );
                         ui.add_space(16.0);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if dialog_button(ui, "Fertig", false).clicked() {
@@ -1270,6 +1275,7 @@ impl eframe::App for VidConferApp {
         }
         self.dialogs(&ctx);
         self.toasts(&ctx);
+        self.update_notice(&ctx, stage);
         self.end_video();
         self.diagnostics(&ctx, stage);
     }

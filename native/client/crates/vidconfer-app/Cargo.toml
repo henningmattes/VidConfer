@@ -16,8 +16,10 @@ eframe = { version = "=0.38.0", default-features = false, features = ["accesskit
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 chrono = { version = "=0.4.46", default-features = false, features = ["clock", "std"] }
-# Install, update and uninstall hooks of the Velopack installer (per-user, no admin rights).
-velopack = { version = "=1.2.161", default-features = false }
+# Install, update and uninstall hooks of the Velopack installer (per-user, no admin rights)
+# and the update check; "public-utils" only makes the package manifest type nameable for an
+# own update source (update.rs), it adds no dependency.
+velopack = { version = "=1.2.161", default-features = false, features = ["public-utils"] }
 
 [target.'cfg(windows)'.dependencies]
 # The file dialog for an own background picture (same version as in vidconfer-core).

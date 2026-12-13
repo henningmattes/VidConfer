@@ -13,6 +13,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use vidconfer_core::quality::ResolutionChoice;
 use vidconfer_core::{Command, Engine, EngineOptions, MediaOptions, Stage, background, screen};
 
 const USAGE: &str = "\
@@ -48,6 +49,9 @@ usage: vidconfer-headless [options] (--invite-stdin | --invite-file PATH | INVIT
   --model-delay SECONDS  hold the segmentation model back this long (loading phase)
   --person PATH          draw this picture (e.g. tests/fixtures/astronaut.png) into the test
                          pattern, bottom centre
+  --resolution CHOICE    sending resolution like the web app: auto | 360p | 540p | 720p
+                         (default: auto); --script also knows resolution=CHOICE. Changes of
+                         the sending profile are logged and listed in the report (quality)
 
 Whiteboard script actions (board coordinates 0..10000 on both axes, COLOR 0..4 =
 Schwarz, Rot, Blau, Grün, Orange, WIDTH 0..1 = Dünn, Dick):
@@ -81,6 +85,47 @@ struct Args {
     background: Option<background::BackgroundChoice>,
     model_delay: f64,
     person: Option<String>,
+    resolution: ResolutionChoice,
+}
+
+fn resolution(value: &str) -> Result<ResolutionChoice, String> {
+    ResolutionChoice::parse(value).ok_or_else(|| format!("unknown resolution {value:?} (auto | 360p | 540p | 720p)"))
+}
+
+/// The sending quality: the choice, the current profile and every change.
+fn quality_report(engine: &Engine) -> Value {
+    let media = engine.media();
+    let p = media.profile();
+    json!({
+        "choice": media.resolution().as_str(),
+        "profile": { "width": p.width, "height": p.height, "frameRate": p.frame_rate, "bitrate": p.bitrate },
+        "reason": media.quality_reason(),
+        "changes": media.quality_changes().iter().map(quality_change).collect::<Vec<_>>(),
+        "lastSample": media.last_network_sample().map(|s| json!({
+            "peers": s.peers,
+            "availableBitrate": s.available,
+            "loss": s.loss,
+            "limited": s.limited,
+            "limitation": s.limitation,
+            "roundTripMs": s.round_trip_ms,
+            "framesPerSecond": s.frames_per_second,
+            "sendWidth": s.send_width,
+            "sendHeight": s.send_height,
+        })),
+    })
+}
+
+fn quality_change(c: &vidconfer_core::media::QualityChange) -> Value {
+    json!({
+        "atMs": c.at_ms,
+        "choice": c.choice.as_str(),
+        "level": c.level,
+        "width": c.profile.width,
+        "height": c.profile.height,
+        "frameRate": c.profile.frame_rate,
+        "bitrate": c.profile.bitrate,
+        "reason": c.reason,
+    })
 }
 
 /// The background replacement for `--background` (None: unprocessed camera).
@@ -122,6 +167,7 @@ fn parse_args() -> Result<Args, String> {
         background: None,
         model_delay: 0.0,
         person: None,
+        resolution: ResolutionChoice::Auto,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -156,6 +202,7 @@ fn parse_args() -> Result<Args, String> {
             "--background" => args.background = Some(background::BackgroundChoice::parse(&value()?)?),
             "--model-delay" => args.model_delay = value()?.parse().map_err(|_| "bad --model-delay")?,
             "--person" => args.person = Some(value()?),
+            "--resolution" => args.resolution = resolution(&value()?)?,
             "--size" => {
                 let v = value()?;
                 let (w, h) = v.split_once('x').ok_or("bad --size")?;
@@ -187,8 +234,9 @@ fn log(started: Instant, text: impl AsRef<str>) {
 }
 
 /// Opens the real camera through the same pipeline as a call, without joining anything.
-fn camera_test(seconds: u64, background: Option<Arc<background::Background>>) -> ExitCode {
+fn camera_test(seconds: u64, background: Option<Arc<background::Background>>, choice: ResolutionChoice) -> ExitCode {
     let engine = Engine::new(EngineOptions { background, ..Default::default() }, Arc::new(|| {}));
+    engine.media().set_resolution(choice);
     let cameras = vidconfer_core::camera::list_cameras();
     eprintln!("cameras: {:?}", cameras.iter().map(|c| &c.name).collect::<Vec<_>>());
     engine.set_camera(true);
@@ -204,6 +252,7 @@ fn camera_test(seconds: u64, background: Option<Arc<background::Background>>) ->
         "sent": engine.media().counters.video_frames_sent.load(Ordering::Relaxed),
         "error": state.camera_error,
         "background": engine.background().map(|b| b.report()),
+        "quality": quality_report(&engine),
         "audioDevices": {
             "available": state.audio_available,
             "microphones": engine.view().devices.microphones.iter().map(|d| d.name.clone()).collect::<Vec<_>>(),
@@ -309,7 +358,7 @@ fn main() -> ExitCode {
         }
     };
     if let Some(seconds) = args.camera_test {
-        return camera_test(seconds, background_for(&args));
+        return camera_test(seconds, background_for(&args), args.resolution);
     }
     if let Some(path) = &args.person {
         match background::picture::load_image(std::path::Path::new(path)) {
@@ -351,6 +400,7 @@ fn main() -> ExitCode {
         }
     }
     log(started, "room checked");
+    engine.media().set_resolution(args.resolution);
     if args.camera {
         engine.set_camera(true);
     }
@@ -405,8 +455,16 @@ fn main() -> ExitCode {
     let mut board_revision = 0u64;
     let mut board_max = 0usize;
     let mut board_announcements: Vec<String> = Vec::new();
+    let mut quality_logged = 0usize;
     loop {
         std::thread::sleep(Duration::from_millis(50));
+        let changes = engine.media().quality_changes();
+        for c in changes.iter().skip(quality_logged) {
+            let p = c.profile;
+            let why = if c.reason.is_empty() { String::new() } else { format!(" ({})", c.reason) };
+            log(started, format!("sending {}x{} at {} fps, {} kbit/s: {} {}{why}", p.width, p.height, p.frame_rate, p.bitrate / 1000, c.choice.as_str(), c.level));
+        }
+        quality_logged = changes.len();
         let (stage, remote_frames, chat_result) = {
             let v = engine.view();
             if v.in_waiting_room {
@@ -487,7 +545,8 @@ fn main() -> ExitCode {
             last_progress = Instant::now();
             let v = engine.view();
             let peers: Vec<String> = v.peers.iter().map(|p| format!("{}={:?}/{:?}", p.name, p.status, p.route)).collect();
-            log(started, format!("peers [{}], remote video frames {remote_frames}", peers.join(", ")));
+            let sending = engine.media().last_network_sample().map(|s| format!(", sending {}x{} at {:.0} fps, available {:.0} kbit/s, loss {:.3}, limitation {:?}", s.send_width, s.send_height, s.frames_per_second, s.available.unwrap_or(0.0) / 1000.0, s.loss, s.limitation)).unwrap_or_default();
+            log(started, format!("peers [{}], remote video frames {remote_frames}{sending}", peers.join(", ")));
         }
         match video_since {
             None => {
@@ -511,6 +570,13 @@ fn main() -> ExitCode {
                         other => {
                             if let Some(spec) = other.strip_prefix("share=") {
                                 start_share(spec, &mut own_shares);
+                            } else if let Some(spec) = other.strip_prefix("resolution=") {
+                                match resolution(spec) {
+                                    Ok(choice) => {
+                                        engine.media().set_resolution(choice);
+                                    }
+                                    Err(error) => log(started, error),
+                                }
                             } else if let Some(spec) = other.strip_prefix("background=") {
                                 match (engine.background(), background::BackgroundChoice::parse(spec)) {
                                     (Some(b), Ok(choice)) => {
@@ -600,6 +666,7 @@ fn main() -> ExitCode {
         "shareNotice": engine.media().take_share_notice(),
         "background": engine.background().map(|b| b.report()),
         "backgroundSwitches": background_switches,
+        "quality": quality_report(&engine),
         "remote": remote_report(&seen),
         "remoteScreens": screens_seen.iter().map(|s| json!({
             "peer": s.peer,
