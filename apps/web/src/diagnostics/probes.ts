@@ -2,7 +2,6 @@
 // configurations, deliberately apart from media/mesh.ts: that module only accepts STUN and
 // the own relay with server-issued credentials, and stays that way. Here the relay gets
 // dummy credentials, so nothing is ever relayed and no credentials are needed.
-import { encodedTransformSupport } from '../media/sfu.ts';
 import { parseCandidate, parseTurnUrl, type CandidateInfo, type TurnUrl } from './candidates.ts';
 import type {
   LoopbackResult,
@@ -11,6 +10,19 @@ import type {
   SupportResult,
   TurnProbeResult,
 } from './assess.ts';
+
+// The same test as encodedTransformSupport() in media/sfu.ts. Not imported from there: that
+// would move shared code of the main bundle into separate chunks just for this page.
+function encodedTransformSupport(): 'script' | 'streams' | undefined {
+  if ('RTCRtpScriptTransform' in window) return 'script';
+  if (
+    typeof RTCRtpSender !== 'undefined' &&
+    'createEncodedStreams' in RTCRtpSender.prototype &&
+    'createEncodedStreams' in RTCRtpReceiver.prototype
+  )
+    return 'streams';
+  return undefined;
+}
 
 export function detectSupport(): SupportResult {
   const pc = typeof RTCPeerConnection === 'function';
