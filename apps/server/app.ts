@@ -498,6 +498,9 @@ export async function buildServer(options: ServerOptions = {}) {
     ...(organizers ? { organizerAuth: true } : {}),
     // Only when the operator offers the server mode; absent means P2P only.
     ...(offersSfu ? { mediaModes } : {}),
+    // The relay's addresses for the connection test on /test, never credentials: members
+    // get those only after authentication (see relayFor).
+    ...(turn ? { turnUrls: [...turn.urls] } : {}),
   }));
   app.post(
     '/api/rooms',
@@ -1021,6 +1024,8 @@ export async function buildServer(options: ServerOptions = {}) {
   if (existsSync(root)) {
     await app.register(staticFiles, { root, maxAge: 0, index: false, preCompressed: true });
     app.get('/', async (_request, reply) => reply.type('text/html').sendFile('index.html'));
+    // The connection test: public on purpose, also with organiser accounts.
+    app.get('/test', async (_request, reply) => reply.type('text/html').sendFile('index.html'));
     app.get<{ Params: { id: string } }>('/room/:id', async (request, reply) =>
       UUID.test(request.params.id)
         ? reply.type('text/html').sendFile('index.html')
@@ -1032,7 +1037,9 @@ export async function buildServer(options: ServerOptions = {}) {
     app.setNotFoundHandler(async (request, reply) => {
       if (
         request.method === 'GET' &&
-        (request.url === '/' || /^\/room\/[0-9a-f-]+\/?$/.test(request.url))
+        (request.url === '/' ||
+          request.url === '/test/' ||
+          /^\/room\/[0-9a-f-]+\/?$/.test(request.url))
       )
         return reply.type('text/html').sendFile('index.html');
       return reply.code(404).send({ error: 'Nicht gefunden.' });
