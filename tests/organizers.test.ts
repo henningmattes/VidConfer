@@ -130,7 +130,12 @@ test('with ORGANIZER_AUTH off nothing changes: no account routes, no flag, no ac
   const app = await buildServer({ database: join(dir, 'rooms.sqlite'), origins: [origin] });
   try {
     const config = await app.inject('/api/config');
-    assert.deepEqual(config.json(), { maxParticipants: 30, iceServers: [], version: '0.1.0' });
+    assert.deepEqual(config.json(), {
+      maxParticipants: 30,
+      iceServers: [],
+      version: '0.1.0',
+      diagnostics: true,
+    });
     for (const url of [
       '/api/auth/session',
       '/api/admin/organizers',

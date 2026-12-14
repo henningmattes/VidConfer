@@ -174,7 +174,15 @@ export type ServerMessage =
   // End-to-end encrypted message of another participant (chat, whiteboard, ...).
   | { type: 'relay'; from: string; data: string }
   // The host's media key for this device, wrapped for its key (VC-E2EE-EPOCH).
-  | { type: 'e2ee-epoch'; token: string };
+  | { type: 'e2ee-epoch'; token: string }
+  // Answer to `diag`: how many signals the server forwarded or dropped from the requester
+  // to `peer` and back. Counts only, sent only to the requester.
+  | {
+      type: 'diag';
+      peer: string;
+      toPeer: { forwarded: number; dropped: number };
+      fromPeer: { forwarded: number; dropped: number };
+    };
 
 export function isPublicKey(value: unknown): value is JWK {
   const k = value as JWK | null;

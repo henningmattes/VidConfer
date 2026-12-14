@@ -65,6 +65,8 @@ export interface ServerOptions {
   mediaModes?: MediaMode[];
   // The SFU of the server mode, required when `mediaModes` contains `sfu`.
   sfu?: { url: string; secret: string; roomLimit?: number; maxKbps?: number };
+  // Receives the diagnostic log lines (`signal pair`). Default: one JSON line on stdout.
+  log?: (message: string, fields: Record<string, string | number>) => void;
 }
 // Participants per room in the server mode and the camera budget clients use there.
 const SFU_ROOM_LIMIT = MAX_PARTICIPANTS;
@@ -100,7 +102,23 @@ interface Client {
   lastSeen: number;
   messages: number;
   windowStart: number;
+  // Signals of this connection to peer IDs that are not in the room: one counter, so that
+  // random IDs cannot grow the server's memory.
+  strayDrops: number;
+  // Time of the last `diag` answer; at most one per second.
+  lastDiag: number;
 }
+// Signals of one ordered pair of participants. Counts only: the server never reads the
+// signal tokens (SDP with addresses).
+interface SignalCount {
+  forwarded: number;
+  dropped: number;
+}
+// Longest peer ID a `diag` request may name; real IDs are UUIDs.
+const MAX_DIAG_PEER = 64;
+const DIAG_INTERVAL_MS = 1000;
+const defaultLog = (message: string, fields: Record<string, string | number>) =>
+  console.info(JSON.stringify({ level: 'info', msg: message, ...fields }));
 interface SignedCommand {
   command: AdminCommand;
   token: string;
@@ -208,10 +226,64 @@ export async function buildServer(options: ServerOptions = {}) {
   });
   const store = new RoomStore(options.database || resolve('data/rooms.sqlite'));
   const rooms = new Map<string, Map<string, Client>>();
+  // Room -> `${from} ${to}` -> signal counts. A pair exists only while the sender is a ready
+  // member and the target is in the room; it is removed when either of them leaves, so a
+  // room holds at most MAX_PARTICIPANTS * (MAX_PARTICIPANTS + MAX_PENDING) pairs, in memory.
+  const signalPairs = new Map<string, Map<string, SignalCount>>();
+  const log = options.log ?? defaultLog;
+  const pairCount = (room: string, from: string, to: string): SignalCount =>
+    signalPairs.get(room)?.get(`${from} ${to}`) ?? { forwarded: 0, dropped: 0 };
+  const countSignal = (c: Client, to: string, peers: Map<string, Client>, forwarded: boolean) => {
+    if (!peers.has(to)) {
+      c.strayDrops++;
+      return;
+    }
+    let pairs = signalPairs.get(c.room);
+    if (!pairs) {
+      pairs = new Map();
+      signalPairs.set(c.room, pairs);
+    }
+    const key = `${c.id} ${to}`;
+    const count = pairs.get(key) ?? { forwarded: 0, dropped: 0 };
+    if (forwarded) count.forwarded++;
+    else count.dropped++;
+    pairs.set(key, count);
+  };
+  // A participant left: forget its pairs, and log those that look wrong (drops, or signals
+  // one way but none forwarded back). Only counts and the first 8 characters of both peer
+  // IDs; no room, names, addresses or tokens.
+  const forgetSignals = (c: Client) => {
+    const pairs = signalPairs.get(c.room);
+    if (!pairs) return;
+    const others = new Set<string>();
+    for (const key of pairs.keys()) {
+      const [from, to] = key.split(' ');
+      if (from === c.id) others.add(to);
+      else if (to === c.id) others.add(from);
+    }
+    for (const other of others) {
+      const out = pairs.get(`${c.id} ${other}`) ?? { forwarded: 0, dropped: 0 };
+      const back = pairs.get(`${other} ${c.id}`) ?? { forwarded: 0, dropped: 0 };
+      pairs.delete(`${c.id} ${other}`);
+      pairs.delete(`${other} ${c.id}`);
+      if (out.dropped || back.dropped || !out.forwarded !== !back.forwarded)
+        log('signal pair', {
+          peer: c.id.slice(0, 8),
+          other: other.slice(0, 8),
+          sentForwarded: out.forwarded,
+          sentDropped: out.dropped,
+          receivedForwarded: back.forwarded,
+          receivedDropped: back.dropped,
+          ...(c.strayDrops ? { strayDropped: c.strayDrops } : {}),
+        });
+    }
+    if (!pairs.size) signalPairs.delete(c.room);
+  };
   const authAttempts = new Map<string, { count: number; until: number }>();
   const send = (socket: WebSocket, message: ServerMessage) => {
-    if (socket.readyState === 1 && socket.bufferedAmount < 1_000_000)
-      socket.send(JSON.stringify(message));
+    if (socket.readyState !== 1 || socket.bufferedAmount >= 1_000_000) return false;
+    socket.send(JSON.stringify(message));
+    return true;
   };
   const fail = (socket: WebSocket, code: string, close: boolean | number = true) => {
     send(socket, { type: 'error', code, message: ERROR_TEXT[code] || ERROR_TEXT.protocol });
@@ -498,6 +570,7 @@ export async function buildServer(options: ServerOptions = {}) {
     ...(organizers ? { organizerAuth: true } : {}),
     // Only when the operator offers the server mode; absent means P2P only.
     ...(offersSfu ? { mediaModes } : {}),
+    diagnostics: true,
   }));
   app.post(
     '/api/rooms',
@@ -798,6 +871,8 @@ export async function buildServer(options: ServerOptions = {}) {
                 lastSeen: Date.now(),
                 messages: 0,
                 windowStart: Date.now(),
+                strayDrops: 0,
+                lastDiag: 0,
                 admission: resumeAdmission,
                 certificate: resumeAdmission ? (m.certificate as string) : undefined,
                 challenge: randomSecret(),
@@ -961,6 +1036,27 @@ export async function buildServer(options: ServerOptions = {}) {
             } else if (m.type === 'signal' && mediaMode(room.state) === 'sfu') {
               // Server mode: no direct connections, so no addresses between participants.
               // Late signals from the time before a switch are dropped silently.
+              if (client.ready && typeof m.to === 'string') countSignal(client, m.to, peers, false);
+            } else if (m.type === 'diag') {
+              // Signal counts of the pairs this participant is part of. Connections not
+              // admitted yet get no answer at all, so the request cannot probe the room
+              // before admission; neither can a malformed or too frequent one.
+              const now = Date.now();
+              if (
+                client.ready &&
+                !room.state.revoked.includes(client.id) &&
+                typeof m.peer === 'string' &&
+                m.peer.length <= MAX_DIAG_PEER &&
+                now - client.lastDiag >= DIAG_INTERVAL_MS
+              ) {
+                client.lastDiag = now;
+                send(socket, {
+                  type: 'diag',
+                  peer: m.peer,
+                  toPeer: { ...pairCount(room.id, client.id, m.peer) },
+                  fromPeer: { ...pairCount(room.id, m.peer, client.id) },
+                });
+              }
             } else if (m.type.startsWith('sfu-') || m.type === 'relay' || m.type === 'e2ee-epoch') {
               handleSfu(client, room, m);
             } else if (
@@ -971,13 +1067,16 @@ export async function buildServer(options: ServerOptions = {}) {
               m.token.length < 110_000
             ) {
               const target = peers.get(m.to);
-              if (target?.ready && !room.state.revoked.includes(target.id))
+              const forwarded =
+                !!target?.ready &&
+                !room.state.revoked.includes(target.id) &&
                 send(target.socket, {
                   type: 'signal',
                   from: client.id,
                   certificate: client.certificate!,
                   token: m.token,
                 });
+              countSignal(client, m.to, peers, forwarded);
             } else if (
               (m.type === 'waiting' || m.type === 'deny') &&
               client.host &&
@@ -1007,9 +1106,13 @@ export async function buildServer(options: ServerOptions = {}) {
         const peers = rooms.get(client.room);
         if (peers?.get(client.id) === client) {
           peers.delete(client.id);
+          forgetSignals(client);
           broadcast(client.room, { type: 'left', id: client.id });
         }
-        if (!peers?.size) rooms.delete(client.room);
+        if (!peers?.size) {
+          rooms.delete(client.room);
+          signalPairs.delete(client.room);
+        }
       });
       socket.on('error', () => {
         socket.close();
@@ -1042,6 +1145,7 @@ export async function buildServer(options: ServerOptions = {}) {
     for (const [id, peers] of rooms) {
       if (!peers.size) {
         rooms.delete(id);
+        signalPairs.delete(id);
         continue;
       }
       const room = store.get(id);
