@@ -69,6 +69,10 @@ Die Bitte geht nur über die direkten Datenkanäle. Ist die Person gerade nicht 
 
 Beim Entfernen wird die Einladung erneuert. **Danach ist nur der aktuelle Gastgeberlink wiederherstellbar**; ein zuvor gesicherter alter Link wird abgewiesen. Den neuen Link erneut sichern. Bereits verbundene berechtigte Geräte erhalten die erneuerte Einladung über verschlüsselte Datenkanäle. Neueinladungen mit dem alten Link funktionieren nicht.
 
+### Wenn eine Verbindung nicht zustande kommt
+
+Steht bei einer Person „Nicht direkt erreichbar“ oder „Verbindet …“, öffnet das Signalsymbol neben ihr in der Teilnehmerliste oder „Diagnose“ im Verbindungsdialog (Schild oben rechts) eine Diagnose. Oben steht ein Befund in Klartext, etwa „Keine Signale von diesem Teilnehmer angekommen“, „Signale kommen an, aber keine Kandidaten“ (WebRTC oder UDP ist bei der anderen Seite gesperrt) oder „Kandidaten da, aber keine Verbindung“ (Firewall; ein TURN-Relay hilft). Darunter stehen die Zähler dahinter. Zur Klärung kopieren **beide Seiten** ihre Diagnose: die Organisation mit „Diagnose kopieren“ bei der betroffenen Person, die betroffene Person mit „Meine Diagnose kopieren“ im Verbindungsdialog. Der Chat läuft über dieselben direkten Verbindungen; die Texte gehen deshalb per Mail oder Messenger an die Organisation. „Verbindung testen“ öffnet die Selbsttestseite `/test` in einem neuen Tab, ohne die Konferenz zu verlassen. Zählungen des Servers (weitergeleitete und verworfene Signale) erscheinen nur, wenn der Server sie anbietet; sonst steht dort „Serverzählung nicht verfügbar“.
+
 ## Enthaltene Funktionen
 
 - Vue 3, TypeScript und Vite; deutsche Oberfläche für Desktop und Mobilgeräte.
