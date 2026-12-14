@@ -560,6 +560,9 @@ onBeforeUnmount(() => {
         <div class="join-card-copy">
           <h2>Schon eingeladen?</h2>
           <p>Füge deinen Einladungslink ein und komm dazu.</p>
+          <a class="text-link text-link-small" href="/test"
+            ><Icon name="signal" :size="14" />Verbindung testen</a
+          >
         </div>
         <form class="join-link-form" @submit.prevent="conference.openLink(joinLink)">
           <label class="sr-only" for="join-link">Einladungslink</label
@@ -698,6 +701,12 @@ onBeforeUnmount(() => {
           </form>
           <p class="join-privacy">
             <Icon name="shield" :size="16" />Kein Konto. Keine Telemetrie. Direkte Verbindungen.
+          </p>
+          <!-- New tab: the invitation and the camera preview stay open here. -->
+          <p class="join-privacy">
+            <a class="text-link text-link-small" href="/test" target="_blank" rel="noopener"
+              ><Icon name="signal" :size="14" />Verbindung testen</a
+            >
           </p>
           <div v-if="state.host" class="preview-invite">
             <h3>Hol die anderen dazu.</h3>

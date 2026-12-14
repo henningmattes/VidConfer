@@ -12,5 +12,11 @@ if (page === '/anmelden')
   } catch {
     accounts = false;
   }
-const root: Component = accounts ? (await import('./AccountApp.vue')).default : App;
+// /test: the connection test, open to everybody (see TestApp.vue).
+const root: Component =
+  page === '/test'
+    ? (await import('./TestApp.vue')).default
+    : accounts
+      ? (await import('./AccountApp.vue')).default
+      : App;
 createApp(root).mount('#app');
