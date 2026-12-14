@@ -1,0 +1,302 @@
+/* Connection test on /test (TestApp.vue). Uses the dark glass tokens of base.css. */
+.test-page {
+  flex: 1;
+  width: 90%;
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 8px 0 56px;
+}
+.test-intro h1 {
+  font-size: clamp(28px, 4.2vw, 42px);
+  font-weight: 650;
+  letter-spacing: -0.035em;
+  margin: 14px 0 10px;
+}
+.test-intro p {
+  max-width: 720px;
+  margin: 0 0 28px;
+  color: var(--text-muted);
+  font-size: 15px;
+  line-height: 1.65;
+}
+
+/* Status colours: always together with a text label and an icon. */
+.test-summary,
+.test-check {
+  --status: var(--text-muted);
+  --status-soft: var(--glass);
+}
+.test-summary.is-ok,
+.test-check.is-ok {
+  --status: var(--success);
+  --status-soft: var(--success-soft);
+}
+.test-summary.is-warn,
+.test-check.is-warn {
+  --status: var(--warning-text);
+  --status-soft: var(--warning-soft);
+}
+.test-summary.is-fail,
+.test-check.is-fail {
+  --status: var(--danger-text);
+  --status-soft: var(--danger-soft);
+}
+.test-summary.is-running,
+.test-check.is-running {
+  --status: var(--accent-text);
+  --status-soft: var(--accent-soft);
+}
+
+.test-summary,
+.test-check,
+.test-report {
+  background: var(--glass);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-highlight), var(--glass-shadow);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
+.test-summary {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 20px;
+  padding: 26px 28px;
+  border-radius: var(--radius-xl);
+  border-left: 4px solid var(--status);
+}
+.test-summary-icon {
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  border-radius: 18px;
+  color: var(--status);
+  background: var(--status-soft);
+}
+.test-summary-icon .spinner {
+  width: 26px;
+  height: 26px;
+}
+.test-summary-label {
+  color: var(--status);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+}
+.test-summary h2 {
+  margin: 4px 0 8px;
+  font-size: clamp(21px, 2.6vw, 27px);
+  font-weight: 650;
+  letter-spacing: -0.025em;
+  line-height: 1.25;
+}
+.test-summary-copy p,
+.test-summary-copy ul {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 14.5px;
+  line-height: 1.6;
+}
+.test-summary-copy ul {
+  padding-left: 18px;
+}
+.test-summary-copy li + li {
+  margin-top: 4px;
+}
+.test-actions {
+  grid-column: 2;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+}
+.test-copied {
+  grid-column: 2;
+  margin: 6px 0 0;
+  color: var(--success);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.test-checks {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin: 20px 0;
+}
+.test-check {
+  min-width: 0;
+  padding: 20px 22px;
+  border-radius: var(--radius-lg);
+}
+.test-check-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.test-check-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  border-radius: 11px;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+.test-check h3 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+.test-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  color: var(--status);
+  background: var(--status-soft);
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.test-badge .spinner {
+  width: 12px;
+  height: 12px;
+  border-width: 1.5px;
+}
+.test-check-text {
+  margin: 12px 0 0;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1.6;
+}
+.test-details {
+  margin: 12px 0 0;
+  padding: 10px 0 0;
+  border-top: 1px solid var(--line);
+  list-style: none;
+  color: var(--text-faint);
+  font-size: 12.5px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.test-media {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  margin-top: 14px;
+}
+.test-media-live {
+  display: grid;
+  gap: 10px;
+  width: min(100%, 320px);
+}
+.test-media video {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+  background: var(--field);
+  border: 1px solid var(--glass-border);
+  transform: scaleX(-1);
+}
+.test-meter-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-muted);
+}
+.test-meter {
+  flex: 1;
+  height: 8px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--field);
+  border: 1px solid var(--line);
+}
+.test-meter span {
+  display: block;
+  height: 100%;
+  background: var(--accent-gradient);
+  transform-origin: left;
+}
+
+.test-report {
+  padding: 16px 22px;
+  border-radius: var(--radius-lg);
+}
+.test-report summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--accent-text);
+}
+.test-report p {
+  margin: 10px 0 8px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+.test-report textarea {
+  width: 100%;
+  resize: vertical;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--glass-border);
+  background: var(--field);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.test-report textarea:focus-visible,
+.test-report summary:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+@media (max-width: 860px) {
+  .test-checks {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 560px) {
+  .test-page {
+    width: auto;
+    padding: 4px 16px 40px;
+  }
+  .test-summary {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 20px 18px;
+  }
+  .test-summary-icon {
+    width: 46px;
+    height: 46px;
+    border-radius: 15px;
+  }
+  .test-actions,
+  .test-copied {
+    grid-column: 1;
+  }
+  .test-actions .button {
+    flex: 1 1 100%;
+  }
+  .test-check {
+    padding: 18px 16px;
+  }
+  .test-check-head {
+    flex-wrap: wrap;
+  }
+  .test-report {
+    padding: 14px 16px;
+  }
+}

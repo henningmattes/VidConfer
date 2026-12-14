@@ -149,6 +149,12 @@ test('server serves the actual application, security headers and no room secrets
     assert.ok(root.body.includes('id="app"'));
     assert.match(root.headers['content-security-policy']!, /connect-src 'self'/);
     assert.equal(root.headers['referrer-policy'], 'no-referrer');
+    // The connection test page is public, with and without a trailing slash.
+    for (const url of ['/test', '/test/']) {
+      const page = await f.app.inject(url);
+      assert.equal(page.statusCode, 200, url);
+      assert.ok(page.body.includes('id="app"'), url);
+    }
     const config = await f.app.inject('/api/config');
     assert.ok(!config.body.includes(f.invite.accessToken));
     assert.ok(!config.body.includes(f.invite.secret));
@@ -1665,6 +1671,7 @@ test('TURN credentials are time-limited HMAC-SHA1 REST credentials for authentic
     c.send(auth(plain.invite, await createIdentity('Guest')));
     const hello = await c.wait('hello');
     assert.deepEqual(hello.iceServers, []);
+    assert.equal((await plain.app.inject('/api/config')).json().turnUrls, undefined);
     c.socket.terminate();
   } finally {
     await plain.app.close();
@@ -1697,7 +1704,9 @@ test('TURN credentials are time-limited HMAC-SHA1 REST credentials for authentic
   try {
     const config = await app.inject('/api/config');
     assert.deepEqual(config.json().iceServers, [{ urls: 'stun:video.example.de:3478' }]);
-    assert.ok(!/turn:|username|credential/.test(config.body));
+    // The relay's URLs for the connection test, but never credentials.
+    assert.deepEqual(config.json().turnUrls, urls);
+    assert.ok(!/username|credential/.test(config.body));
     assert.ok(!config.body.includes(secret));
 
     const rejected = client(address, invite.roomId);

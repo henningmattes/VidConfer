@@ -106,6 +106,10 @@ Ohne weitere Einstellung verbindet sich jedes Gerät direkt mit allen anderen (P
 
 Was die SFU dennoch sieht (Metadaten, Paketgrößen, wer wann spricht) und welche Grenzen gelten, steht in `SECURITY.md`. Betrieb, Ports und Ressourcengrenzen: `deploy/nginx-systemd/README.md`; Aufbau: `docs/ARCHITECTURE.md`.
 
+## Verbindung testen
+
+Unter `/test` (verlinkt auf der Startseite und in der Einladungsvorschau als „Verbindung testen“) prüft jede Person ohne Raum und ohne Anmeldung, was auf ihrer Seite funktioniert: Browserunterstützung, Erreichbarkeit des Servers, STUN (öffentliche Adresse, IPv4/IPv6, UDP/TCP), den TURN-Relay je angebotenem Transport, eine lokale WebRTC-Verbindung im Browser und auf Knopfdruck Kamera und Mikrofon mit Vorschau und Pegel. Oben steht eine Zusammenfassung mit Empfehlung, etwa „Nur über das Relay (TCP) möglich“ oder „Keine Verbindung zum Relay – bitte ein anderes Netz versuchen“. „Ergebnis kopieren“ legt einen anonymen Textbericht (ohne Adressen und Gerätenamen) in die Zwischenablage, den Teilnehmer an die Organisation schicken können. Der Relay wird ohne echte Zugangsdaten geprüft: Antwortet er mit einem STUN-Fehler wie 401, ist er über diesen Weg erreichbar (geprüft mit Chromium und Firefox). Die nginx-Vorlagen verlangen für `/test` keine Anmeldung; geschützt bleibt nur das Anlegen von Räumen.
+
 ## Windows-App (Vorabversion)
 
 Unter `native/client` liegt **VidConfer für Windows**: ein nativer Client in Rust (egui, libwebrtc) mit Installationsprogramm, der Konferenzen über den Teilnehmerlink als Gast beitritt, Kamera und Mikrofon sendet, alle Teilnehmer zeigt und hört und den Chat beherrscht. Warteraum, Zertifikatserneuerung, Wiederverbindung, TURN aus `hello`, Stummschaltbitten und Linkerneuerung folgen dem Browser. **In dieser Version ersetzt die App den Hintergrund noch nicht**; Whiteboard, Bildschirmfreigabe und Gastgeberfunktionen fehlen. Bauen, Installer und Grenzen: [`native/client/README.md`](native/client/README.md).
