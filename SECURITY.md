@@ -116,6 +116,10 @@ Auch bei verzögerten Kamera-/Mikrofon-/Fensterberechtigungen, Gerätewechsel un
 
 Ein kompromittierter Server, der veränderten Browsercode ausliefert, kann dessen Geheimnisse auslesen. Browser-E2EE schützt nicht automatisch gegen manipulierte Clientsoftware oder ein kompromittiertes Endgerät. Kontrollierte Releases, fixierte Abhängigkeiten, Hashnachweise und ein gesicherter Auslieferungsweg bleiben erforderlich. Betriebssystem- oder Browserfunktionen außerhalb der Anwendung liegen außerhalb ihrer Telemetriekontrolle.
 
+## Verbindungstest (`/test`)
+
+Die Seite `/test` ist ohne Raum und ohne Anmeldung erreichbar. Sie liest nur `/api/config`; dort stehen zusätzlich zu den STUN-URLs die TURN-URLs (`turnUrls`), nie Zugangsdaten oder das Geheimnis. Den Relay fragt sie mit Platzhalter-Zugangsdaten an und wertet nur aus, ob er antwortet (etwa mit 401); eine Zuweisung entsteht dabei nicht. Kamera und Mikrofon startet sie nur auf Knopfdruck und beendet alle Spuren beim Abschluss der Prüfung. Es wird nichts gespeichert oder gesendet. Der Bericht zum Kopieren enthält Browserfamilie und Hauptversion, Betriebssystemfamilie, Ergebnisse, Kandidatenzahlen nach Typ, Adressfamilie und Protokoll sowie ICE-Fehlercodes, aber keine IP-Adressen, mDNS-Namen, Gerätenamen und keine vollständige Browserkennung.
+
 ## Wer Räume anlegen darf
 
 In der Voreinstellung (`ORGANIZER_AUTH` nicht gesetzt oder `off`) prüft die App nicht, wer `POST /api/rooms` aufruft. Diese Entscheidung trifft ein vorgeschalteter Proxy, in der nginx-/systemd-Variante eine nginx-Anmeldung (Basic Auth über HTTPS, Passwörter als SHA-512-crypt in `/etc/vidconfer/htpasswd`). Die Docker-/Caddy-Vorlage schützt das Anlegen in der Voreinstellung nicht. Ohne ausdrückliches Einschalten registriert die App keine der unten beschriebenen Routen und legt keine Kontodatenbank an.
