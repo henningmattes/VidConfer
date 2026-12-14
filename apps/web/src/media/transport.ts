@@ -1,5 +1,6 @@
 import type { Admission } from '../../../../packages/protocol/index.ts';
 import type { ChatSender, NetworkStats, PeerView } from './mesh.ts';
+import type { PeerDiagnostics } from '../diagnostics/peer.ts';
 
 // What the conference needs from a media transport. Two implementations exist side by
 // side: the P2P mesh (mesh.ts, direct DTLS-SRTP connections and data channels) and the
@@ -33,4 +34,6 @@ export interface Transport {
   retry(): void;
   announceDeparture(): boolean;
   dispose(): void;
+  // P2P only: the connection diagnosis of one or all peers (see diagnostics/peer.ts).
+  diagnose?(id?: string): Promise<PeerDiagnostics[]>;
 }
