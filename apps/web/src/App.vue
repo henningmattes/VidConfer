@@ -9,6 +9,7 @@ import AudioSink from './components/AudioSink.vue';
 import Dialog from './components/Dialog.vue';
 import Whiteboard from './components/Whiteboard.vue';
 import MuteMenu from './components/MuteMenu.vue';
+import ConnectionDiagnosis from './components/ConnectionDiagnosis.vue';
 import type { ChatMode } from '../../../packages/protocol/index.ts';
 import { MAX_CHAT_TEXT } from '../../../packages/protocol/chat.ts';
 
@@ -25,7 +26,14 @@ const modal = ref<
   | 'network'
   | 'clear-board'
   | 'deny-renew'
+  | 'diagnosis'
 >('');
+// The participant the diagnosis dialog shows; empty for this device's own diagnosis.
+const diagnosisPeer = ref('');
+function openDiagnosis(id = '') {
+  diagnosisPeer.value = id;
+  modal.value = 'diagnosis';
+}
 const title = ref('Unsere Konferenz');
 const roomPassword = ref('');
 const duration = ref(120);
@@ -1024,7 +1032,15 @@ onBeforeUnmount(() => {
                       : 'Sicher verbunden'
               }}</span>
             </div>
-            <MuteMenu
+            <button
+              class="icon-button peer-diagnosis"
+              :aria-label="`Verbindung zu ${peer.name} prüfen`"
+              title="Verbindung prüfen"
+              data-testid="peer-diagnosis"
+              @click="openDiagnosis(peer.id)"
+            >
+              <Icon name="signal" :size="14" /></button
+            ><MuteMenu
               :name="peer.name"
               :microphone-on="peer.microphoneOn"
               :can-mute="state.host"
@@ -1586,7 +1602,17 @@ onBeforeUnmount(() => {
       <dl v-if="state.peers.length" class="network-list" data-testid="peer-routes">
         <div v-for="p in state.peers" :key="p.id">
           <dt>{{ p.name }}</dt>
-          <dd>{{ peerRoute(p) }}</dd>
+          <dd>
+            {{ peerRoute(p)
+            }}<button
+              class="route-diagnosis"
+              :aria-label="`Diagnose der Verbindung zu ${p.name}`"
+              data-testid="route-diagnosis"
+              @click="openDiagnosis(p.id)"
+            >
+              Diagnose
+            </button>
+          </dd>
         </div>
       </dl>
       <dl class="network-list">
@@ -1626,8 +1652,22 @@ onBeforeUnmount(() => {
         Mobilgeräten und Internetanschlüssen sind noch nicht abschließend geprüft.
       </p>
       <button class="button button-quiet button-full" @click="conference.retryConnections()">
-        <Icon name="refresh" :size="16" />Unterbrochene Verbindungen erneut versuchen
+        <Icon name="refresh" :size="16" />Unterbrochene Verbindungen erneut versuchen</button
+      ><button
+        class="button button-quiet button-full route-own"
+        data-testid="own-diagnosis"
+        @click="openDiagnosis()"
+      >
+        <Icon name="signal" :size="16" />Meine Diagnose kopieren
       </button></Dialog
     >
+    <ConnectionDiagnosis
+      v-if="modal === 'diagnosis'"
+      :key="diagnosisPeer"
+      :conference="conference"
+      :peer="diagnosisPeer || undefined"
+      @peer="openDiagnosis"
+      @close="modal = ''"
+    />
   </div>
 </template>

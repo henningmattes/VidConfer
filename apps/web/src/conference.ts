@@ -89,8 +89,26 @@ import { SfuTransport, encodedTransformSupport, type SfuStatus } from './media/s
 import type { Transport } from './media/transport.ts';
 import type { CameraStatus } from './media/camera.ts';
 import { isResolutionChoice, type ResolutionChoice } from './media/quality.ts';
+import { type Environment, type PeerDiagnostics, type ServerCounts } from './diagnostics/peer.ts';
 
 const RESOLUTION_KEY = 'vidconfer-resolution';
+// The server answers at most one diagnosis request per second and connection.
+const DIAG_INTERVAL_MS = 1100;
+const DIAG_TIMEOUT_MS = 2500;
+const count = (value: unknown) =>
+  Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) : undefined;
+// The server's answer to `{ type: 'diag' }`, checked field by field.
+function serverCounts(message: Record<string, unknown>): ServerCounts | undefined {
+  const pair = (value: unknown) => {
+    const v = value as { forwarded?: unknown; dropped?: unknown } | null;
+    const forwarded = count(v?.forwarded);
+    const dropped = count(v?.dropped);
+    return forwarded === undefined || dropped === undefined ? undefined : { forwarded, dropped };
+  };
+  const toPeer = pair(message.toPeer);
+  const fromPeer = pair(message.fromPeer);
+  return toPeer && fromPeer ? { toPeer, fromPeer } : undefined;
+}
 export const SFU_UNSUPPORTED =
   'Diese Konferenz läuft über den Server und ist Ende-zu-Ende-verschlüsselt. Dieser Browser kann das nicht; bitte einen aktuellen Chrome, Edge, Firefox oder Safari verwenden.';
 
@@ -402,6 +420,13 @@ export class Conference {
   private muteToggle = false;
   // When this device joined the call.
   private joinedAt = 0;
+  // Connection diagnosis: whether the server counts signals (from /api/config), its
+  // last answers per peer and the requests waiting for one.
+  private diagConfig?: Promise<{ diagnostics: boolean; version: string }>;
+  private serverCounts = new Map<string, ServerCounts>();
+  private diagWaiters = new Map<string, ((counts?: ServerCounts) => void)[]>();
+  private diagQueue = Promise.resolve();
+  private lastDiagAt = 0;
 
   constructor() {
     try {
@@ -783,6 +808,11 @@ export class Conference {
   }
   private async handle(message: ServerMessage, socket?: WebSocket) {
     if (!this.invite || !this.identity || this.stopped) return;
+    // Not part of ServerMessage: only servers that advertise `diagnostics` send it.
+    if ((message as { type: string }).type === 'diag') {
+      this.receiveDiag(message as unknown as Record<string, unknown>);
+      return;
+    }
     if (message.type === 'hello') {
       // First prove the session key on this connection; the server accepts `ready` and
       // passes on what only admitted participants may receive only after this proof.
@@ -2179,6 +2209,93 @@ export class Conference {
   retryConnections() {
     this.mesh?.retry();
   }
+  // Connection diagnosis. Old servers answer an unknown message type with a `protocol`
+  // error, which this page would show as a notice; requests therefore go only to servers
+  // whose /api/config advertises `diagnostics`.
+  private diagnosticsConfig() {
+    this.diagConfig ??= fetch('/api/config', { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((c) => ({
+        diagnostics: c?.diagnostics === true,
+        version: typeof c?.version === 'string' ? c.version : '',
+      }))
+      .catch(() => {
+        this.diagConfig = undefined;
+        return { diagnostics: false, version: '' };
+      });
+    return this.diagConfig;
+  }
+  private receiveDiag(message: Record<string, unknown>) {
+    const peer = typeof message.peer === 'string' ? message.peer : '';
+    const counts = serverCounts(message);
+    if (!peer || !counts) return;
+    this.serverCounts.set(peer, counts);
+    for (const resolve of this.diagWaiters.get(peer)?.splice(0) || []) resolve(counts);
+  }
+  // Asks the server for its signal counts of these peers, one after another and spaced
+  // so that none is dropped. Returns false when the server does not offer them.
+  async refreshServerCounts(ids: string[]): Promise<boolean> {
+    if (!(await this.diagnosticsConfig()).diagnostics) return false;
+    for (const peer of ids)
+      this.diagQueue = this.diagQueue.then(async () => {
+        const wait = this.lastDiagAt + DIAG_INTERVAL_MS - Date.now();
+        if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+        // Only after this device is admitted and has reported `ready` on this connection.
+        if (
+          this.stopped ||
+          !this.state.authenticated ||
+          !this.state.signalOnline ||
+          this.provenSocket !== this.socket
+        )
+          return;
+        this.lastDiagAt = Date.now();
+        const answered = new Promise<ServerCounts | undefined>((resolve) => {
+          const list = this.diagWaiters.get(peer) || [];
+          list.push(resolve);
+          this.diagWaiters.set(peer, list);
+          setTimeout(() => {
+            const waiting = this.diagWaiters.get(peer);
+            if (waiting?.includes(resolve)) waiting.splice(waiting.indexOf(resolve), 1);
+            resolve(undefined);
+          }, DIAG_TIMEOUT_MS);
+        });
+        this.send({ type: 'diag', peer });
+        await answered;
+      });
+    await this.diagQueue;
+    return true;
+  }
+  // The diagnosis of one or all peers, with the server's last counts where known.
+  async peerDiagnostics(id?: string): Promise<PeerDiagnostics[]> {
+    const available = (await this.diagnosticsConfig()).diagnostics;
+    const peers = (await this.mesh?.diagnose?.(id)) || [];
+    for (const p of peers)
+      p.server = available ? this.serverCounts.get(p.id) || 'pending' : 'unavailable';
+    return peers;
+  }
+  async diagnosticEnvironment(): Promise<Environment> {
+    return {
+      time: new Date(),
+      userAgent: navigator.userAgent,
+      version: (await this.diagnosticsConfig()).version,
+      mediaMode: this.state.mediaMode,
+      role: this.state.host ? 'host' : 'guest',
+      iceServers: this.transportConfig?.iceServers || [],
+      signalOnline: this.state.signalOnline,
+      sfuState: this.state.sfu?.state,
+    };
+  }
+  // False when the browser refuses the clipboard; the dialog then shows the text to select.
+  async copyDiagnosis(text: string): Promise<boolean> {
+    try {
+      await navigator.clipboard.writeText(text);
+      this.notify('Diagnose kopiert. Sende sie per Mail oder Messenger an die Organisation.');
+      return true;
+    } catch {
+      this.notify('Kopieren ist hier nicht erlaubt. Bitte den angezeigten Text markieren.');
+      return false;
+    }
+  }
   private stopConnection(disposeMedia = true) {
     this.stopped = true;
     clearTimeout(this.reconnectTimer);
@@ -2199,6 +2316,7 @@ export class Conference {
     this.certificate = undefined;
     this.pendingPeers.clear();
     this.knownPeers.clear();
+    this.serverCounts.clear();
     this.transportConfig = undefined;
     this.state.sfu = undefined;
     this.waitingRequests.clear();

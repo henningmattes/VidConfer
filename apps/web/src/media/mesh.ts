@@ -9,6 +9,17 @@ import {
 import type { LocalMedia } from './local.ts';
 import { isProtectedCameraTrack } from './camera.ts';
 import type { Transport } from './transport.ts';
+import {
+  classifyCandidate,
+  countCandidate,
+  createPeerDiagnostics,
+  noteCandidateError,
+  pairStats,
+  pushState,
+  signalKind,
+  type PeerDiagnostics,
+  type StateKind,
+} from '../diagnostics/peer.ts';
 
 export interface PeerView {
   id: string;
@@ -99,6 +110,9 @@ interface Peer {
   restartAttempts: number;
   route?: PeerView['route'];
   connectionTimer?: ReturnType<typeof setTimeout>;
+  // Counters for the connection diagnosis: small, capped and without addresses.
+  diag: ReturnType<typeof createPeerDiagnostics>;
+  diagStart: number;
 }
 export class Mesh implements Transport {
   readonly kind = 'p2p' as const;
@@ -207,6 +221,8 @@ export class Mesh implements Transport {
       settingAnswer: false,
       status: 'authenticating',
       restartAttempts: 0,
+      diag: createPeerDiagnostics(admission.peer, admission.role),
+      diagStart: performance.now(),
     };
     this.peers.set(admission.peer, peer);
     this.publish();
@@ -226,6 +242,7 @@ export class Mesh implements Transport {
           sequence: ++peer.outSequence,
         });
         this.relay(peer.admission.peer, token);
+        peer.diag.sent[signalKind(payload)]++;
       })
       .catch(() => this.onError?.('Eine Verbindungsnachricht konnte nicht signiert werden.'));
   }
@@ -236,9 +253,21 @@ export class Mesh implements Transport {
     const p = peer;
     p.receiveQueue = p.receiveQueue
       .then(async () => {
-        const message = await verifySignal(token, p.admission, this.identity, this.invite.roomId);
-        if (message.sequence <= p.inSequence) throw new Error('Wiederholte Nachricht.');
+        let message: Awaited<ReturnType<typeof verifySignal>>;
+        try {
+          message = await verifySignal(token, p.admission, this.identity, this.invite.roomId);
+          if (message.sequence <= p.inSequence) throw new Error('Wiederholte Nachricht.');
+        } catch (error) {
+          p.diag.rejected++;
+          throw error;
+        }
         p.inSequence = message.sequence;
+        const kind = signalKind(message);
+        p.diag.received[kind]++;
+        if (kind === 'candidate') {
+          const info = classifyCandidate(message.candidate!.candidate!);
+          if (info) countCandidate(p.diag.remote, info);
+        }
         if (message.hello) {
           if ((!p.pc || message.reset) && p.admission.exp <= Math.floor(Date.now() / 1000))
             throw new Error('Die Teilnahmeberechtigung muss zuerst erneuert werden.');
@@ -281,6 +310,7 @@ export class Mesh implements Transport {
             } else if (message.candidate) {
               if (!pc.remoteDescription) {
                 if (p.candidates.length < 64) p.candidates.push(message.candidate);
+                else p.diag.remoteDiscarded++;
               } else await this.addCandidate(p, message.candidate);
             }
           })
@@ -309,10 +339,14 @@ export class Mesh implements Transport {
     );
     // Glare rollback and ICE restart may leave signed candidates from a previous
     // ICE generation in flight. They must not poison the accepted SDP exchange.
-    if (ufrag && !current.includes(ufrag)) return;
+    if (ufrag && !current.includes(ufrag)) {
+      peer.diag.remoteDiscarded++;
+      return;
+    }
     try {
       await pc.addIceCandidate(candidate);
     } catch {
+      peer.diag.remoteDiscarded++;
       if (!peer.ignoreOffer && pc.connectionState !== 'closed')
         this.onError?.('Ein veralteter Verbindungskandidat wurde verworfen.');
     }
@@ -335,6 +369,7 @@ export class Mesh implements Transport {
     });
     peer.pc = pc;
     peer.status = 'connecting';
+    this.watch(peer, pc);
     pc.onicecandidate = (event) => {
       if (event.candidate) this.send(peer, { candidate: event.candidate.toJSON() });
     };
@@ -386,12 +421,16 @@ export class Mesh implements Transport {
       if (state === 'failed' && peer.restartAttempts < 2) {
         peer.restartAttempts++;
         peer.connectionTimer = setTimeout(() => {
-          if (pc.connectionState === 'failed') pc.restartIce();
+          if (pc.connectionState === 'failed') {
+            peer.diag.iceRestarts++;
+            pc.restartIce();
+          }
         }, peer.restartAttempts * 1500);
       }
       if (state === 'disconnected')
         peer.connectionTimer = setTimeout(() => {
           if (pc.connectionState === 'disconnected') {
+            peer.diag.iceRestarts++;
             pc.restartIce();
             peer.status = 'failed';
             this.publish();
@@ -404,6 +443,64 @@ export class Mesh implements Transport {
       this.setupChannel(peer, pc.createDataChannel('vidconfer-control', { ordered: true }));
     this.syncPeer(peer);
     this.publish();
+  }
+  // Records states, own candidates and candidate errors of a connection for the diagnosis.
+  // Listeners only count; they never change the connection.
+  private watch(peer: Peer, pc: RTCPeerConnection) {
+    const d = peer.diag;
+    if (d.current.connection !== undefined) d.resets++;
+    d.current = {};
+    const at = () => (performance.now() - peer.diagStart) / 1000;
+    const states: [string, StateKind, () => string][] = [
+      ['icegatheringstatechange', 'gathering', () => pc.iceGatheringState],
+      ['iceconnectionstatechange', 'ice', () => pc.iceConnectionState],
+      ['connectionstatechange', 'connection', () => pc.connectionState],
+      ['signalingstatechange', 'signaling', () => pc.signalingState],
+    ];
+    for (const [event, kind, read] of states) {
+      d.current[kind] = read();
+      pc.addEventListener(event, () => {
+        if (peer.pc === pc) pushState(d, at(), kind, read());
+      });
+    }
+    pc.addEventListener('icecandidate', (event) => {
+      const candidate = (event as RTCPeerConnectionIceEvent).candidate;
+      if (peer.pc !== pc || !candidate?.candidate) return;
+      const relay = (candidate as RTCIceCandidate & { relayProtocol?: string }).relayProtocol;
+      const info = classifyCandidate(candidate.candidate, relay);
+      if (info) countCandidate(d.local, info);
+    });
+    pc.addEventListener('icecandidateerror', (event) => {
+      const e = event as RTCPeerConnectionIceErrorEvent;
+      if (peer.pc === pc) noteCandidateError(d, at(), e.errorCode, e.errorText, e.url);
+    });
+  }
+  // Snapshot of the diagnosis of one or all peers, with the current getStats values.
+  // Called only while the diagnosis dialog is open or a report is copied.
+  async diagnose(id?: string): Promise<PeerDiagnostics[]> {
+    const result: PeerDiagnostics[] = [];
+    for (const [peerId, p] of this.peers) {
+      if (id && peerId !== id) continue;
+      let stats: PeerDiagnostics['stats'];
+      try {
+        if (p.pc) {
+          const report = await p.pc.getStats();
+          const entries: Record<string, unknown>[] = [];
+          report.forEach((s) => entries.push(s));
+          stats = pairStats(entries);
+        }
+      } catch {
+        /* A closing connection has no statistics. */
+      }
+      result.push({
+        ...structuredClone(p.diag),
+        status: p.status,
+        ...(p.status === 'connected' && p.route ? { route: p.route } : {}),
+        age: (performance.now() - p.diagStart) / 1000,
+        ...(stats ? { stats } : {}),
+      });
+    }
+    return result;
   }
   private setupChannel(peer: Peer, channel: RTCDataChannel) {
     if (channel.label !== 'vidconfer-control') {

@@ -72,6 +72,10 @@ Ein Empfänger handelt nur, wenn die Nachricht genau die Form `{type, token}` ha
 
 Grenzen: Ein veränderter Client kann die Bitte ignorieren; ältere Versionen der App kennen sie nicht. Stummschalten ist eine Moderationshilfe, keine Zwangsmaßnahme. Wer dauerhaft stört, kann nur entfernt werden. Der Gastgeber sieht am Mikrofonsymbol, ob die Bitte ausgeführt wurde.
 
+## Verbindungsdiagnose
+
+Die Diagnose im Gespräch entsteht nur im Browser und wird nur auf Knopfdruck in die Zwischenablage kopiert; gesendet wird sie nie automatisch. Der Text enthält Zeitpunkt, Browserfamilie und Hauptversion, Betriebssystemfamilie, VidConfer-Version, Übertragungsart, die eigene Rolle, die STUN/TURN-Adressen des Betreibers ohne Benutzernamen und Zugangsdaten, und je Gegenstelle die ersten sechs Zeichen ihrer zufälligen Teilnehmer-ID, ihre Rolle, Zähler gesendeter und empfangener Signale nach Art, Kandidaten nach Typ, Adressfamilie und Protokoll, den Verlauf der ICE- und Verbindungszustände, ICE-Fehlercodes, Neustarts, das gewählte Kandidatenpaar nach Typ und Laufzeit sowie übertragene Bytes. Er enthält **nie** Anzeigenamen, IP-Adressen, mDNS-Namen, SDP, Schlüssel, Token, Einladungsgeheimnisse oder den URL-Fragmentteil; Fehlertexte des Browsers werden vor dem Speichern von Adressen bereinigt, und eine literale IP-Adresse in einer STUN/TURN-Adresse wird maskiert. Zählungen des Servers fragt der Browser mit `{ "type": "diag", "peer": … }` nur ab, wenn `/api/config` `"diagnostics": true` meldet und er zugelassen ist; ältere Server erhalten die Anfrage nicht. Zusätzliche WebRTC-Statistiken liest die Diagnose nur, solange ihr Dialog offen ist.
+
 ## Servermodus (SFU)
 
 Ohne `MEDIA_MODES` oder mit `MEDIA_MODES=p2p` verhält sich der Dienst wie bisher: `/api/config` und `hello` melden keinen Servermodus, Räume im Servermodus werden nicht angelegt, und alle Nachrichten des Servermodus gelten als Protokollfehler. Mit `sfu` oder `p2p,sfu` läuft die SFU (`native/sfu`) als eigener Prozess neben dem Vermittlungsdienst.
